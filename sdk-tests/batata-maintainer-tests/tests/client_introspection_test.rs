@@ -61,8 +61,8 @@ async fn test_client_detail_with_grpc_connection() {
     let grpc = std::sync::Arc::new(batata_client::grpc::GrpcClient::new(grpc_config).unwrap());
     grpc.connect().await.unwrap();
 
-    // Now use HTTP API to introspect our own connection (other tests run in
-    // parallel, so the first id in the shared list may already be stale).
+    // Now use HTTP API to introspect our own connection. Other tests run in
+    // parallel; their entry can disappear between list and detail (20004).
     let api = common::create_api_client().await.unwrap();
     let client_id = common::wait_for_visible_client(&api, &grpc).await;
 

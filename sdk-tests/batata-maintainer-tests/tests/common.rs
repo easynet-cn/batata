@@ -35,9 +35,10 @@ pub async fn grpc_client_id(grpc: &Arc<GrpcClient>) -> String {
 
 /// Wait until our own gRPC connection is visible in the admin client list.
 ///
-/// Tests in this binary run in parallel and other clients may disconnect while
-/// we introspect, so picking `client_ids[0]` can target a stale client. Always
-/// query the id that belongs to the connection held by this test.
+/// Tests in this binary run in parallel. `client_list` is an unordered snapshot
+/// of the node-local `ConnectionManager`; another test's live entry can be
+/// removed by bi-stream close between the list and detail requests, producing
+/// `404 / 20004`. Always query the id of the connection held by this test.
 pub async fn wait_for_visible_client(api: &BatataApiClient, grpc: &Arc<GrpcClient>) -> String {
     let client_id = grpc_client_id(grpc).await;
     for _ in 0..20 {
