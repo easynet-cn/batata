@@ -5,6 +5,23 @@ patch releases do not require bumping the version of the whole workspace. See
 the [publishing checklist](../../docs/development.md#publishing-sdk-crates)
 for release order.
 
+## 1.0.1 — 2026-11-29
+
+Wire-contract patch. The flat `ConsulClient` method surface is unchanged;
+the fixes are in the DTO serde mappings.
+
+### Fixed
+
+- `config_entry_types`, `model`, `discovery_chain`, `namespace` and `partition`
+  DTOs now use the upstream Consul wire keys: acronym fields (`SDS`, `TLS`,
+  `SNI`, `JWT`, `WAN`, …) serialize in upstream casing and still accept the
+  old snake_case keys via `alias`. Previously a real Consul agent could not
+  deserialize these payloads.
+- Missing upstream fields were added with `default` so forward-compatible
+  responses no longer fail to deserialize.
+- Wire shape is covered by `tests/wire_contract_test.rs` (17 cases, mutants
+  verified).
+
 ## 1.0.0
 
 First release built from the [`easynet-cn/batata`](https://github.com/easynet-cn/batata)

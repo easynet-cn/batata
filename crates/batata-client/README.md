@@ -40,7 +40,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-batata-client = "1.0.0"
+batata-client = "1.0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 

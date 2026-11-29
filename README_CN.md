@@ -79,7 +79,7 @@ cargo add batata-maintainer-client
 cargo add batata-consul-client
 ```
 
-四个 crate 的首版均为 `1.0.0`。前三个沿用 workspace 统一版本；
+四个 crate 的首版均为 `1.0.0`，当前补丁版本为 `1.0.1`。前三个沿用 workspace 统一版本；
 `batata-consul-client` 独立维护版本号，以便单独发布补丁版本。示例见各自 README。
 注意 `batata-client` 与 `batata-consul-client` 的 1.0.0 都是对早期独立仓库
 `0.0.x` 的重写，升级前请阅读各自 README 与 CHANGELOG 中的迁移说明。

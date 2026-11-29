@@ -3,6 +3,24 @@
 `batata-maintainer-client` follows the workspace version declared in the root
 `Cargo.toml`.
 
+## 1.0.1 — 2026-11-29
+
+Wire-contract patch. The `MaintainerClient` / `MaintainerClientConfig` API is
+unchanged; the fixes are in the shared HTTP wire models.
+
+### Fixed
+
+- `ConfigBasicInfo` now declares all 11 upstream fields (`desc`, `configTags`
+  included) and serializes `id` with `string_i64` (string on the wire, accepts
+  numeric input).
+- `ConfigDetailInfo` no longer redeclares `desc` / `configTags`; they are
+  inherited from its nested `ConfigBasicInfo`, matching upstream and removing
+  the duplicate `flatten` keys. **Source-breaking for code that accessed
+  `ConfigDetailInfo::desc` / `::config_tags` directly** — read them from
+  `config_basic_info` instead.
+- `ConfigCloneInfo::config_id` uses `flex_i64` so both numeric and
+  string-shaped ids round-trip.
+
 ## 1.0.0 — 2026-11-13
 
 Initial release.

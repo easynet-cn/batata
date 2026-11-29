@@ -102,17 +102,18 @@ cd batata-server-v1.2.3-linux-arm64-gnu-full
 ./bin/batata-server   # reads ./conf/application.yml
 ```
 
-The version printed by `--version` is the crate version (currently `1.0.0`);
+The version printed by `--version` is the crate version (currently `1.0.1`);
 the tag is only reflected in the artifact/Release filename.
 
 ## Publishing SDK crates
 
 Four crates are published to crates.io: `batata-api`, `batata-client`,
 `batata-maintainer-client` and `batata-consul-client`. Every other workspace
-crate sets `publish = false`. All four start at `1.0.0`. The first three take
-their version from `[workspace.package] version` in the root `Cargo.toml` and
-are linked by `^1.0.0` dependencies, so they move together.
-`batata-consul-client` declares `version = "1.0.0"` in its own manifest: it has
+crate sets `publish = false`. All four were first released at `1.0.0` and are
+now at `1.0.1`. The first three take their version from `[workspace.package]
+version` in the root `Cargo.toml` and are linked by `^1.0.1` dependencies, so
+they move together.
+`batata-consul-client` declares `version = "1.0.1"` in its own manifest: it has
 no inbound workspace dependencies and must be able to publish patch releases
 without bumping the version of all 25 workspace members. When the root version
 changes, update that crate separately. Do not add it to
@@ -207,9 +208,11 @@ with `batata.remote.server.grpc.sdk.tls.enabled` plus
    `batata-consul-client` has no internal dependencies and is published
    independently; it does not require any other Batata crate on crates.io.
 3. Push the `v1.0.0` tag; `.github/workflows/release.yml` builds the binary
-   artifacts. The tag itself does not publish crates.
-4. Verify from a clean project with `cargo add batata-client@1.0.0` and
-   `cargo add batata-consul-client@1.0.0`, then re-run the SDK suites under
+   artifacts. The tag itself does not publish crates. The `1.0.1` wire-contract
+   patch was published to crates.io only — it changes no server binary, so no
+   new tag was created.
+4. Verify from a clean project with `cargo add batata-client@1.0.1` and
+   `cargo add batata-consul-client@1.0.1`, then re-run the SDK suites under
    `sdk-tests/` against version dependencies instead of `path` dependencies.
    Keep the in-repo suites on `path` dependencies so the development loop tests
    the working tree rather than the published package.

@@ -20,7 +20,7 @@ contract shared with SDK clients.
 
 ```toml
 [dependencies]
-batata-api = "1.0.0"
+batata-api = "1.0.1"
 ```
 
 ## Usage

@@ -4,6 +4,24 @@
 `Cargo.toml`. See the [publishing checklist](../../docs/development.md#publishing-sdk-crates)
 for release order.
 
+## 1.0.1 — 2026-11-29
+
+Wire-contract patch. No change to the `BatataClient` / `ConfigService` /
+`NamingService` public API; the fixes are in the shared HTTP wire models and
+the TLS helper.
+
+### Fixed
+
+- All four `ConfigBasicInfo` wire models now declare the full upstream 11
+  fields (`desc`, `configTags` included) and serialize `id` with
+  `batata_api::serde_ext::string_i64`. Nested detail models inherit `desc` /
+  `configTags` from `ConfigBasicInfo` instead of redeclaring them, which
+  previously produced duplicate keys under `flatten`.
+- Direct gRPC/HTTP client construction applies the configured TLS options and
+  read timeout consistently; bad PEM input still fails at configuration time.
+- Chrono was replaced by `time` throughout the dependency closure (MSRV stays
+  1.89).
+
 ## 1.0.0 — 2026-11-13
 
 First release built from the [`easynet-cn/batata`](https://github.com/easynet-cn/batata)

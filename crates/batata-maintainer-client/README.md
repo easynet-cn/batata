@@ -12,7 +12,7 @@ configuration, naming, AI (MCP / agent), plugin and import/export management.
 
 ```toml
 [dependencies]
-batata-maintainer-client = "1.0.0"
+batata-maintainer-client = "1.0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
