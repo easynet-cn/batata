@@ -1,0 +1,8 @@
+# Upstream Nacos commit that docs/compat/nacos/conf was synced from.
+# Deterministic gate:  python3 scripts/nacos_conf_drift.py --check-refs
+# Manual drift review: NACOS_SRC=~/work/github/easynet-cn/nacos \
+#                       python3 scripts/nacos_conf_drift.py --check-upstream
+commit=a82b95acd29f0a69c6701b4c7d9e68d423c58458
+sha256.application.properties=8c5fa146126a0e53c0372a3e0834bd0621d13546a5959e51abc5ced157170540
+sha256.mysql-schema.sql=bb07776e40ea27a89b5fbb6a4e8a720761c9211ee812ba3d6a1c8c658b6529a9
+sha256.pg-schema.sql=7e234f8413e7a94355d8372d63c60e1e9379c1ce89ed056c5b0e22b356b382e1

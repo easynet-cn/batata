@@ -9,13 +9,18 @@
 # Usage:
 #   scripts/diff-nacos-conf.sh
 #   NACOS_HOME=/path/to/nacos scripts/diff-nacos-conf.sh
+#   NACOS_CONF=/path/to/nacos/distribution/conf scripts/diff-nacos-conf.sh
+#
+# The default NACOS_HOME points at a binary distribution, which can lag the
+# source checkout. For the pinned reference files use nacos_conf_drift.py;
+# NACOS_CONF lets this script diff directly against a source distribution/conf.
 #
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BATATA_CONF="${REPO_ROOT}/conf"
 NACOS_HOME="${NACOS_HOME:-${HOME}/work/nacos}"
-NACOS_CONF="${NACOS_HOME}/conf"
+NACOS_CONF="${NACOS_CONF:-${NACOS_HOME}/conf}"
 
 # Files that exist in both Batata's runtime conf/ and Nacos' distribution conf/.
 SHARED_FILES=(

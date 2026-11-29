@@ -344,6 +344,16 @@ stage_check() {
         record_failure check "perf_paths self-test failed"
         guard_rc=1
     fi
+    if ! python3 "${SCRIPT_DIR}/nacos_conf_drift.py" --self-test \
+        > "$LOG_DIR/check-nacos-drift.log" 2>&1; then
+        record_failure check "nacos_conf_drift self-test failed"
+        guard_rc=1
+    fi
+    if ! python3 "${SCRIPT_DIR}/nacos_conf_drift.py" --check-refs \
+        >> "$LOG_DIR/check-nacos-drift.log" 2>&1; then
+        record_failure check "nacos reference files drifted from pin"
+        guard_rc=1
+    fi
     # Guard the sim-stage wiring. Checking the declaration line (not the whole
     # file) keeps this guard's own text from satisfying the check.
     local sim_line sim_wiring_ok=1
@@ -374,6 +384,8 @@ stage_check() {
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-perf-dispersion.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-perf-leader.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-perf-paths.log" 2>/dev/null \
+        || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-nacos-drift.log" 2>/dev/null \
+        || ! grep -q 'NACOS CONF PIN OK' "$LOG_DIR/check-nacos-drift.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-sim-wiring.log" 2>/dev/null; then
         record_failure check "script self-test artifacts missing or incomplete"
         guard_rc=1

@@ -7,7 +7,10 @@ Nacos files into `conf/`.
 - Upstream Nacos source: `distribution/conf/` (see the local checkout, e.g. `~/work/github/easynet-cn/nacos`)
 - Upstream Nacos binary distribution: `~/work/nacos/conf/`
 - Nacos reference files kept for comparison: [`conf/`](conf/) in this directory
-- To diff against a local Nacos distribution: `scripts/diff-nacos-conf.sh`
+- Upstream pin: [`UPSTREAM_PIN.txt`](conf/UPSTREAM_PIN.txt) = `a82b95acd29f0a69c6701b4c7d9e68d423c58458` (post-3.3.0-GA revision; the compatibility baseline itself remains 3.3.0 GA)
+- Verify the pinned bytes: `python3 scripts/nacos_conf_drift.py --check-refs` (wired into `regression.sh --only check`)
+- Detect upstream movement before a re-sync: `NACOS_SRC=~/work/github/easynet-cn/nacos python3 scripts/nacos_conf_drift.py --check-upstream`
+- To diff Batata's runtime config against a local Nacos distribution: `scripts/diff-nacos-conf.sh`. It defaults to `~/work/nacos`; set `NACOS_CONF` to a source checkout's `distribution/conf` to compare against source HEAD. The binary distribution can lag the source, so prefer the pin checks above for the reference files.
 
 ## Naming convention
 
@@ -29,15 +32,16 @@ Nacos files into `conf/`.
 | `nacos.console.contextPath` | `batata.console.context_path` | both empty by default |
 | `nacos.console.ui.enabled` | `batata.console.ui.enabled` | Batata serves [`batata-ui`](https://github.com/easynet-cn/batata-ui) from `console-ui/` |
 | _(none)_ | `batata.deployment.type` | Batata-only: `merged` / `server` / `console` / `serverWithMcp` |
+| `nacos.core.api.compatibility.enabled` (default `false`; replaces removed `*.admin.enabled` / `*.console.enabled`) | _(no switch)_ | Upstream gates deprecated v3 APIs; Batata keeps v1/v2/v3-compatible parameter handling in code, with no equivalent toggle |
 
 ### Datasource
 
 | Nacos | Batata | Notes |
 |---|---|---|
-| `spring.sql.init.platform` | `batata.sql.init.platform` | `mysql` / `postgresql` / empty (= embedded RocksDB) |
-| `db.url.0` (JDBC URL) | `batata.db.url` | Batata uses a plain URL, not JDBC |
-| `db.user` / `db.password` | _(encoded in `batata.db.url`)_ | |
-| `db.num` | _(N/A)_ | Batata uses a single datasource |
+| `spring.sql.init.platform` / `nacos.plugin.datasource-dialect.type` | `batata.sql.init.platform` | `mysql` / `postgresql` / empty (= embedded RocksDB); H2 is opt-in upstream and unsupported by Batata |
+| `nacos.plugin.datasource.db.url.0` (legacy `db.url.0`) | `batata.db.url` | Current upstream preferred key; legacy `db.*` remains an alias. Batata uses a plain URL, not JDBC |
+| `nacos.plugin.datasource.db.user` / `.password` (legacy `db.user` / `db.password`) | _(encoded in `batata.db.url`)_ | |
+| `nacos.plugin.datasource.db.num` (legacy `db.num`) | _(N/A)_ | Batata uses a single datasource |
 | _(none)_ | `batata.db.migration.enabled` | Batata-only: SeaORM auto-migration (recommended) |
 
 ### Cluster
@@ -53,15 +57,15 @@ Nacos files into `conf/`.
 
 | Nacos | Batata | Notes |
 |---|---|---|
-| `nacos.core.auth.enabled` | `batata.core.auth.enabled` | ⚠️ Nacos default `false`, Batata default **`true`** |
+| `nacos.core.auth.enabled` | `batata.core.auth.enabled` | Nacos default changed `false` → `true` in 3.3; Batata's shipped `conf/application.yml` is also `true` (typed struct without config is `false`) |
 | `nacos.core.auth.admin.enabled` | `batata.core.auth.admin.enabled` | |
 | `nacos.core.auth.console.enabled` | `batata.core.auth.console.enabled` | |
-| `nacos.core.auth.system.type` | `batata.core.auth.system.type` | `nacos` / `ldap` / `oauth` (Nacos calls OIDC `oidc`) |
+| `nacos.plugin.auth.type` (legacy `nacos.core.auth.system.type`) | `batata.core.auth.system.type` | `nacos` / `ldap` / `oauth` (Nacos calls OIDC `oidc`); legacy alias still accepted upstream |
 | `nacos.core.auth.server.identity.key` | `batata.core.auth.server.identity.key` | |
 | `nacos.core.auth.server.identity.value` | `batata.core.auth.server.identity.value` | |
-| `nacos.core.auth.plugin.nacos.token.secret.key` | `batata.core.auth.plugin.nacos.token.secret.key` | |
-| `nacos.core.auth.plugin.nacos.token.expire.seconds` | `batata.core.auth.plugin.nacos.token.expire.seconds` | both default `18000` |
-| `nacos.core.auth.caching.enabled` | `batata.core.auth.cache.*` | Batata splits cache TTL/capacity per area |
+| `nacos.plugin.auth.nacos.token.secret.key` (legacy `nacos.core.auth.plugin.nacos.token.secret.key`) | `batata.core.auth.plugin.nacos.token.secret.key` | |
+| `nacos.plugin.auth.nacos.token.expire.seconds` (legacy `nacos.core.auth.plugin.nacos.token.expire.seconds`) | `batata.core.auth.plugin.nacos.token.expire.seconds` | both default `18000` |
+| `nacos.plugin.auth.nacos.caching.enabled` (legacy `nacos.core.auth.caching.enabled`) | `batata.core.auth.cache.*` | Batata splits cache TTL/capacity per area |
 
 ### gRPC
 
@@ -79,6 +83,14 @@ Nacos files into `conf/`.
 |---|---|---|
 | `nacos.ai.mcp.registry.enabled` | `batata.ai.mcp.registry.enabled` | |
 | `nacos.ai.registry.port` (Nacos 3.x) / `nacos.ai.mcp.registry.port` | `batata.ai.mcp.registry.port` | both default `9080` |
+
+The pinned 3.3.x reference also adds `nacos.ai.resource.search.*`, `nacos.ai.ard.*`,
+`nacos.ai.rad.capacity.*`, `nacos.plugin.ai-resource-import.*` and
+`nacos.console.ai.mcp.import.*`. Batata's AI resource search runs whenever its tables
+exist and has no config knobs, so the upstream search/ARD/RAD keys have no Batata
+equivalent (see [`ai/README.md`](ai/README.md)). Batata serves
+`/v3/console/ai/mcp/importToolsFromMcp` but has no upstream-style private-address
+allow-list switch yet; treat that as an unported upstream guard, not a Batata key.
 
 ### Istio MCP
 
@@ -106,10 +118,11 @@ They are **not** read by Batata at runtime.
 
 | File | Nacos origin |
 |---|---|
+| `UPSTREAM_PIN.txt` | batata-maintained pin + digests (not an upstream file) |
 | `application.properties` | `distribution/conf/application.properties` |
 | `cluster.conf.example` | `distribution/conf/cluster.conf.example` |
-| `mysql-schema.sql` | Nacos binary `conf/mysql-schema.sql` |
-| `pg-schema.sql` | Nacos binary `conf/pg-schema.sql` |
+| `mysql-schema.sql` | `plugin-default-impl/nacos-default-datasource-plugin/nacos-datasource-plugin-mysql/src/main/resources/META-INF/mysql-schema.sql` |
+| `pg-schema.sql` | `plugin-default-impl/nacos-default-datasource-plugin/nacos-datasource-plugin-postgresql/src/main/resources/META-INF/pg-schema.sql` |
 | `pg-grant-nacos-readwrite.sql` | Nacos binary `conf/pg-grant-nacos-readwrite.sql` |
 | `pg-upgrade-null-tenant-id.sql` | Nacos binary `conf/pg-upgrade-null-tenant-id.sql` |
 | `1.4.0-ipv6_support-update.sql` | `distribution/conf/1.4.0-ipv6_support-update.sql` |

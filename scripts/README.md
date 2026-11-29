@@ -127,6 +127,7 @@ scripts/
 ├── perf_dispersion.py              # Reject medians whose rounds mix distinct populations
 ├── perf_leader.py                  # Attribute each round to the Raft leader that served it
 ├── perf_paths.py                   # Split rounds into leader-local / forwarded medians
+├── nacos_conf_drift.py             # Pinned Nacos reference config drift guard (check stage)
 ├── regression.sh                   # Unified regression gate (see "Regression Gate")
 ├── regression_whitelist.txt        # Known-failure baseline for the gate
 ├── regression_perf_baseline.txt    # Performance anchors for `regression.sh --perf`
@@ -549,14 +550,22 @@ result lands in `logs/perf-<case>-raft-health.log` and in the report's advisory
 section. It is **diagnostic, not a gate**: the driver SIGTERMs all three nodes
 between rounds, and a peer disappearing during shutdown can emit a
 `steady_state_election` WARN just before the shutdown marker. The matrix stage
-remains the authoritative Raft health gate. The `check` stage runs six script
+remains the authoritative Raft health gate. The `check` stage runs seven script
 self-tests (`sdk_port_guard.sh`, `raft_health_check.py`,
 `perf_observability.py`, `perf_dispersion.py`, `perf_leader.py`,
-`perf_paths.py`) plus a static `sim`-stage wiring guard, and asserts that each
-artifact exists and contains its PASS marker; the perf helpers also verify
+`perf_paths.py`, `nacos_conf_drift.py`) plus a static `sim`-stage wiring guard,
+and asserts that each artifact exists and contains its PASS marker; the perf helpers also verify
 statically that the shell wiring in `stage_perf`/`stage_check` has not been
 dropped. The wiring guard checks the `SIM_TESTS` declaration line itself, so
 its own text cannot satisfy it.
+
+`nacos_conf_drift.py` keeps `docs/compat/nacos/conf` honest. The three synced
+reference files are pinned by commit and SHA-256 in `UPSTREAM_PIN.txt`;
+`--check-refs` is deterministic and runs in the `check` stage, so an accidental
+edit to a reference file blocks the gate. `--check-upstream` is a manual
+pre-sync review: it fails when the local upstream checkout has moved beyond the
+pin (set `NACOS_SRC` to the source checkout, not the stale binary distribution).
+Re-sync must update the files, the pin digests and the commit together.
 
 It needs `target/release/batata-server`; without it the stage is skipped with a
 warning rather than failing (a release build can take several minutes and
