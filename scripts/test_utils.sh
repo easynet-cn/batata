@@ -325,16 +325,41 @@ start_server() {
     log_info "Server started with PID ${SERVER_PID}"
 }
 
-# Stop server by PID
+# Stop server by PID: SIGTERM, bounded poll, then SIGKILL if it is wedged.
+# `ps` state is checked because `kill -0` still succeeds for a zombie child
+# until `wait` reaps it.
 # Usage: stop_server [pid]
 stop_server() {
     local pid="${1:-$SERVER_PID}"
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-        log_info "Stopping server (PID=${pid})..."
-        kill "$pid" 2>/dev/null
-        wait "$pid" 2>/dev/null
-        log_info "Server stopped"
+    local state=""
+    [ -n "$pid" ] || return 0
+
+    state=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+    if ! kill -0 "$pid" 2>/dev/null || [ "${state#Z}" != "$state" ]; then
+        return 0
     fi
+
+    log_info "Stopping server (PID=${pid})..."
+    kill "$pid" 2>/dev/null || true
+
+    local deadline=$(( $(date +%s) + 10 ))
+    while kill -0 "$pid" 2>/dev/null; do
+        state=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+        [ "${state#Z}" != "$state" ] && break
+        [ "$(date +%s)" -ge "$deadline" ] && break
+        sleep 0.2
+    done
+
+    if kill -0 "$pid" 2>/dev/null; then
+        state=$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+        if [ "${state#Z}" = "$state" ]; then
+            log_info "Server did not exit within 10s; sending SIGKILL (PID=${pid})..."
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+    fi
+
+    wait "$pid" 2>/dev/null || true
+    log_info "Server stopped"
 }
 
 # ==============================================================================

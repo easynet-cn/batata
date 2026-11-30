@@ -241,12 +241,15 @@ pub struct RaftNode {
 
     /// Test-only in-process forward override. `None` in production. A plain
     /// `std::sync::RwLock` keeps the hot write path free of async lock polls.
+    #[cfg(any(test, feature = "test-seams"))]
     test_forward: std::sync::RwLock<Option<TestForwardOverride>>,
     /// Whether a test forward override suppresses the local `client_write`.
     /// Default `true` keeps the pure forwarding proof deterministic; the
     /// timeout proof clears it so the local write is actually proposed first.
+    #[cfg(any(test, feature = "test-seams"))]
     test_forward_suppresses_local: std::sync::atomic::AtomicBool,
     /// Test-only override for the local `client_write` deadline.
+    #[cfg(any(test, feature = "test-seams"))]
     test_client_write_deadline: std::sync::RwLock<Option<Duration>>,
 }
 
@@ -389,8 +392,11 @@ impl RaftNode {
                 write_guard: super::write_guard::new_shared_write_guard(),
                 leader_channel: tokio::sync::Mutex::new(None),
                 stored_voter_ids,
+                #[cfg(any(test, feature = "test-seams"))]
                 test_forward: std::sync::RwLock::new(None),
+                #[cfg(any(test, feature = "test-seams"))]
                 test_forward_suppresses_local: std::sync::atomic::AtomicBool::new(true),
+                #[cfg(any(test, feature = "test-seams"))]
                 test_client_write_deadline: std::sync::RwLock::new(None),
             },
             db,
@@ -472,12 +478,14 @@ impl RaftNode {
     /// instead of tonic. Production code never installs one, so retry and
     /// wire behaviour are unchanged.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub async fn __test_set_forward_override(&self, forward: Option<TestForwardOverride>) {
         *self.test_forward.write().expect("test seam lock poisoned") = forward;
     }
 
     /// Control whether a test forward override suppresses the local write.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub async fn __test_set_forward_suppresses_local(&self, suppress: bool) {
         self.test_forward_suppresses_local
             .store(suppress, std::sync::atomic::Ordering::SeqCst);
@@ -489,6 +497,7 @@ impl RaftNode {
     /// derived deadline. Used to deterministically exercise the
     /// "committed but waiter timed out" duplicate-apply case.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub async fn __test_set_client_write_deadline(&self, deadline: Option<Duration>) {
         *self
             .test_client_write_deadline
@@ -696,28 +705,38 @@ impl RaftNode {
             return Err(e.into());
         }
 
-        // Both seams are read synchronously (no async lock poll on the hot
-        // write path) and cloned out of the guard. Production leaves both
-        // `None`.
+        // Test seams are read synchronously (no async lock poll on the hot
+        // write path) and cloned out of the guard. A default build has neither
+        // field, so these branches compile away entirely.
+        #[cfg(any(test, feature = "test-seams"))]
         let test_forward = self
             .test_forward
             .read()
             .expect("test seam lock poisoned")
             .clone();
+        #[cfg(not(any(test, feature = "test-seams")))]
+        let test_forward: Option<TestForwardOverride> = None;
+
+        #[cfg(any(test, feature = "test-seams"))]
         let write_deadline = self
             .test_client_write_deadline
             .read()
             .expect("test seam lock poisoned")
             .unwrap_or(timing.client_write);
+        #[cfg(not(any(test, feature = "test-seams")))]
+        let write_deadline = timing.client_write;
 
         // Try local client_write first (succeeds if this node is the leader).
         // Bound it: openraft has no deadline of its own, and a leadership
         // change used to leave this future pending until the client gave up.
         // A test forward override suppresses the local write entirely so the
         // forwarding path can be exercised deterministically in-process.
+        #[cfg(any(test, feature = "test-seams"))]
         let suppress_local = self
             .test_forward_suppresses_local
             .load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(any(test, feature = "test-seams")))]
+        let suppress_local = false;
         let local_write = if test_forward.is_some() && suppress_local {
             None
         } else {
@@ -1432,23 +1451,63 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), vec!["validate"]);
     }
 
-    /// Source guard for the in-process test seams: both stay `None` at
-    /// construction and the forward override is the only test branch in the
-    /// write path. Production still calls the gRPC forwarder.
+    /// Source guard for the in-process test seams: every field, initializer and
+    /// setter is behind the non-default `test-seams` feature, the overrides stay
+    /// `None` when enabled, and the real gRPC forwarder remains intact.
     #[test]
     fn test_seams_default_to_none_and_do_not_change_production_forwarding() {
+        fn assert_gated(src: &str, needle: &str) {
+            let pos = src
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}"));
+            // Walk backwards from the item, skipping only blank lines and
+            // doc/attribute lines. Any code line before the cfg means the
+            // item is not actually gated.
+            for line in src[..pos].lines().rev() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#[doc(")
+                {
+                    continue;
+                }
+                assert!(
+                    trimmed.starts_with("#[cfg("),
+                    "{needle} is not directly cfg-gated (found {trimmed})"
+                );
+                assert!(
+                    trimmed.contains("feature = \"test-seams\""),
+                    "{needle} must be behind the non-default test-seams feature"
+                );
+                assert!(
+                    !trimmed.contains("#[cfg(not("),
+                    "{needle} must be behind an opt-in cfg, not a negative one"
+                );
+                return;
+            }
+            panic!("{needle} is not cfg-gated");
+        }
+
         let src = include_str!("node.rs");
         let tests_start = src
             .find("#[cfg(test)]\nmod tests")
             .expect("tests module must exist");
         let production = &src[..tests_start];
+        for needle in [
+            "test_forward: std::sync::RwLock<Option<TestForwardOverride>>,",
+            "test_forward_suppresses_local: std::sync::atomic::AtomicBool,",
+            "test_client_write_deadline: std::sync::RwLock<Option<Duration>>,",
+            "pub async fn __test_set_forward_override",
+            "pub async fn __test_set_forward_suppresses_local",
+            "pub async fn __test_set_client_write_deadline",
+        ] {
+            assert_gated(production, needle);
+        }
         assert!(
             production.contains("test_forward: std::sync::RwLock::new(None)"),
-            "forward override must be unset in production"
+            "forward override must be unset when the feature is enabled"
         );
         assert!(
             production.contains("test_client_write_deadline: std::sync::RwLock::new(None)"),
-            "deadline override must be unset in production"
+            "deadline override must be unset when the feature is enabled"
         );
         assert!(
             production.contains("match test_forward.as_ref()"),

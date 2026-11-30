@@ -36,7 +36,10 @@ pub use instance::{InstancePatch, apply_instance_patch};
 
 pub use empty_service_cleaner::EmptyServiceCleaner;
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashSet},
+    sync::Arc,
+};
 
 use dashmap::DashMap;
 
@@ -130,9 +133,12 @@ pub struct NamingService {
     connection_instances: Arc<DashMap<String, HashSet<(String, String)>>>,
     /// Connections currently being deregistered (prevents concurrent register during cleanup)
     closing_connections: Arc<DashMap<String, ()>>,
-    /// Index: namespace@@group prefix -> set of service names.
-    /// Enables O(page_size) list_services instead of O(total_services) full scan.
-    service_name_index: Arc<DashMap<String, HashSet<String>>>,
+    /// Index: namespace@@group prefix -> sorted set of service names.
+    /// `BTreeSet` keeps names in lexical order so `list_services` only walks
+    /// `offset + page_size` entries instead of cloning and sorting the whole
+    /// group on every request. Insert/remove cost rises from O(1) to O(log N)
+    /// in the number of services in one group.
+    service_name_index: Arc<DashMap<String, BTreeSet<String>>>,
     /// Key: service_key, Value: timestamp (ms) at which the service first became
     /// empty (no instances). Consumed by the empty-service reaper
     /// (`clean_empty_services`). Deliberately *not* the generic revision timestamp:

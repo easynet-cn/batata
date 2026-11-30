@@ -271,6 +271,16 @@ extract_fn() {
     ' "${SCRIPT_DIR}/regression.sh"
 }
 
+# Same as extract_fn but for a helper script. Keeping the target file explicit
+# prevents the guard's own source text from satisfying its assertions.
+extract_fn_from() {
+    awk -v sig="$1" '
+        index($0, sig) == 1 { inside = 1 }
+        inside { print }
+        inside && $0 == "}" { exit }
+    ' "$2"
+}
+
 # The three guards below are callable on their own so they can be exercised
 # without paying for cargo check; stage_check aggregates their verdicts.
 
@@ -290,6 +300,7 @@ guard_sim_wiring() {
     load_body=$(extract_fn 'load_sim_tests() {')
     grep -q 'load_sim_tests' <<< "$sim_body" || sim_wiring_ok=0
     grep -Fq '${SIM_TESTS[@]}' <<< "$sim_body" || sim_wiring_ok=0
+    grep -Fq -- '--features test-seams' <<< "$sim_body" || sim_wiring_ok=0
     grep -q 'SIM_TESTS_FILE' <<< "$load_body" || sim_wiring_ok=0
     # A hardcoded array would shadow the file again. The backslash in this
     # pattern keeps the guard's own source from matching it.
@@ -303,6 +314,28 @@ guard_sim_wiring() {
     echo "SELF-TEST FAIL: sim stage wiring incomplete" \
         > "$LOG_DIR/check-sim-wiring.log"
     record_failure check "sim stage wiring missing or incomplete"
+    return 1
+}
+
+# The shared stop_server helper must wedge-proof teardown: SIGTERM, bounded
+# poll, SIGKILL escalation, and zombie-state detection via ps.
+guard_server_teardown() {
+    local body ok=1
+    body=$(extract_fn_from 'stop_server() {' "${SCRIPT_DIR}/test_utils.sh")
+    [ -n "$body" ] || ok=0
+    grep -Fq 'kill -9' <<< "$body" || ok=0
+    grep -Fq 'while kill -0' <<< "$body" || ok=0
+    grep -Fq 'sleep 0.2' <<< "$body" || ok=0
+    grep -Fq 'ps -o stat=' <<< "$body" || ok=0
+    grep -Fq 'wait "$pid"' <<< "$body" || ok=0
+    if [ "$ok" -eq 1 ]; then
+        echo "SELF-TEST PASS: stop_server escalates to SIGKILL after bounded poll" \
+            > "$LOG_DIR/check-server-teardown.log"
+        return 0
+    fi
+    echo "SELF-TEST FAIL: stop_server teardown guard failed" \
+        > "$LOG_DIR/check-server-teardown.log"
+    record_failure check "stop_server lost bounded SIGKILL teardown"
     return 1
 }
 
@@ -482,6 +515,7 @@ stage_check() {
         guard_rc=1
     fi
     guard_sim_wiring || guard_rc=1
+    guard_server_teardown || guard_rc=1
 
     guard_crate_coverage || guard_rc=1
     guard_matrix_wiring || guard_rc=1
@@ -500,6 +534,7 @@ stage_check() {
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-nacos-drift.log" 2>/dev/null \
         || ! grep -q 'NACOS CONF PIN OK' "$LOG_DIR/check-nacos-drift.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-sim-wiring.log" 2>/dev/null \
+        || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-server-teardown.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-crate-coverage.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-matrix-results.log" 2>/dev/null; then
         record_failure check "script self-test artifacts missing or incomplete"
@@ -612,7 +647,7 @@ stage_sim() {
     local rc=0 test log test_rc passed failed
     for test in "${SIM_TESTS[@]}"; do
         log="$LOG_DIR/sim-${test}.log"
-        cargo test -p batata-consistency --test "$test" --no-fail-fast > "$log" 2>&1
+        cargo test -p batata-consistency --test "$test" --features test-seams --no-fail-fast > "$log" 2>&1
         test_rc=$?
         passed=$(awk '/^test result:/{for(i=1;i<=NF;i++) if($i=="passed;") s+=$(i-1)} END{print s+0}' "$log")
         failed=$(awk '/^test result:/{for(i=1;i<=NF;i++) if($i=="failed;") s+=$(i-1)} END{print s+0}' "$log")

@@ -78,7 +78,7 @@ jobs:
 
       - name: cargo clippy --workspace --all-targets -- -D warnings
         if: always()
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --features batata-consistency/test-seams -- -D warnings
 
       # The unit stage of scripts/regression.sh covers 24 workspace members at
       # --full; batata-integration-tests needs a live server and is owned by
@@ -86,4 +86,4 @@ jobs:
       # check above is a separate build matrix).
       - name: cargo test --workspace --exclude batata-integration-tests --no-fail-fast
         if: always()
-        run: cargo test --workspace --exclude batata-integration-tests --no-fail-fast
+        run: cargo test --workspace --exclude batata-integration-tests --features batata-consistency/test-seams --no-fail-fast

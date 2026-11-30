@@ -6,7 +6,7 @@ use batata_server::service::naming::NamingService;
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 fn create_test_instance(ip: &str, port: i32) -> Instance {
     Instance {
@@ -212,6 +212,103 @@ fn bench_list_services(c: &mut Criterion) {
     });
 }
 
+/// Scaling curve for service-list pagination.
+///
+/// `list_services` currently clones every name in the index into a `Vec` and
+/// sorts the whole vector before slicing, so cost should grow with N even for
+/// page 1. Three shapes are measured per N:
+///   - `group/page1`:  direct index lookup + full sort + first page
+///   - `group/deep`:   direct index lookup + full sort + last page
+///   - `all-groups/p1`: cross-group scan + HashSet dedup + full sort
+fn bench_list_services_scaling(c: &mut Criterion) {
+    let mut group = c.benchmark_group("list_services_scaling");
+
+    for n in [100usize, 1_000, 10_000] {
+        let naming = NamingService::new();
+        let by_group = NamingService::new();
+
+        for i in 0..n {
+            let name = format!("service-{i:05}");
+            naming.register_instance(
+                "public",
+                "DEFAULT_GROUP",
+                &name,
+                create_test_instance("192.168.1.1", 8000 + i as i32),
+            );
+            by_group.register_instance(
+                "public",
+                &format!("GROUP-{:02}", i % 10),
+                &name,
+                create_test_instance("192.168.1.1", 9000 + i as i32),
+            );
+        }
+
+        let deep_page = ((n / 20).max(1)) as i32;
+
+        group.bench_with_input(BenchmarkId::new("group/page1", n), &n, |b, _| {
+            b.iter(|| {
+                naming.list_services(
+                    black_box("public"),
+                    black_box("DEFAULT_GROUP"),
+                    black_box(1),
+                    black_box(20),
+                )
+            })
+        });
+
+        group.bench_with_input(BenchmarkId::new("group/deep", n), &n, |b, _| {
+            b.iter(|| {
+                naming.list_services(
+                    black_box("public"),
+                    black_box("DEFAULT_GROUP"),
+                    black_box(deep_page),
+                    black_box(20),
+                )
+            })
+        });
+
+        group.bench_with_input(BenchmarkId::new("all-groups/page1", n), &n, |b, _| {
+            b.iter(|| {
+                by_group.list_services(
+                    black_box("public"),
+                    black_box(""),
+                    black_box(1),
+                    black_box(20),
+                )
+            })
+        });
+    }
+
+    group.finish();
+}
+
+/// Cost of the index write that changed from `HashSet` to `BTreeSet`.
+/// Both implementations live in one process, so the A/B has no cross-run
+/// noise. The probe is already present, isolating the search/compare cost of
+/// an insert rather than the (identical) allocation of a new name.
+fn bench_service_name_index_insert(c: &mut Criterion) {
+    let mut group = c.benchmark_group("service_name_index_insert");
+
+    for n in [100usize, 1_000, 10_000] {
+        let names: Vec<String> = (0..n).map(|i| format!("service-{i:05}")).collect();
+        let hash_set: HashSet<String> = names.iter().cloned().collect();
+        let btree_set: BTreeSet<String> = names.iter().cloned().collect();
+        let probe = names[n / 2].clone();
+
+        group.bench_with_input(BenchmarkId::new("HashSet", n), &probe, |b, probe| {
+            let mut set = hash_set.clone();
+            b.iter(|| set.insert(black_box(probe.clone())))
+        });
+
+        group.bench_with_input(BenchmarkId::new("BTreeSet", n), &probe, |b, probe| {
+            let mut set = btree_set.clone();
+            b.iter(|| set.insert(black_box(probe.clone())))
+        });
+    }
+
+    group.finish();
+}
+
 fn bench_deregister_instance(c: &mut Criterion) {
     c.bench_function("deregister_instance", |b| {
         b.iter_batched(
@@ -320,6 +417,8 @@ criterion_group!(
     bench_subscribe,
     bench_get_subscribers,
     bench_list_services,
+    bench_list_services_scaling,
+    bench_service_name_index_insert,
     bench_deregister_instance,
     bench_instance_count_scaling,
     bench_get_instances_with_metadata,

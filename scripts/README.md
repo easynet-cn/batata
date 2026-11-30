@@ -431,6 +431,12 @@ a log is empty, reports zero passed cases, or lacks `test result: ok.`.
 The matrix stage remains the authoritative Raft health gate; `sim` validates
 the consensus contract, not runtime health.
 
+`deterministic_raft_simulation` is a `required-features` test target:
+`stage_sim` passes `--features test-seams`, and CI enables
+`batata-consistency/test-seams` for clippy/test. Default builds (including
+release) compile without the forwarding/deadline seams, so they cannot be
+installed from shipped code.
+
 Exit code is `0` only when nothing outside the whitelist failed.
 
 ### Reports
@@ -601,15 +607,16 @@ between rounds, and a peer disappearing during shutdown can emit a
 remains the authoritative Raft health gate. The `check` stage runs seven script
 self-tests (`sdk_port_guard.sh`, `raft_health_check.py`,
 `perf_observability.py`, `perf_dispersion.py`, `perf_leader.py`,
-`perf_paths.py`, `nacos_conf_drift.py`) plus three additional guards: the sim
-suite source-of-truth/wiring check, the 24-crate workspace coverage check with
-its one explicit live-server exclusion, and
-the matrix result-status parser self-test plus its `stage_matrix` wiring
-check. It asserts that each artifact exists and contains its PASS marker; the
-perf helpers also verify statically that the shell wiring in
-`stage_perf`/`stage_check` has not been dropped. The static guards read one
-function body at a time via `extract_fn`, so their own source text cannot
-satisfy them, and none greps a `SIM_TESTS` declaration in `regression.sh`.
+`perf_paths.py`, `nacos_conf_drift.py`) plus four additional guards: the sim
+suite source-of-truth/wiring check (including `--features test-seams`), the
+shared `stop_server` SIGTERM→poll→SIGKILL guard, the 24-crate workspace
+coverage check with its one explicit live-server exclusion, and the matrix
+result-status parser self-test plus its `stage_matrix` wiring check. It asserts
+that each artifact exists and contains its PASS marker; the perf helpers also
+verify statically that the shell wiring in `stage_perf`/`stage_check` has not
+been dropped. The static guards read one function body at a time via
+`extract_fn` / `extract_fn_from`, so their own source text cannot satisfy them,
+and none greps a `SIM_TESTS` declaration in `regression.sh`.
 
 `nacos_conf_drift.py` keeps `docs/compat/nacos/conf` honest. The three synced
 reference files are pinned by commit and SHA-256 in `UPSTREAM_PIN.txt`;

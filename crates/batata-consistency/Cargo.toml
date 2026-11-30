@@ -8,6 +8,12 @@ license.workspace = true
 repository.workspace = true
 description = "Raft and Distro consensus protocols for Batata"
 
+[features]
+default = []
+# Enables in-process forwarding/deadline seams used by deterministic tests.
+# Never enabled by a shipped binary; stage_sim opts in explicitly.
+test-seams = []
+
 [dependencies]
 batata-common = { workspace = true }
 batata-server-api = { workspace = true }
@@ -52,6 +58,10 @@ tempfile = { workspace = true }
 criterion = { workspace = true }
 # Only the blocking-dispatch bench needs a multi-thread runtime for context.
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[[test]]
+name = "deterministic_raft_simulation"
+required-features = ["test-seams"]
 
 [[bench]]
 name = "raft_serialization_bench"

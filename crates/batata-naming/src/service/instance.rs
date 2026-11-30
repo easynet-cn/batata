@@ -2,7 +2,7 @@
 
 use batata_common::datetime::DateTimeExt;
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -558,8 +558,11 @@ impl NamingService {
         self.services.len()
     }
 
-    /// List all services in a namespace.
-    /// Uses the service_name_index for O(1) prefix lookup instead of scanning all services.
+    /// List all services in a namespace, in stable lexical order.
+    ///
+    /// `service_name_index` is a `BTreeSet`, so names arrive already sorted and
+    /// deduplicated. Page selection walks at most `offset + page_size` entries
+    /// instead of cloning and sorting the whole group on every request.
     pub fn list_services(
         &self,
         namespace: &str,
@@ -567,45 +570,42 @@ impl NamingService {
         page_no: i32,
         page_size: i32,
     ) -> (i32, Vec<String>) {
-        let mut all_names: Vec<String> = if group_name.is_empty() {
-            // No group filter: collect from all groups matching the namespace
-            let ns_prefix = format!("{}@@", namespace);
-            let mut name_set = std::collections::HashSet::new();
-            for entry in self.service_name_index.iter() {
-                if entry.key().starts_with(&ns_prefix) {
-                    for name in entry.value().iter() {
-                        name_set.insert(name.clone());
-                    }
-                }
-            }
-            name_set.into_iter().collect()
-        } else {
-            // Specific group: direct O(1) lookup
-            let prefix = format!("{}@@{}", namespace, group_name);
-            self.service_name_index
-                .get(&prefix)
-                .map(|names| names.iter().cloned().collect())
-                .unwrap_or_default()
-        };
-
-        all_names.sort(); // deterministic ordering for pagination
-
-        let total = all_names.len() as i32;
-
         // Mirrors `ServiceUtil.pageServiceName`: a negative offset is clamped
         // to 0, so `pageNo <= 0` yields the first page instead of wrapping a
         // negative `i32` through `as usize` into an enormous `skip`. Saturating
         // arithmetic keeps `pageSize = i32::MAX` (used by the admin list to
         // fetch everything in one page) from overflowing.
         let offset = (page_no.saturating_sub(1)).max(0) as i64 * page_size.max(0) as i64;
-        let start = (offset as usize).min(all_names.len());
-        let paginated = all_names
-            .into_iter()
-            .skip(start)
-            .take(page_size.max(0) as usize)
-            .collect();
+        let page_size = page_size.max(0) as usize;
 
-        (total, paginated)
+        if group_name.is_empty() {
+            // No group filter: merge every group matching the namespace. The
+            // BTreeSet deduplicates and keeps the merged result ordered, so no
+            // separate HashSet or final sort is needed.
+            let ns_prefix = format!("{}@@", namespace);
+            let mut names = BTreeSet::new();
+            for entry in self.service_name_index.iter() {
+                if entry.key().starts_with(&ns_prefix) {
+                    for name in entry.value().iter() {
+                        names.insert(name.clone());
+                    }
+                }
+            }
+            let total = names.len() as i32;
+            let start = (offset as usize).min(names.len());
+            let paginated = names.into_iter().skip(start).take(page_size).collect();
+            (total, paginated)
+        } else {
+            // Specific group: direct lookup with ordered iteration.
+            let prefix = format!("{}@@{}", namespace, group_name);
+            let Some(names) = self.service_name_index.get(&prefix) else {
+                return (0, Vec::new());
+            };
+            let total = names.len() as i32;
+            let start = (offset as usize).min(names.len());
+            let paginated = names.iter().skip(start).take(page_size).cloned().collect();
+            (total, paginated)
+        }
     }
 
     /// Batch register instances (reconciliation model)
