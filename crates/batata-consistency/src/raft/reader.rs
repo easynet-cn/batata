@@ -101,13 +101,18 @@ impl RocksDbReader {
 
     // ==================== Config Operations ====================
 
-    /// Get a single config by data_id, group, and tenant
-    pub fn get_config(
+    /// Get a single config as its typed record.
+    ///
+    /// This is the hot-path read: callers that own the config state can use
+    /// the decoded `StoredConfig` directly instead of paying a second pass
+    /// through `serde_json::Value`. The wire-facing [`Self::get_config`]
+    /// delegates here, so there is exactly one decode path to keep correct.
+    pub fn get_config_typed(
         &self,
         data_id: &str,
         group: &str,
         tenant: &str,
-    ) -> anyhow::Result<Option<serde_json::Value>> {
+    ) -> anyhow::Result<Option<StoredConfig>> {
         let key = RocksStateMachine::config_key(data_id, group, tenant);
         let cf = self.cf_handle(CF_CONFIG)?;
         match self
@@ -118,10 +123,27 @@ impl RocksDbReader {
             Some(bytes) => {
                 let stored: StoredConfig = bincode::deserialize(&bytes)
                     .map_err(|e| anyhow::anyhow!("StoredConfig decode error: {}", e))?;
-                Ok(Some(serde_json::to_value(&stored)?))
+                Ok(Some(stored))
             }
             None => Ok(None),
         }
+    }
+
+    /// Get a single config by data_id, group, and tenant as a JSON value.
+    ///
+    /// Wire-compatible wrapper around [`Self::get_config_typed`]; the JSON
+    /// representation stays byte-for-byte the same as before the typed path
+    /// was introduced.
+    pub fn get_config(
+        &self,
+        data_id: &str,
+        group: &str,
+        tenant: &str,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        self.get_config_typed(data_id, group, tenant)?
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(Into::into)
     }
 
     /// List all configs, optionally filtered by tenant prefix
@@ -1165,6 +1187,95 @@ mod tests {
 
         let count = reader.count_configs("other").unwrap();
         assert_eq!(count, 0);
+    }
+
+    /// The typed hot path must be exactly the record behind the JSON path:
+    /// same fields, same optional values, and the same `None` for a miss.
+    #[tokio::test]
+    async fn get_config_typed_matches_the_json_path() {
+        let (db, _tmp_dir): (Arc<DB>, TempDir) = create_test_db().await;
+        let stored = StoredConfig {
+            data_id: "typed-data".to_string(),
+            group: "DEFAULT_GROUP".to_string(),
+            tenant: "public".to_string(),
+            content: "key=value".to_string(),
+            md5: "abc123".to_string(),
+            config_type: Some("properties".to_string()),
+            app_name: Some("app".to_string()),
+            config_tags: Some("a,b".to_string()),
+            desc: None,
+            r#use: Some("api".to_string()),
+            effect: None,
+            schema: Some("json".to_string()),
+            encrypted_data_key: None,
+            src_user: Some("alice".to_string()),
+            src_ip: None,
+            created_time: 11,
+            modified_time: 22,
+        };
+        let key = RocksStateMachine::config_key("typed-data", "DEFAULT_GROUP", "public");
+        let cf = db.cf_handle(CF_CONFIG).unwrap();
+        db.put_cf(cf, key.as_bytes(), bincode::serialize(&stored).unwrap())
+            .unwrap();
+        let reader = RocksDbReader::new(db);
+
+        let typed = reader
+            .get_config_typed("typed-data", "DEFAULT_GROUP", "public")
+            .unwrap()
+            .expect("typed config present");
+        assert_eq!(
+            serde_json::to_value(&typed).unwrap(),
+            serde_json::to_value(&stored).unwrap(),
+            "typed read must reproduce every stored field"
+        );
+        let json = reader
+            .get_config("typed-data", "DEFAULT_GROUP", "public")
+            .unwrap()
+            .expect("json config present");
+        assert_eq!(json, serde_json::to_value(&typed).unwrap());
+        assert_eq!(json["content"].as_str(), Some("key=value"));
+        assert_eq!(json["r#use"].as_str(), None);
+        assert_eq!(json["use"].as_str(), Some("api"));
+        assert_eq!(json["desc"].as_str(), None);
+
+        assert!(
+            reader
+                .get_config_typed("missing", "DEFAULT_GROUP", "public")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            reader
+                .get_config("missing", "DEFAULT_GROUP", "public")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// Architecture guard: the JSON path must delegate to the typed one so a
+    /// future field cannot be decoded differently by the two entry points.
+    #[test]
+    fn get_config_delegates_to_the_typed_path() {
+        let src = include_str!("reader.rs");
+        let tests_start = src
+            .find("#[cfg(test)]\nmod tests")
+            .expect("tests module must exist");
+        let production = &src[..tests_start];
+        let start = production
+            .find("pub fn get_config(")
+            .expect("get_config must exist");
+        let end = production
+            .find("/// List all configs")
+            .expect("next method must exist");
+        let body = &production[start..end];
+        assert!(
+            body.contains("self.get_config_typed(data_id, group, tenant)"),
+            "get_config must delegate to get_config_typed"
+        );
+        assert!(
+            !body.contains("bincode::deserialize"),
+            "get_config must not decode stored bytes independently"
+        );
     }
 
     #[tokio::test]

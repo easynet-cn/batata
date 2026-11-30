@@ -27,7 +27,8 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::RwLock;
@@ -35,11 +36,13 @@ use tokio::sync::RwLock;
 use batata_consistency::bincode;
 use batata_consistency::raft::SnapshotFile;
 use batata_consistency::raft::log_store::RocksLogStore;
+use batata_consistency::raft::node::TestForwardOverride;
 use batata_consistency::raft::request::{ConfigPublishPayload, RaftRequest, RaftResponse};
 use batata_consistency::raft::state_machine::{CF_CONFIG, RocksStateMachine, StoredConfig};
 use batata_consistency::raft::types::{
     CommittedLeaderId, LogId, NodeId, Raft, RaftMetrics, Snapshot, TypeConfig, Vote,
 };
+use batata_consistency::raft::{RaftConfig, RaftNode};
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{Backoff, RPCOption, RaftNetworkFactory, RaftNetworkV2};
@@ -581,6 +584,14 @@ impl SimNode {
 }
 
 async fn build_cluster() -> (SimRouter, Vec<SimNode>) {
+    build_cluster_with_plugin(None).await
+}
+
+/// Same deterministic cluster, optionally with a counting plugin registered
+/// on every state machine before Raft starts applying entries.
+async fn build_cluster_with_plugin(
+    plugin: Option<Arc<dyn batata_consistency::raft::RaftPluginHandler>>,
+) -> (SimRouter, Vec<SimNode>) {
     let router = SimRouter::new();
     let config = sim_config();
     let mut nodes = Vec::new();
@@ -594,6 +605,12 @@ async fn build_cluster() -> (SimRouter, Vec<SimNode>) {
             .await
             .expect("sim state machine")
             .with_snapshot_dir(dir.path().join("snapshot"));
+        if let Some(plugin) = plugin.as_ref() {
+            state_machine
+                .register_plugin(plugin.clone())
+                .await
+                .expect("register sim counting plugin");
+        }
         let db = state_machine.db();
 
         let raft = Raft::build(
@@ -916,6 +933,13 @@ fn simulation_coverage_guards_are_intact() {
         concat!("fault_schedule", "(SIM_SEED)"),
         concat!("paused_appends", " > 0"),
         concat!("clock_skew_steps", " > 0"),
+        concat!("__test_set_forward_override", "(Some"),
+        concat!("__test_set_client_write_deadline", "(Some"),
+        concat!("lost_forwarded_reply_after_leader_apply", "_applies_twice"),
+        concat!("redirect_before_commit", "_applies_once"),
+        concat!("failure_before_commit", "_applies_once"),
+        concat!("wait_for_applied_timeout", "_fails_closed"),
+        concat!("apply_batch_preserves_order_and", "_per_entry_responders"),
     ] {
         assert!(source.contains(token), "simulation guard missing: {token}");
     }
@@ -1595,5 +1619,417 @@ async fn clock_skew_delay_is_observable_and_cluster_converges() {
         "operations recorded under skew must still be linearizable"
     );
 
+    shutdown_all(&nodes).await;
+}
+
+// ==================== Duplicate-apply proof + apply batching ====================
+
+/// Observable used by both the duplicate-apply proof and the batching test:
+/// every committed `PluginWrite` increments the counter and records its
+/// `(log_index, op_type)` in apply order.
+#[derive(Clone, Default)]
+struct CountingPlugin {
+    calls: Arc<AtomicUsize>,
+    applied: Arc<Mutex<Vec<(u64, String)>>>,
+    /// Test seam: delay the first apply so a short `client_write` deadline
+    /// deterministically fires after the entry has been proposed but before
+    /// its responder completes.
+    delay_once: Arc<AtomicBool>,
+}
+
+impl CountingPlugin {
+    fn count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn applied(&self) -> Vec<(u64, String)> {
+        self.applied.lock().expect("counting plugin lock").clone()
+    }
+
+    fn delay_next_apply(&self) {
+        self.delay_once.store(true, Ordering::SeqCst);
+    }
+}
+
+impl batata_consistency::raft::RaftPluginHandler for CountingPlugin {
+    fn plugin_id(&self) -> &str {
+        "sim-counting"
+    }
+
+    fn column_families(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn apply(
+        &self,
+        _db: &rocksdb::DB,
+        op_type: &str,
+        _payload: &[u8],
+        log_index: u64,
+    ) -> RaftResponse {
+        if self.delay_once.swap(false, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.applied
+            .lock()
+            .expect("counting plugin lock")
+            .push((log_index, op_type.to_string()));
+        RaftResponse::success_with_data(op_type.as_bytes().to_vec())
+    }
+
+    fn build_snapshot(&self, _db: &rocksdb::DB) -> Result<Vec<u8>, String> {
+        Ok(Vec::new())
+    }
+
+    fn install_snapshot(&self, _db: &rocksdb::DB, _data: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn plugin_write(label: &str) -> RaftRequest {
+    RaftRequest::PluginWrite {
+        plugin_id: "sim-counting".to_string(),
+        op_type: label.to_string(),
+        payload: Vec::new(),
+    }
+}
+
+async fn wait_for_count(plugin: &CountingPlugin, target: usize) {
+    let deadline = std::time::Instant::now() + timeout();
+    while plugin.count() < target {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {target} applies, saw {}",
+            plugin.count()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A real `RaftNode` with short but valid derived deadlines. Its network
+/// factory is never used: the proof installs the in-process forward override
+/// (or disables forwarding entirely), so no tonic connection is created.
+async fn build_proof_node(
+    forward_max_retries: u32,
+) -> (Arc<RaftNode>, Arc<CountingPlugin>, TempDir) {
+    let dir = tempfile::tempdir().expect("proof node temp dir");
+    let config = RaftConfig {
+        election_timeout_ms: 200,
+        heartbeat_interval_ms: 50,
+        rpc_request_timeout_ms: 100,
+        forward_max_retries,
+        forward_initial_delay_ms: 10,
+        data_dir: dir.path().to_path_buf(),
+        ..Default::default()
+    };
+    let node = Arc::new(
+        RaftNode::new(1, "127.0.0.1:0".to_string(), config)
+            .await
+            .expect("build single-node RaftNode"),
+    );
+    let mut members = BTreeMap::new();
+    members.insert(
+        1u64,
+        BasicNode {
+            addr: "127.0.0.1:0".to_string(),
+        },
+    );
+    node.initialize(members).await.expect("initialize node");
+    node.wait_for_leader(timeout())
+        .await
+        .expect("wait for leader")
+        .expect("a single-node cluster must elect itself");
+    let plugin = Arc::new(CountingPlugin::default());
+    node.register_plugin(plugin.clone())
+        .await
+        .expect("register counting plugin");
+    (node, plugin, dir)
+}
+
+fn boxed_forward(
+    f: impl Fn(
+        String,
+        Vec<u8>,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<(RaftResponse, u64), Box<dyn std::error::Error + Send + Sync>>,
+    > + Send
+    + Sync
+    + 'static,
+) -> TestForwardOverride {
+    Arc::new(f)
+}
+
+/// Proof 1: the leader committed and applied, but the forwarded reply was
+/// lost. The caller's retry submits the same request and Raft applies it a
+/// second time. No wire field or retry semantics are changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_forwarded_reply_after_leader_apply_applies_twice() {
+    // One forwarding attempt per `write_with_index` call: the lost reply
+    // surfaces to the caller, whose own retry is the second call below.
+    let (node, plugin, _dir) = build_proof_node(1).await;
+    let raft = node.raft().clone();
+    let forwards = Arc::new(AtomicUsize::new(0));
+    let forwards_c = forwards.clone();
+
+    node.__test_set_forward_override(Some(boxed_forward(move |_leader, bytes| {
+        let forwards = forwards_c.clone();
+        let raft = raft.clone();
+        Box::pin(async move {
+            let request: RaftRequest = serde_json::from_slice(&bytes)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let attempt = forwards.fetch_add(1, Ordering::SeqCst) + 1;
+            let response = raft
+                .client_write(request)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            if attempt == 1 {
+                // The entry is already committed and applied at this point;
+                // only the acknowledgement is lost.
+                return Err("simulated lost forwarded reply".into());
+            }
+            Ok((response.data, response.log_id.index))
+        })
+    })))
+    .await;
+
+    let request = plugin_write("duplicate-forward");
+    let first = node.write_with_index(request.clone()).await;
+    assert!(first.is_err(), "a lost reply must fail the first write");
+    let second = node
+        .write_with_index(request)
+        .await
+        .expect("caller retry succeeds");
+    wait_for_count(&plugin, 2).await;
+    assert_eq!(
+        plugin.count(),
+        2,
+        "one caller request was applied twice after a lost forwarded reply"
+    );
+    assert_eq!(forwards.load(Ordering::SeqCst), 2);
+    assert!(second.1 > 0, "the successful retry must report a log index");
+    node.shutdown().await.expect("shutdown proof node");
+}
+
+/// Proof 2: the local `client_write` was submitted and committed, but its
+/// waiter timed out. A retry of the same request applies a second entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_commit_with_timed_out_waiter_applies_twice() {
+    let (node, plugin, _dir) = build_proof_node(1).await;
+    let request = plugin_write("duplicate-timeout");
+
+    // The first apply blocks for longer than the client_write deadline. The
+    // entry is still proposed (and later applied), but the local waiter times
+    // out and the same request is forwarded, producing a second proposal.
+    plugin.delay_next_apply();
+    node.__test_set_client_write_deadline(Some(Duration::from_millis(20)))
+        .await;
+
+    let node_c = node.clone();
+    node.__test_set_forward_override(Some(boxed_forward(move |_leader, bytes| {
+        let node = node_c.clone();
+        Box::pin(async move {
+            let request: RaftRequest = serde_json::from_slice(&bytes)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            // Prevent the forwarded proposal from re-entering this override.
+            node.__test_set_forward_override(None).await;
+            // The forwarded proposal must use a normal deadline; otherwise it
+            // would time out again behind the deliberately delayed first apply.
+            node.__test_set_client_write_deadline(None).await;
+            let (response, index) = node.write_with_index(request).await?;
+            Ok((response, index))
+        })
+    })))
+    .await;
+    // Unlike the lost-reply proof, this case needs the local write to run so
+    // it can commit before its waiter times out.
+    node.__test_set_forward_suppresses_local(false).await;
+
+    let result = node
+        .write_with_index(request)
+        .await
+        .expect("the forwarded retry masks the local timeout from the caller");
+    wait_for_count(&plugin, 2).await;
+    assert_eq!(
+        plugin.count(),
+        2,
+        "one caller request was applied twice after a waiter timeout"
+    );
+    assert!(
+        result.1 > 1,
+        "the retry must be a distinct committed log entry"
+    );
+    let applied = plugin.applied();
+    assert_ne!(
+        applied[0].0, applied[1].0,
+        "the two applies must occupy different log indices"
+    );
+    node.shutdown().await.expect("shutdown proof node");
+}
+
+/// Shared negative control: a failure before commit must not create a second
+/// apply when the caller retries.
+async fn precommit_failure_applies_once(error_message: &'static str) {
+    let (node, plugin, _dir) = build_proof_node(1).await;
+    let raft = node.raft().clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_c = attempts.clone();
+
+    node.__test_set_forward_override(Some(boxed_forward(move |_leader, bytes| {
+        let attempts = attempts_c.clone();
+        let raft = raft.clone();
+        Box::pin(async move {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(error_message.into());
+            }
+            let request: RaftRequest = serde_json::from_slice(&bytes)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let response = raft
+                .client_write(request)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            Ok((response.data, response.log_id.index))
+        })
+    })))
+    .await;
+
+    let request = plugin_write(error_message);
+    assert!(node.write_with_index(request.clone()).await.is_err());
+    assert_eq!(plugin.count(), 0, "nothing may apply before commit");
+    node.write_with_index(request)
+        .await
+        .expect("retry reaches the leader");
+    wait_for_count(&plugin, 1).await;
+    assert_eq!(
+        plugin.count(),
+        1,
+        "a pre-commit failure must not duplicate the apply"
+    );
+    node.shutdown().await.expect("shutdown proof node");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redirect_before_commit_applies_once() {
+    precommit_failure_applies_once("Not leader, redirect to leader 2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failure_before_commit_applies_once() {
+    precommit_failure_applies_once("simulated transport failure").await;
+}
+
+/// The follower must not claim success from a forwarded reply whose index it
+/// never applied, and an impossible wait target must fail closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_for_applied_timeout_fails_closed() {
+    let (node, _plugin, _dir) = build_proof_node(1).await;
+    let unreachable = node.last_applied_index().unwrap_or(0) + 1000;
+    assert!(
+        node.wait_for_applied(unreachable, Duration::ZERO)
+            .await
+            .is_err(),
+        "an unapplied target must fail closed"
+    );
+
+    node.__test_set_forward_override(Some(boxed_forward(|_leader, _bytes| {
+        Box::pin(async { Ok((RaftResponse::success(), u64::MAX)) })
+    })))
+    .await;
+    assert!(
+        node.write_with_index(plugin_write("unapplied-index"))
+            .await
+            .is_err(),
+        "a reply claiming an unapplied index must not be reported as a success"
+    );
+    node.shutdown().await.expect("shutdown proof node");
+}
+
+/// Functional guard for apply batching: a real `client_write_many` batch must
+/// return one correctly-ordered response per entry, and the plugin must see
+/// the same entries in the same order on the state machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn apply_batch_preserves_order_and_per_entry_responders() {
+    use futures::StreamExt;
+    use openraft::raft::WriteOption;
+
+    let plugin = Arc::new(CountingPlugin::default());
+    let (_router, nodes) = build_cluster_with_plugin(Some(plugin.clone())).await;
+    initialize_cluster(&nodes).await;
+
+    let labels: Vec<String> = (0..8).map(|i| format!("batch-{i}")).collect();
+    let writes: Vec<RaftRequest> = labels.iter().map(|label| plugin_write(label)).collect();
+    let mut stream = nodes[0]
+        .raft
+        .client_write_many(writes, WriteOption::default())
+        .await
+        .expect("submit a batch of writes");
+
+    let mut seen_labels = Vec::new();
+    let mut response_indices = Vec::new();
+    let mut last_index = 0u64;
+    for expected in &labels {
+        let item = stream
+            .next()
+            .await
+            .expect("one response per submitted entry");
+        let response = item.expect("stream item").expect("client write result");
+        assert!(
+            response.log_id.index > last_index,
+            "responses must follow log order"
+        );
+        last_index = response.log_id.index;
+        response_indices.push(last_index);
+        let data = response.response.data.expect("plugin echoed its op_type");
+        seen_labels.push(String::from_utf8(data).expect("utf8 op_type"));
+        assert_eq!(seen_labels.last().unwrap(), expected);
+    }
+    assert!(
+        stream.next().await.is_none(),
+        "no extra responses may appear"
+    );
+
+    for node in &nodes {
+        node.raft
+            .wait(Some(timeout()))
+            .applied_index_at_least(Some(last_index), "batch applied on every replica")
+            .await
+            .expect("batch must apply on every replica");
+    }
+    wait_for_count(&plugin, labels.len()).await;
+
+    // The plugin is installed on every replica, so each committed entry is
+    // observed once per node (replicas finish in arbitrary order). Group by
+    // op_type and check that every replica applied that entry at the exact
+    // index its responder reported.
+    let applied = plugin.applied();
+    assert_eq!(
+        applied.len(),
+        labels.len() * NODE_COUNT as usize,
+        "every replica must apply every entry exactly once"
+    );
+    let mut by_label: std::collections::BTreeMap<&str, Vec<u64>> = Default::default();
+    for (index, label) in &applied {
+        by_label.entry(label.as_str()).or_default().push(*index);
+    }
+    assert_eq!(
+        by_label.len(),
+        labels.len(),
+        "one group per submitted entry"
+    );
+    for (label, expected_index) in labels.iter().zip(response_indices.iter()) {
+        let indices = by_label
+            .get(label.as_str())
+            .unwrap_or_else(|| panic!("missing applies for {label}"));
+        assert_eq!(
+            indices.len(),
+            NODE_COUNT as usize,
+            "{label} must apply on every replica"
+        );
+        assert!(
+            indices.iter().all(|index| index == expected_index),
+            "{label} applied at {indices:?}, but its responder reported {expected_index}"
+        );
+    }
     shutdown_all(&nodes).await;
 }

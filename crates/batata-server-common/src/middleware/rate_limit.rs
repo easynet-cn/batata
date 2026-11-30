@@ -15,6 +15,14 @@ use actix_web::{
 use dashmap::DashMap;
 use serde::Serialize;
 
+/// Name of the prefixed HTTP request counter emitted by this middleware.
+///
+/// This family uses `{method, status}` labels (no `path`), deliberately
+/// different from the server's unprefixed
+/// `http_requests_total{method,path,status}`. The name and label set are part
+/// of the scrape contract; do not rename or add labels here.
+pub const BATATA_HTTP_REQUESTS_TOTAL: &str = "batata_http_requests_total";
+
 /// Rate limiter configuration
 #[derive(Clone)]
 pub struct RateLimitConfig {
@@ -208,7 +216,7 @@ where
         let (allowed, remaining) = self.state.check_rate_limit(&client_ip);
 
         if !allowed {
-            metrics::counter!("batata_http_requests_total",
+            metrics::counter!(BATATA_HTTP_REQUESTS_TOTAL,
                 "method" => method,
                 "status" => "429"
             )
@@ -244,7 +252,7 @@ where
             let status = res.status().as_u16().to_string();
             let elapsed = start.elapsed();
 
-            metrics::counter!("batata_http_requests_total",
+            metrics::counter!(BATATA_HTTP_REQUESTS_TOTAL,
                 "method" => method.clone(),
                 "status" => status
             )
@@ -609,6 +617,45 @@ mod tests {
         for _ in 0..10 {
             let (allowed, _, _) = limiter.record_attempt("test-user");
             assert!(allowed);
+        }
+    }
+
+    /// Mutant guard: the emitted name and its `{method, status}` label set are
+    /// part of the scrape contract. A rename or an added/removed label fails
+    /// here even though no scraper runs in this crate's tests.
+    #[test]
+    fn test_prefixed_http_request_counter_is_frozen() {
+        assert_eq!(BATATA_HTTP_REQUESTS_TOTAL, "batata_http_requests_total");
+
+        // Scan production code only: the literals in this test would otherwise
+        // satisfy the assertions after a real emission site is deleted.
+        let prod = include_str!("rate_limit.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section");
+
+        const MARKER: &str = "metrics::counter!(BATATA_HTTP_REQUESTS_TOTAL,";
+        let sites = prod.matches(MARKER).count();
+        assert_eq!(
+            sites, 2,
+            "expected exactly two prefixed HTTP counter emission sites (429 and normal response)"
+        );
+
+        let mut rest = prod;
+        for _ in 0..sites {
+            let at = rest.find(MARKER).expect("emission site");
+            let tail = &rest[at..];
+            let end = tail.find(".increment(1)").expect("counter increment");
+            let block = &tail[..end];
+            assert!(
+                block.contains("\"method\" =>") && block.contains("\"status\" =>"),
+                "prefixed HTTP counter lost a required label: `{block}`"
+            );
+            assert!(
+                !block.contains("\"path\" =>"),
+                "prefixed HTTP counter must not gain a `path` label: `{block}`"
+            );
+            rest = &tail[MARKER.len()..];
         }
     }
 }

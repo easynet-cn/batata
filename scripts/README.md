@@ -129,9 +129,10 @@ scripts/
 ├── perf_paths.py                   # Split rounds into leader-local / forwarded medians
 ├── nacos_conf_drift.py             # Pinned Nacos reference config drift guard (check stage)
 ├── regression.sh                   # Unified regression gate (see "Regression Gate")
+├── sim_suites.txt                  # Canonical sim suites read by regression.sh stage_sim
 ├── regression_whitelist.txt        # Known-failure baseline for the gate
 ├── regression_perf_baseline.txt    # Performance anchors for `regression.sh --perf`
-├── regression_matrix_baseline.txt  # Per-(combo, suite) case counts for `--full`
+├── regression_matrix_baseline.txt  # Per-(combo, suite) case counts + passed anchors for `--full`
 ├── bench_sync_load.py              # Cluster sync load generator (distinct instances)
 └── profile.sh                      # CPU profiler harness (perf / sample)
 ```
@@ -386,8 +387,38 @@ manual commands "run everything" used to mean. It runs the stages, collects
 | Level | Stages |
 |-------|--------|
 | `quick` | `fmt`, `check`, `unit` (core crates), `sim`, `integration` (standalone + Rust SDK) |
-| `standard` | + `unit` (all core crates), `integration` (Java + Go SDK) |
-| `full` | + `matrix` (standalone/cluster x rock/mysql/postgres), `unit` incl. apollo |
+| `standard` | + `unit` (13 crates), `integration` (Java + Go SDK) |
+| `full` | + `unit` (24 workspace crates; `batata-integration-tests` excluded), `matrix` (standalone/cluster x rock/mysql/postgres) |
+
+At `full` the unit stage owns every workspace member except the explicit
+`UNIT_STAGE_EXCLUSIONS` allowlist. `batata-integration-tests` is excluded
+because its tests dial a live server on `127.0.0.1:8081`; it is owned by the
+live `integration` stage instead. The `check` stage compares the remaining
+members against the union of `CORE_CRATES`/`STANDARD_CRATES`/`FULL_CRATES` and
+blocks if a crate falls out of it, if a crate set names a non-member, or if an
+exclusion is not itself a workspace member. The extra ten crates are placed at
+`full` so quick/standard timings do not change.
+
+### CI coverage
+
+`.github/workflows/ci.yml` keeps the five-feature `cargo check -p
+batata-server` matrix (`default`, `consul`, `apollo`, `full`, `no-default`)
+and adds a `quality` job with `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings` and `cargo test
+--workspace --exclude batata-integration-tests --no-fail-fast`. The workspace
+test covers the same 24 crates as the `full` unit stage; the live-server
+integration crate stays with the local `integration` stage. Both jobs install `protoc` plus clang/cmake in one apt
+transaction and share the cargo/rocksdb cache; the three quality steps run in
+one job with `if: always()` so a fmt failure does not hide clippy/test
+results. The live-server SDK, matrix and perf stages remain local/gate-only —
+CI does not need a running server for these checks.
+
+The three suite names live in `scripts/sim_suites.txt` (one per line;
+comments and blank lines ignored), which is the source of truth for
+`stage_sim` — they are no longer declared in `regression.sh`. The `check`
+stage asserts that file contains exactly these three suites, that each test
+binary exists, and that `stage_sim` still reads the file; editing only the
+shell script to drop a suite blocks the gate.
 
 `--only sim` runs the protocol-level suites alone. `sim` is a pure-Rust stage:
 no server, no SDK, no ports. It runs three `batata-consistency` integration
@@ -442,21 +473,38 @@ reappear as a blocker.
 `--full` runs the 6-combination SDK matrix (standalone/cluster ×
 rock/mysql/postgres). A green exit code only means nothing crashed; it cannot
 tell that Maven skipped a module and a suite quietly ran 40 cases instead of
-531. So the matrix stage also anchors the **case count per
-(combination, suite)** in `scripts/regression_matrix_baseline.txt`:
+531, nor that a runner exited 0 while reporting failed/error cases. So the
+matrix stage anchors both coverage and **result status** per
+(combination, suite) in `scripts/regression_matrix_baseline.txt`:
 
 ```
-<combo>|<suite>|<total cases>
+<combo>|<suite>|<total cases>|<passed>|<failed+errors>
 ```
 
-An anchored pair that is missing from the run, or that ran fewer cases than
-anchored, blocks the gate. This is what makes "the MySQL and PostgreSQL
-backends are covered" a claim the gate can verify rather than a note in a
-report.
+The first three fields are required and older three-field baselines remain
+valid. The 4th/5th are optional anchors (present in the current file): when
+the 4th is present, a run whose `passed` count drops below it blocks the
+gate. Independently of the baseline shape, any anchored pair whose current
+result row reports `failed + errors > 0` blocks the gate — even if the runner
+exited 0. A pair missing from the run, or with fewer total cases than
+anchored, still blocks as before.
+
+The parser reads `reports/sdk/latest/results.tsv` with schema:
+
+```
+combo|suite|total|passed|failed|errors|skipped
+```
+
+and emits a distinct failure for each of: missing pair, shrunk total,
+failed/errors, passed below anchor, and malformed result fields. The `check`
+stage runs `matrix_result_self_test` against fixtures covering all of these
+(and the three-field legacy baseline), and asserts statically that
+`stage_matrix` still calls the parser — so removing the result-status check
+fails the gate even without a matrix run.
 
 Refresh the anchors after a green run from
 `reports/sdk/latest/results.tsv`, in the same commit as the change that moved
-them.
+them. Totals must never go down; passed anchors come from the same green run.
 
 ### Performance gate
 
@@ -553,11 +601,15 @@ between rounds, and a peer disappearing during shutdown can emit a
 remains the authoritative Raft health gate. The `check` stage runs seven script
 self-tests (`sdk_port_guard.sh`, `raft_health_check.py`,
 `perf_observability.py`, `perf_dispersion.py`, `perf_leader.py`,
-`perf_paths.py`, `nacos_conf_drift.py`) plus a static `sim`-stage wiring guard,
-and asserts that each artifact exists and contains its PASS marker; the perf helpers also verify
-statically that the shell wiring in `stage_perf`/`stage_check` has not been
-dropped. The wiring guard checks the `SIM_TESTS` declaration line itself, so
-its own text cannot satisfy it.
+`perf_paths.py`, `nacos_conf_drift.py`) plus three additional guards: the sim
+suite source-of-truth/wiring check, the 24-crate workspace coverage check with
+its one explicit live-server exclusion, and
+the matrix result-status parser self-test plus its `stage_matrix` wiring
+check. It asserts that each artifact exists and contains its PASS marker; the
+perf helpers also verify statically that the shell wiring in
+`stage_perf`/`stage_check` has not been dropped. The static guards read one
+function body at a time via `extract_fn`, so their own source text cannot
+satisfy them, and none greps a `SIM_TESTS` declaration in `regression.sh`.
 
 `nacos_conf_drift.py` keeps `docs/compat/nacos/conf` honest. The three synced
 reference files are pinned by commit and SHA-256 in `UPSTREAM_PIN.txt`;

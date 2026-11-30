@@ -1,9 +1,18 @@
 # SDK matrix coverage anchors for `scripts/regression.sh --full`
 #
-# Format:  <combination>|<suite>|<total cases>
+# Format:  <combination>|<suite>|<total cases>|<passed>|<failed+errors>
+#
+# The first three fields are required (older three-field baselines remain
+# valid). The 4th/5th are optional anchors added from reports/sdk/latest/
+# results.tsv: when the 4th is present the matrix stage also fails if the run
+# reports fewer passed cases. Independently of the baseline shape, the stage
+# fails whenever the current results.tsv reports failed+errors > 0 — even if
+# the runner exited 0. results.tsv schema is
+# combo|suite|total|passed|failed|errors|skipped.
 #
 # The matrix stage fails the gate when an anchored (combination, suite) is
-# absent from the run, or when it reports fewer cases than anchored here.
+# absent from the run, reports fewer cases than anchored here, reports failed
+# or error cases, or drops below the anchored passed count.
 # The exit code alone cannot catch that: Maven can skip a module and the run
 # still exits 0 with a fraction of the cases.
 #
@@ -12,6 +21,7 @@
 #   standalone/cluster x rock/mysql(postgres), all six PASS
 #   0 failures and 0 errors in every cell; the passed/total gap is skipped
 #   cases (cluster-only tests skip in standalone, and vice versa).
+# Result-status fields (4th/5th): 2026-11-29 from reports/sdk/latest/results.tsv.
 #
 # Why the counts differ between topologies:
 #   nacos-java    491 standalone / 499 cluster — the cluster-only tests skip
@@ -30,57 +40,57 @@
 # An anchor may only go up (more coverage), never down without a stated reason.
 
 
-cluster-mysql|apollo-java|39
-cluster-mysql|batata-client|125
-cluster-mysql|batata-consul-client|129
-cluster-mysql|batata-maintainer|77
-cluster-mysql|consul-go|538
-cluster-mysql|consul-protocol|14
-cluster-mysql|nacos-go|33
-cluster-mysql|nacos-java|499
-cluster-mysql|java-protocol|41
-cluster-postgres|apollo-java|39
-cluster-postgres|batata-client|125
-cluster-postgres|batata-consul-client|129
-cluster-postgres|batata-maintainer|77
-cluster-postgres|consul-go|538
-cluster-postgres|consul-protocol|14
-cluster-postgres|nacos-go|33
-cluster-postgres|nacos-java|499
-cluster-postgres|java-protocol|41
-cluster-rock|apollo-java|39
-cluster-rock|batata-client|125
-cluster-rock|batata-consul-client|129
-cluster-rock|batata-maintainer|77
-cluster-rock|consul-go|538
-cluster-rock|consul-protocol|14
-cluster-rock|nacos-go|33
-cluster-rock|nacos-java|499
-cluster-rock|java-protocol|41
-standalone-mysql|apollo-java|39
-standalone-mysql|batata-client|125
-standalone-mysql|batata-consul-client|129
-standalone-mysql|batata-maintainer|77
-standalone-mysql|consul-go|538
-standalone-mysql|consul-protocol|14
-standalone-mysql|nacos-go|33
-standalone-mysql|nacos-java|491
-standalone-mysql|java-protocol|41
-standalone-postgres|apollo-java|39
-standalone-postgres|batata-client|125
-standalone-postgres|batata-consul-client|129
-standalone-postgres|batata-maintainer|77
-standalone-postgres|consul-go|538
-standalone-postgres|consul-protocol|14
-standalone-postgres|nacos-go|33
-standalone-postgres|nacos-java|491
-standalone-postgres|java-protocol|41
-standalone-rock|apollo-java|39
-standalone-rock|batata-client|125
-standalone-rock|batata-consul-client|129
-standalone-rock|batata-maintainer|77
-standalone-rock|consul-go|538
-standalone-rock|consul-protocol|14
-standalone-rock|nacos-go|33
-standalone-rock|nacos-java|491
-standalone-rock|java-protocol|41
+cluster-mysql|apollo-java|39|39|0
+cluster-mysql|batata-client|125|125|0
+cluster-mysql|batata-consul-client|129|129|0
+cluster-mysql|batata-maintainer|77|77|0
+cluster-mysql|consul-go|538|518|0
+cluster-mysql|consul-protocol|14|14|0
+cluster-mysql|nacos-go|33|33|0
+cluster-mysql|nacos-java|499|492|0
+cluster-mysql|java-protocol|41|40|0
+cluster-postgres|apollo-java|39|39|0
+cluster-postgres|batata-client|125|125|0
+cluster-postgres|batata-consul-client|129|129|0
+cluster-postgres|batata-maintainer|77|77|0
+cluster-postgres|consul-go|538|518|0
+cluster-postgres|consul-protocol|14|14|0
+cluster-postgres|nacos-go|33|33|0
+cluster-postgres|nacos-java|499|492|0
+cluster-postgres|java-protocol|41|40|0
+cluster-rock|apollo-java|39|39|0
+cluster-rock|batata-client|125|125|0
+cluster-rock|batata-consul-client|129|129|0
+cluster-rock|batata-maintainer|77|77|0
+cluster-rock|consul-go|538|518|0
+cluster-rock|consul-protocol|14|14|0
+cluster-rock|nacos-go|33|33|0
+cluster-rock|nacos-java|499|492|0
+cluster-rock|java-protocol|41|40|0
+standalone-mysql|apollo-java|39|39|0
+standalone-mysql|batata-client|125|125|0
+standalone-mysql|batata-consul-client|129|129|0
+standalone-mysql|batata-maintainer|77|77|0
+standalone-mysql|consul-go|538|510|0
+standalone-mysql|consul-protocol|14|14|0
+standalone-mysql|nacos-go|33|33|0
+standalone-mysql|nacos-java|491|484|0
+standalone-mysql|java-protocol|41|40|0
+standalone-postgres|apollo-java|39|39|0
+standalone-postgres|batata-client|125|125|0
+standalone-postgres|batata-consul-client|129|129|0
+standalone-postgres|batata-maintainer|77|77|0
+standalone-postgres|consul-go|538|510|0
+standalone-postgres|consul-protocol|14|14|0
+standalone-postgres|nacos-go|33|33|0
+standalone-postgres|nacos-java|491|484|0
+standalone-postgres|java-protocol|41|40|0
+standalone-rock|apollo-java|39|39|0
+standalone-rock|batata-client|125|125|0
+standalone-rock|batata-consul-client|129|129|0
+standalone-rock|batata-maintainer|77|77|0
+standalone-rock|consul-go|538|510|0
+standalone-rock|consul-protocol|14|14|0
+standalone-rock|nacos-go|33|33|0
+standalone-rock|nacos-java|491|484|0
+standalone-rock|java-protocol|41|40|0

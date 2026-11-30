@@ -30,12 +30,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      # `protoc` is required by `batata-api`'s prost-build codegen.
-      - name: Install protoc (protobuf compiler)
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
-
-      - name: Install C++ build tools (rocksdb)
-        run: sudo apt-get update && sudo apt-get install -y clang cmake make
+      # `protoc` is required by `batata-api`'s prost-build codegen; clang/cmake
+      # are needed by rocksdb. One apt transaction keeps the matrix cheap.
+      - name: Install build tools (protoc, clang, cmake)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler clang cmake make
 
       - name: Cache cargo & rocksdb
         uses: Swatinem/rust-cache@v2
@@ -50,3 +48,42 @@ jobs:
           else
             cargo check -p batata-server --features "${{ matrix.features }}"
           fi
+
+  # Workspace-wide gates. Kept in one job so the toolchain, protoc and the
+  # rocksdb build tools are installed once and the cargo cache is reused.
+  # `if: always()` on the later steps means one failure does not hide the rest.
+  quality:
+    name: fmt, clippy and workspace tests (ubuntu-x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install Rust toolchain (clippy, rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Install build tools (protoc, clang, cmake)
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler clang cmake make
+
+      - name: Cache cargo & rocksdb
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+          cache-all-crates: true
+
+      - name: cargo fmt --all -- --check
+        run: cargo fmt --all -- --check
+
+      - name: cargo clippy --workspace --all-targets -- -D warnings
+        if: always()
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # The unit stage of scripts/regression.sh covers 24 workspace members at
+      # --full; batata-integration-tests needs a live server and is owned by
+      # the local integration stage. Match that set here (the five-feature
+      # check above is a separate build matrix).
+      - name: cargo test --workspace --exclude batata-integration-tests --no-fail-fast
+        if: always()
+        run: cargo test --workspace --exclude batata-integration-tests --no-fail-fast

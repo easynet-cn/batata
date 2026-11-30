@@ -30,7 +30,6 @@ use batata_core::{
     service::cluster_client::{ClusterClientManager, ClusterRequestSender},
 };
 use batata_persistence::PersistenceService;
-use md5::Digest;
 
 use crate::api::config_model::{
     ClientConfigMetricRequest, ClientConfigMetricResponse, ConfigBatchListenRequest,
@@ -774,7 +773,7 @@ impl PayloadHandler for ConfigPublishHandler {
                 // The MD5 persisted for this content equals compute_md5(content) used by
                 // config_create_or_update. Compute it locally instead of reading the config
                 // back from storage in notify_fuzzy_watchers.
-                let new_md5 = const_hex::encode(md5::Md5::digest(content.as_bytes()));
+                let new_md5 = batata_persistence::content_md5(content);
 
                 // Execute ConfigChangePluginV2 After hook for Publish
                 if let Some(plugin_mgr) = self.app_state.try_plugin_manager() {
@@ -2235,6 +2234,27 @@ mod tests {
         assert!(
             CONFIG_PUSH_SEMAPHORE.clone().try_acquire_owned().is_ok(),
             "permits must be reusable after the in-flight tasks finish"
+        );
+    }
+
+    #[test]
+    fn test_fuzzy_watch_md5_uses_shared_persistence_helper() {
+        // Both persistence publishes and the fuzzy-watch notification must
+        // derive the digest from the same helper (no duplicated Md5::digest).
+        let source = include_str!("config_handler.rs");
+        assert!(
+            source.contains("batata_persistence::content_md5(content)"),
+            "fuzzy-watch path must call the shared MD5 helper"
+        );
+        // Split the needle so the source guard does not match its own text.
+        let duplicate_needle = "md5".to_string() + "::Md5::digest";
+        assert!(
+            !source.contains(&duplicate_needle),
+            "duplicate MD5 computation must not reappear in the handler"
+        );
+        assert_eq!(
+            batata_persistence::content_md5("key=value"),
+            "ef176a6c424f954fa42d4cde03949897"
         );
     }
 }

@@ -8,6 +8,13 @@ use std::time::Instant;
 use batata_consistency::raft::telemetry::{self, ResourceSnapshot};
 use metrics::{counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram};
 
+/// Name of the unprefixed HTTP request counter.
+///
+/// Kept in one place so the description and the emission cannot drift apart.
+/// This family intentionally uses `{method, path, status}` labels; it must not
+/// be renamed to the `batata_`-prefixed family, whose label set is different.
+pub const HTTP_REQUESTS_TOTAL: &str = "http_requests_total";
+
 /// Latest resource sample, shared with the Raft telemetry layer.
 ///
 /// The reporter owns the only `sysinfo::System` handle; Raft anomaly logging
@@ -54,13 +61,22 @@ pub fn register_raft_resource_provider() {
 }
 
 /// Initialize all metric descriptions
-/// Should be called once at application startup
+/// Should be called once at application startup.
+///
+/// Registration-order note: `init_metrics()` runs during the builder phase,
+/// while the global Prometheus recorder is installed later in HTTP startup by
+/// `PrometheusMetricsState::new()`. Descriptions emitted before a recorder is
+/// installed are best-effort with the `metrics` facade. We deliberately do not
+/// move recorder installation across lifecycle phases here; instead the
+/// `test_http_metric_families_coexist_with_exact_label_sets` local-recorder
+/// test verifies that both HTTP families render with their exact, distinct
+/// label sets.
 pub fn init_metrics() {
     register_raft_resource_provider();
     crate::builder::lifecycle_timing::LifecycleTimeline::describe_metrics();
     // HTTP request metrics
     describe_counter!(
-        "http_requests_total",
+        HTTP_REQUESTS_TOTAL,
         "Total number of HTTP requests received"
     );
     describe_histogram!(
@@ -100,7 +116,9 @@ pub fn init_metrics() {
     );
 
     // Raft metrics
-    describe_gauge!("raft_term", "Current Raft term");
+    // NOTE: unprefixed `raft_term` / `raft_leader_id` are intentionally not
+    // described here. They are dead duplicates of the live `batata_raft_*`
+    // families emitted by `batata-consistency`. See the source guard tests.
     describe_gauge!("raft_log_index", "Current Raft log index");
     describe_counter!("raft_proposals_total", "Total number of Raft proposals");
 
@@ -137,7 +155,6 @@ pub fn init_metrics() {
         "raft_state",
         "Raft node state (0=follower, 1=candidate, 2=leader)"
     );
-    describe_gauge!("raft_leader_id", "Current Raft leader node ID");
 
     // Registry size metrics
     describe_gauge!(
@@ -243,7 +260,7 @@ fn normalize_path(path: &str) -> String {
 pub fn record_http_request(method: &str, path: &str, status: u16, duration_secs: f64) {
     let norm_path = normalize_path(path);
     let status_str = status.to_string();
-    counter!("http_requests_total", "method" => method.to_string(), "path" => norm_path.clone(), "status" => status_str.clone()).increment(1);
+    counter!(HTTP_REQUESTS_TOTAL, "method" => method.to_string(), "path" => norm_path.clone(), "status" => status_str.clone()).increment(1);
     histogram!("http_request_duration_seconds", "method" => method.to_string(), "path" => norm_path.clone()).record(duration_secs);
 
     if status >= 400 {
@@ -287,12 +304,6 @@ pub fn record_cluster_sync(sync_type: &str) {
     counter!("cluster_sync_operations_total", "type" => sync_type.to_string()).increment(1);
 }
 
-/// Update Raft state
-pub fn set_raft_state(term: f64, log_index: f64) {
-    gauge!("raft_term").set(term);
-    gauge!("raft_log_index").set(log_index);
-}
-
 /// Record a Raft proposal
 pub fn record_raft_proposal(proposal_type: &str) {
     counter!("raft_proposals_total", "type" => proposal_type.to_string()).increment(1);
@@ -326,12 +337,6 @@ pub fn set_grpc_connections(active: f64) {
 /// Update gRPC subscription count
 pub fn set_grpc_subscriptions(active: f64) {
     gauge!("grpc_subscriptions_active").set(active);
-}
-
-/// Update Raft state (0=follower, 1=candidate, 2=leader)
-pub fn set_raft_node_state(state: f64, leader_id: f64) {
-    gauge!("raft_state").set(state);
-    gauge!("raft_leader_id").set(leader_id);
 }
 
 /// Update naming DashMap service key count
@@ -574,5 +579,84 @@ mod tests {
         assert_eq!(sample.process_memory_mb, None);
         assert_eq!(sample.log_memory_mb(), telemetry::RESOURCE_UNKNOWN);
         assert!(!sample.high_cpu());
+    }
+
+    /// The unprefixed `raft_term` / `raft_leader_id` families are dead
+    /// duplicates of the live `batata_raft_*` gauges emitted by
+    /// `batata-consistency`. Neither their descriptions nor their emissions
+    /// may reappear in this module.
+    #[test]
+    fn test_unprefixed_raft_names_absent_from_describe_surface() {
+        // Scan production code only: this test's own literals would otherwise
+        // satisfy the assertions after a real call site is deleted.
+        let prod = include_str!("metrics.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section");
+        for name in ["raft_term", "raft_leader_id"] {
+            assert!(
+                !prod.contains(&format!("describe_gauge!(\"{name}\"")),
+                "unprefixed {name} reappeared in the describe surface"
+            );
+            assert!(
+                !prod.contains(&format!("gauge!(\"{name}\")")),
+                "unprefixed {name} reappeared as an emission"
+            );
+        }
+        // The live prefixed names belong to the consistency crate; they must
+        // not be accidentally pulled into this module either.
+        assert!(!prod.contains("batata_raft_term"));
+        assert!(!prod.contains("batata_raft_leader_id"));
+    }
+
+    /// Mutant guard on the name constant: a rename would split the
+    /// description/emission pair or collide with the prefixed family.
+    #[test]
+    fn test_http_requests_total_name_constant_is_frozen() {
+        assert_eq!(HTTP_REQUESTS_TOTAL, "http_requests_total");
+    }
+
+    /// Both HTTP families must render side by side with their exact, distinct
+    /// label sets. `record_http_request` is the real production emitter for
+    /// the unprefixed family; the prefixed line mirrors the rate-limit
+    /// middleware (whose production label set is frozen by a source guard in
+    /// `batata-server-common`). A local recorder keeps this independent of the
+    /// global recorder installed at startup.
+    #[test]
+    fn test_http_metric_families_coexist_with_exact_label_sets() {
+        use metrics_exporter_prometheus::PrometheusBuilder;
+
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            record_http_request("GET", "/v3/console/namespace", 200, 0.01);
+            metrics::counter!(
+                "batata_http_requests_total",
+                "method" => "POST",
+                "status" => "429"
+            )
+            .increment(1);
+        });
+        let rendered = handle.render();
+
+        // Match whole lines: `contains("http_requests_total{...")` would also
+        // match inside `batata_http_requests_total{...}` and miss a rename.
+        let unprefixed = rendered
+            .lines()
+            .find(|line| line.starts_with("http_requests_total{"))
+            .unwrap_or_else(|| panic!("unprefixed family line missing:\n{rendered}"));
+        assert_eq!(
+            unprefixed,
+            "http_requests_total{method=\"GET\",path=\"/v3/console/namespace\",status=\"200\"} 1",
+            "unprefixed family label set drifted:\n{rendered}"
+        );
+        let prefixed = rendered
+            .lines()
+            .find(|line| line.starts_with("batata_http_requests_total{"))
+            .unwrap_or_else(|| panic!("prefixed family line missing:\n{rendered}"));
+        assert_eq!(
+            prefixed, "batata_http_requests_total{method=\"POST\",status=\"429\"} 1",
+            "prefixed family label set drifted:\n{rendered}"
+        );
     }
 }

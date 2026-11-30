@@ -381,25 +381,21 @@ impl RaftLogStorage<TypeConfig> for RocksLogStore {
         }
 
         let last_log_id = entries.last().map(|entry| entry.log_id);
-        // Serialize before crossing into the blocking task so only plain byte
-        // vectors (unambiguously `Send`) are moved across the boundary.
-        let prepared = entries
-            .iter()
-            .map(|entry| {
-                Ok((
-                    Self::encode_log_index(entry.log_id.index),
-                    Self::serialize_entry(entry)?,
-                ))
-            })
-            .collect::<Result<Vec<(Vec<u8>, Vec<u8>)>, std::io::Error>>()?;
-        let appended = prepared.len();
+        let appended = entries.len();
 
+        // Serialize inside the blocking closure: bincode of a large config
+        // payload is pure CPU work that used to run on the single-threaded
+        // RaftCore worker, delaying heartbeats and election deadlines. The
+        // owned entries are `Send`, so the whole encode+fsync stays on one
+        // blocking task and the async thread keeps polling.
         let db = self.db.clone();
         blocking_write(move || {
             let cf = required_cf(&db, CF_LOGS)?;
             let mut batch = rocksdb::WriteBatch::default();
-            for (key, value) in &prepared {
-                batch.put_cf(cf, key, value);
+            for entry in &entries {
+                let key = Self::encode_log_index(entry.log_id.index);
+                let value = Self::serialize_entry(entry)?;
+                batch.put_cf(cf, &key, &value);
             }
             db.write_opt(batch, &sync_write_options()).map_err(io_error)
         })
@@ -615,6 +611,109 @@ mod tests {
                 .await
                 .expect("read log range");
         assert!(entries.is_empty());
+    }
+
+    /// Architecture guard: entry serialization must happen *inside* the
+    /// blocking_write closure, not on the RaftCore async thread. The callback
+    /// and cached last_log_id semantics must remain intact.
+    #[test]
+    fn append_serializes_inside_the_blocking_closure() {
+        let src = include_str!("log_store.rs");
+        let start = src.find("async fn append<I>").expect("append must exist");
+        let end = src
+            .find("async fn truncate_after")
+            .expect("truncate_after must exist");
+        let body = &src[start..end];
+
+        let closure_at = body
+            .find("blocking_write(move ||")
+            .expect("append must use blocking_write");
+        assert!(
+            !body[..closure_at].contains("Self::serialize_entry("),
+            "entries must not be serialized on the async thread"
+        );
+        assert!(
+            body[closure_at..].contains("Self::serialize_entry("),
+            "serialization must run inside the blocking_write closure"
+        );
+        assert!(
+            body.contains("*self.last_log_id.write().await = Some(log_id)"),
+            "append must keep the cached last_log_id update"
+        );
+        assert!(
+            body.contains("callback.io_completed(Ok(()))"),
+            "append must still fire the IOFlushed callback after the durable write"
+        );
+    }
+
+    /// Functional round trip through the changed append path: entries are
+    /// serialized on the blocking pool, persisted, and read back with their
+    /// original log ids and payloads.
+    #[tokio::test]
+    async fn append_round_trips_entries_after_blocking_serialization() {
+        use crate::raft::request::RaftRequest;
+        use crate::raft::types::CommittedLeaderId;
+        use openraft::EntryPayload;
+        use openraft::storage::IOFlushed;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = RocksLogStore::new(dir.path())
+            .await
+            .expect("open log store");
+
+        let entries: Vec<Entry> = (1..=5u64)
+            .map(|index| Entry {
+                log_id: LogId::new(
+                    CommittedLeaderId {
+                        term: 2,
+                        node_id: 1,
+                    },
+                    index,
+                ),
+                payload: EntryPayload::Normal(RaftRequest::Noop),
+            })
+            .collect();
+        let last = entries.last().expect("nonempty").log_id;
+        let expected_bytes: Vec<Vec<u8>> = entries
+            .iter()
+            .map(|e| bincode::serialize(e).expect("encode expected entry"))
+            .collect();
+
+        store
+            .append(entries, IOFlushed::noop())
+            .await
+            .expect("append entries");
+
+        let state = store.get_log_state().await.expect("log state");
+        assert_eq!(
+            state.last_log_id,
+            Some(last),
+            "cached last_log_id must track the appended batch"
+        );
+
+        let read =
+            <RocksLogStore as RaftLogReader<TypeConfig>>::try_get_log_entries(&mut store, 0u64..10)
+                .await
+                .expect("read back appended entries");
+        assert_eq!(read.len(), expected_bytes.len());
+        for (i, (entry, expected)) in read.iter().zip(expected_bytes.iter()).enumerate() {
+            assert_eq!(
+                entry.log_id,
+                LogId::new(
+                    CommittedLeaderId {
+                        term: 2,
+                        node_id: 1
+                    },
+                    i as u64 + 1
+                )
+            );
+            assert_eq!(
+                bincode::serialize(entry).expect("encode read entry"),
+                *expected,
+                "entry {} changed across the blocking serialization hop",
+                i + 1
+            );
+        }
     }
 
     /// openraft permits purging up to a log id that was never appended. That

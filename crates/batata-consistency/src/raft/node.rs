@@ -1,6 +1,21 @@
 //! RaftNode wrapper for managing Raft lifecycle.
 //!
 //! Provides a high-level API for interacting with the Raft consensus.
+//!
+//! # Known non-goal: exactly-once client writes
+//!
+//! A committed request can be applied **twice** when the acknowledgement is
+//! lost: (1) a follower forwards the write, the leader commits and applies,
+//! but the reply never reaches the follower; (2) the local `client_write`
+//! commits but its waiter times out. In both cases the caller's retry submits
+//! the same request again and Raft dutifully applies a second entry. The
+//! deterministic simulation proves both outcomes with a counting plugin.
+//!
+//! Fixing this requires a client-supplied idempotency key on the wire (a new
+//! `RaftRequest` field plus dedup state in the state machine), which changes
+//! the protocol and the retry contract. It is intentionally a non-goal here:
+//! no dedup field is added and retry semantics are unchanged. The tests pin
+//! the current risk so a future protocol change cannot land unnoticed.
 
 use crate::bincode;
 use batata_common::datetime::DateTimeExt;
@@ -168,6 +183,24 @@ struct LeaderChannel {
     channel: tonic::transport::Channel,
 }
 
+/// Test-only in-process replacement for `forward_write_to_leader_bytes`.
+///
+/// `#[doc(hidden)]`: this is a deterministic simulation seam, not a supported
+/// API. It receives the leader address and the serialized request and returns
+/// the same `(RaftResponse, log_index)` pair as the gRPC forward path, so the
+/// retry/deadline logic under test is the production logic.
+#[doc(hidden)]
+pub type TestForwardOverride = Arc<
+    dyn Fn(
+            String,
+            Vec<u8>,
+        ) -> futures::future::BoxFuture<
+            'static,
+            Result<(RaftResponse, u64), Box<dyn std::error::Error + Send + Sync>>,
+        > + Send
+        + Sync,
+>;
+
 /// High-level wrapper for Raft consensus node
 pub struct RaftNode {
     /// Node ID
@@ -205,6 +238,16 @@ pub struct RaftNode {
     /// from RocksDB before the store is handed to OpenRaft, so startup identity
     /// checks are deterministic and race-free.
     stored_voter_ids: BTreeSet<NodeId>,
+
+    /// Test-only in-process forward override. `None` in production. A plain
+    /// `std::sync::RwLock` keeps the hot write path free of async lock polls.
+    test_forward: std::sync::RwLock<Option<TestForwardOverride>>,
+    /// Whether a test forward override suppresses the local `client_write`.
+    /// Default `true` keeps the pure forwarding proof deterministic; the
+    /// timeout proof clears it so the local write is actually proposed first.
+    test_forward_suppresses_local: std::sync::atomic::AtomicBool,
+    /// Test-only override for the local `client_write` deadline.
+    test_client_write_deadline: std::sync::RwLock<Option<Duration>>,
 }
 
 impl RaftNode {
@@ -346,6 +389,9 @@ impl RaftNode {
                 write_guard: super::write_guard::new_shared_write_guard(),
                 leader_channel: tokio::sync::Mutex::new(None),
                 stored_voter_ids,
+                test_forward: std::sync::RwLock::new(None),
+                test_forward_suppresses_local: std::sync::atomic::AtomicBool::new(true),
+                test_client_write_deadline: std::sync::RwLock::new(None),
             },
             db,
         ))
@@ -417,6 +463,37 @@ impl RaftNode {
     /// the leader must apply exactly one plugin's validation policy.
     pub async fn register_write_guard(&self, guard: Arc<dyn super::write_guard::RaftWriteGuard>) {
         *self.write_guard.write().await = Some(guard);
+    }
+
+    /// Install an in-process replacement for leader forwarding.
+    ///
+    /// `#[doc(hidden)]` test seam only: while set, `write_with_index` skips
+    /// the local `client_write` and routes every write through this closure
+    /// instead of tonic. Production code never installs one, so retry and
+    /// wire behaviour are unchanged.
+    #[doc(hidden)]
+    pub async fn __test_set_forward_override(&self, forward: Option<TestForwardOverride>) {
+        *self.test_forward.write().expect("test seam lock poisoned") = forward;
+    }
+
+    /// Control whether a test forward override suppresses the local write.
+    #[doc(hidden)]
+    pub async fn __test_set_forward_suppresses_local(&self, suppress: bool) {
+        self.test_forward_suppresses_local
+            .store(suppress, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Override the local `client_write` deadline.
+    ///
+    /// `#[doc(hidden)]` test seam only. `None` restores the configured,
+    /// derived deadline. Used to deterministically exercise the
+    /// "committed but waiter timed out" duplicate-apply case.
+    #[doc(hidden)]
+    pub async fn __test_set_client_write_deadline(&self, deadline: Option<Duration>) {
+        *self
+            .test_client_write_deadline
+            .write()
+            .expect("test seam lock poisoned") = deadline;
     }
 
     /// Replay all persistent instances from RocksDB `CF_INSTANCES` into the
@@ -619,22 +696,44 @@ impl RaftNode {
             return Err(e.into());
         }
 
+        // Both seams are read synchronously (no async lock poll on the hot
+        // write path) and cloned out of the guard. Production leaves both
+        // `None`.
+        let test_forward = self
+            .test_forward
+            .read()
+            .expect("test seam lock poisoned")
+            .clone();
+        let write_deadline = self
+            .test_client_write_deadline
+            .read()
+            .expect("test seam lock poisoned")
+            .unwrap_or(timing.client_write);
+
         // Try local client_write first (succeeds if this node is the leader).
         // Bound it: openraft has no deadline of its own, and a leadership
         // change used to leave this future pending until the client gave up.
-        let local_write =
-            tokio::time::timeout(timing.client_write, self.raft.client_write(request.clone()))
-                .await;
-        let local_timed_out = local_write.is_err();
+        // A test forward override suppresses the local write entirely so the
+        // forwarding path can be exercised deterministically in-process.
+        let suppress_local = self
+            .test_forward_suppresses_local
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let local_write = if test_forward.is_some() && suppress_local {
+            None
+        } else {
+            Some(
+                tokio::time::timeout(write_deadline, self.raft.client_write(request.clone())).await,
+            )
+        };
+        let local_timed_out = local_write.as_ref().is_some_and(|r| r.is_err());
         record_client_write(started.elapsed(), local_timed_out);
         let local_result: Result<_, Box<dyn std::error::Error + Send + Sync>> = match local_write {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(e)) => Err(Box::new(e)),
-            Err(_) => Err(format!(
-                "local client_write timed out after {:?}",
-                timing.client_write
-            )
-            .into()),
+            Some(Ok(Ok(result))) => Ok(result),
+            Some(Ok(Err(e))) => Err(Box::new(e)),
+            Some(Err(_)) => {
+                Err(format!("local client_write timed out after {:?}", write_deadline).into())
+            }
+            None => Err("local client_write suppressed by in-process forward override".into()),
         };
 
         match local_result {
@@ -687,9 +786,13 @@ impl RaftNode {
                     );
 
                     let forward_started = std::time::Instant::now();
-                    let forwarded = self
-                        .forward_write_to_leader_bytes(&leader_addr, &request_bytes)
-                        .await;
+                    let forwarded = match test_forward.as_ref() {
+                        Some(forward) => forward(leader_addr.clone(), request_bytes.clone()).await,
+                        None => {
+                            self.forward_write_to_leader_bytes(&leader_addr, &request_bytes)
+                                .await
+                        }
+                    };
                     record_forward(forward_started.elapsed(), forwarded.is_ok());
                     match forwarded {
                         Ok((resp, leader_log_index)) => {
@@ -1327,6 +1430,34 @@ mod tests {
                 .is_err()
         );
         assert_eq!(*calls.lock().unwrap(), vec!["validate"]);
+    }
+
+    /// Source guard for the in-process test seams: both stay `None` at
+    /// construction and the forward override is the only test branch in the
+    /// write path. Production still calls the gRPC forwarder.
+    #[test]
+    fn test_seams_default_to_none_and_do_not_change_production_forwarding() {
+        let src = include_str!("node.rs");
+        let tests_start = src
+            .find("#[cfg(test)]\nmod tests")
+            .expect("tests module must exist");
+        let production = &src[..tests_start];
+        assert!(
+            production.contains("test_forward: std::sync::RwLock::new(None)"),
+            "forward override must be unset in production"
+        );
+        assert!(
+            production.contains("test_client_write_deadline: std::sync::RwLock::new(None)"),
+            "deadline override must be unset in production"
+        );
+        assert!(
+            production.contains("match test_forward.as_ref()"),
+            "write_with_index must consult the seam exactly at the forward point"
+        );
+        assert!(
+            production.contains("self.forward_write_to_leader_bytes(&leader_addr, &request_bytes)"),
+            "the real gRPC forward path must remain when the seam is unset"
+        );
     }
 
     #[test]

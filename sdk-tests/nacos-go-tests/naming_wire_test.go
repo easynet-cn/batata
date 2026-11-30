@@ -246,22 +246,35 @@ func TestNamingGetAllServicesInfo(t *testing.T) {
 	registerTestInstance(t, client, service, "127.0.0.9", 18089, "DEFAULT", nil, 1, true)
 	waitForInstance(t, client, service, func(i model.Instance) bool { return i.Ip == "127.0.0.9" })
 
+	// GetAllServicesInfo is paginated: `count` is the total number of
+	// services while `doms` only holds the requested page. Earlier suites in
+	// the same matrix combo can register more than PageSize services, so a
+	// first-page-only check is not a valid assertion.
+	const pageSize uint32 = 100
+	var lastList model.ServiceList
+	var lastErr error
+	lastPageNo := uint32(1)
 	if !waitFor(15*time.Second, func() bool {
-		page, err := client.GetAllServicesInfo(vo.GetAllServiceInfoParam{
-			GroupName: defaultGroup, PageNo: 1, PageSize: 100,
-		})
-		if err != nil {
-			return false
-		}
-		for _, name := range page.Doms {
-			if name == service {
-				return true
+		for pageNo := uint32(1); ; pageNo++ {
+			lastPageNo = pageNo
+			lastList, lastErr = client.GetAllServicesInfo(vo.GetAllServiceInfoParam{
+				GroupName: defaultGroup, PageNo: pageNo, PageSize: pageSize,
+			})
+			if lastErr != nil {
+				return false
+			}
+			for _, name := range lastList.Doms {
+				if name == service {
+					return true
+				}
+			}
+			totalPages := int((lastList.Count + int64(pageSize) - 1) / int64(pageSize))
+			if int(pageNo) >= totalPages {
+				return false
 			}
 		}
-		return false
 	}) {
-		page, err := client.GetAllServicesInfo(vo.GetAllServiceInfoParam{GroupName: defaultGroup, PageNo: 1, PageSize: 100})
-		t.Fatalf("service list missing %s: %+v err=%v", service, page, err)
+		t.Fatalf("service list missing %s on page %d: %+v err=%v", service, lastPageNo, lastList, lastErr)
 	}
 }
 

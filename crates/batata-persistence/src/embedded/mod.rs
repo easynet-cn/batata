@@ -3,7 +3,6 @@
 
 use crate::bincode;
 use batata_common::datetime::DateTimeExt;
-use md5::Digest;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,6 +70,10 @@ pub struct EmbeddedPersistService {
     /// guarded methods contain no `.await`, so a `std::sync` guard is safe and
     /// deadlock-free (no other lock is taken while it is held).
     config_cas_locks: Vec<Mutex<()>>,
+    /// Short-TTL cache of `config_find_all_grays` results, keyed by
+    /// `(data_id, group, tenant)`. Lives here rather than in the handler so a
+    /// local gray write can invalidate it synchronously.
+    gray_cache: moka::sync::Cache<crate::GrayCacheKey, Vec<ConfigGrayStorageData>>,
 }
 
 impl EmbeddedPersistService {
@@ -106,7 +109,21 @@ impl EmbeddedPersistService {
             db,
             task_lock: Mutex::new(()),
             config_cas_locks: (0..shards).map(|_| Mutex::new(())).collect(),
+            gray_cache: crate::new_gray_cache(),
         }
+    }
+
+    /// Invalidate one cached gray list after a local write. The cached value
+    /// is the unfiltered list, so the handler's priority sort / first-match
+    /// behaviour is unaffected by a hit or a miss.
+    pub fn invalidate_gray_cache(&self, data_id: &str, group: &str, tenant: &str) {
+        self.gray_cache
+            .invalidate(&(data_id.to_string(), group.to_string(), tenant.to_string()));
+    }
+
+    /// Invalidate every cached gray list (snapshot install / bulk reload).
+    pub fn invalidate_all_gray_cache(&self) {
+        self.gray_cache.invalidate_all();
     }
 
     /// Map a config key to one of `shards` CAS shards.
@@ -166,9 +183,9 @@ impl EmbeddedPersistService {
             .map_err(|e| anyhow::anyhow!("RocksDB delete error: {}", e))
     }
 
-    /// Compute MD5 hash of content
+    /// Compute MD5 hash of content using the shared persistence helper.
     fn compute_md5(content: &str) -> String {
-        const_hex::encode(md5::Md5::digest(content.as_bytes()))
+        crate::content_md5(content)
     }
 
     /// Build a RocksDB scan prefix for keys laid out as
@@ -376,8 +393,8 @@ impl ConfigPersistence for EmbeddedPersistService {
         group: &str,
         namespace_id: &str,
     ) -> anyhow::Result<Option<ConfigStorageData>> {
-        let json = self.reader.get_config(data_id, group, namespace_id)?;
-        Ok(json.as_ref().map(Self::json_to_config))
+        let stored = self.reader.get_config_typed(data_id, group, namespace_id)?;
+        Ok(stored.map(ConfigStorageData::from))
     }
 
     async fn config_search_page(
@@ -698,6 +715,7 @@ impl ConfigPersistence for EmbeddedPersistService {
         self.db
             .put_cf(cf, key.as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
+        self.invalidate_gray_cache(data_id, group_id, tenant_id);
         Ok(true)
     }
 
@@ -707,10 +725,22 @@ impl ConfigPersistence for EmbeddedPersistService {
         group: &str,
         namespace_id: &str,
     ) -> anyhow::Result<Vec<ConfigGrayStorageData>> {
+        let key = (
+            data_id.to_string(),
+            group.to_string(),
+            namespace_id.to_string(),
+        );
+        if let Some(cached) = self.gray_cache.get(&key) {
+            return Ok(cached);
+        }
+        // A reader error is never cached: the Err must reach the caller just
+        // as before, and the next attempt may succeed.
         let jsons = self
             .reader
             .get_all_config_grays(data_id, group, namespace_id)?;
-        Ok(jsons.iter().map(Self::json_to_gray).collect())
+        let grays: Vec<ConfigGrayStorageData> = jsons.iter().map(Self::json_to_gray).collect();
+        self.gray_cache.insert(key, grays.clone());
+        Ok(grays)
     }
 
     async fn config_delete_gray(
@@ -735,6 +765,7 @@ impl ConfigPersistence for EmbeddedPersistService {
                 self.db
                     .delete_cf(cf, key.as_bytes())
                     .map_err(|e| anyhow::anyhow!("RocksDB delete error: {}", e))?;
+                self.invalidate_gray_cache(data_id, group, namespace_id);
                 return Ok(true);
             }
             return Ok(false);
@@ -771,6 +802,7 @@ impl ConfigPersistence for EmbeddedPersistService {
         self.db
             .write(batch)
             .map_err(|e| anyhow::anyhow!("RocksDB batch delete error: {}", e))?;
+        self.invalidate_gray_cache(data_id, group, namespace_id);
 
         Ok(true)
     }
@@ -2110,6 +2142,159 @@ mod tests {
             .await
             .unwrap();
         assert!(found.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_config_find_one_typed_path_matches_legacy_json_path() {
+        let (svc, _tmp) = create_test_service().await;
+        svc.config_create_or_update(
+            "typed-data",
+            "G",
+            "T",
+            "hello",
+            "app",
+            "alice",
+            "127.0.0.1",
+            "tag",
+            "desc",
+            "",
+            "",
+            "text",
+            "",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+
+        let typed = svc
+            .config_find_one("typed-data", "G", "T")
+            .await
+            .unwrap()
+            .expect("config must exist");
+        let legacy_json = svc
+            .reader
+            .get_config("typed-data", "G", "T")
+            .unwrap()
+            .expect("config must exist");
+        let legacy = EmbeddedPersistService::json_to_config(&legacy_json);
+        assert_eq!(
+            serde_json::to_value(&typed).unwrap(),
+            serde_json::to_value(&legacy).unwrap()
+        );
+        assert_eq!(typed.id, 0);
+        assert_eq!(typed.md5, crate::content_md5("hello"));
+
+        let missing = svc.config_find_one("missing", "G", "T").await.unwrap();
+        assert!(missing.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_gray_cache_is_invalidated_by_local_writes() {
+        let (svc, _tmp) = create_test_service().await;
+        let publish = |content: &'static str| async {
+            svc.config_create_or_update_gray(
+                "gray-cache",
+                "G",
+                "T",
+                content,
+                "beta",
+                r#"{"type":"beta","priority":2,"expr":""}"#,
+                "admin",
+                "127.0.0.1",
+                "app",
+                "",
+                None,
+            )
+            .await
+            .unwrap()
+        };
+
+        publish("v1").await;
+        // First lookup fills the cache; second proves it is served from cache.
+        let first = svc
+            .config_find_all_grays("gray-cache", "G", "T")
+            .await
+            .unwrap();
+        let cached = svc
+            .config_find_all_grays("gray-cache", "G", "T")
+            .await
+            .unwrap();
+        let values = |grays: &[ConfigGrayStorageData]| {
+            grays
+                .iter()
+                .map(|g| serde_json::to_value(g).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&first), values(&cached));
+        assert_eq!(cached[0].content, "v1");
+
+        // An update must invalidate the cached list even though the same key
+        // and gray name were reused.
+        publish("v2").await;
+        let after_update = svc
+            .config_find_all_grays("gray-cache", "G", "T")
+            .await
+            .unwrap();
+        assert_eq!(after_update[0].content, "v2");
+
+        // Deleting one gray by name must invalidate the key as well.
+        svc.config_delete_gray("gray-cache", "G", "T", "beta", "127.0.0.1", "admin")
+            .await
+            .unwrap();
+        assert!(
+            svc.config_find_all_grays("gray-cache", "G", "T")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Delete-all path (empty gray name) must invalidate too.
+        publish("v3").await;
+        let _ = svc
+            .config_find_all_grays("gray-cache", "G", "T")
+            .await
+            .unwrap();
+        svc.config_delete_gray("gray-cache", "G", "T", "", "127.0.0.1", "admin")
+            .await
+            .unwrap();
+        assert!(
+            svc.config_find_all_grays("gray-cache", "G", "T")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_gray_cache_key_is_scoped_to_data_id_group_and_tenant() {
+        let (svc, _tmp) = create_test_service().await;
+        for (data, group, tenant) in [
+            ("d1", "G", "T"),
+            ("d2", "G", "T"),
+            ("d1", "G2", "T"),
+            ("d1", "G", "T2"),
+        ] {
+            svc.config_create_or_update_gray(
+                data, group, tenant, "content", "beta", "{}", "", "", "", "", None,
+            )
+            .await
+            .unwrap();
+            let grays = svc
+                .config_find_all_grays(data, group, tenant)
+                .await
+                .unwrap();
+            assert_eq!(grays.len(), 1, "{data}/{group}/{tenant}");
+        }
+        svc.invalidate_gray_cache("d1", "G", "T");
+        // The other keys remain cached; explicit invalidation must be precise.
+        assert_eq!(
+            svc.config_find_all_grays("d2", "G", "T")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     // ==================== Namespace Tests ====================

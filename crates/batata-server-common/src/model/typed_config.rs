@@ -3899,3 +3899,42 @@ pub struct K8sSyncConfig {
     /// Path to the kubeconfig file used for out-of-cluster access.
     pub kube_config: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn db_pool_defaults_match_the_accessor_defaults() {
+        let pool = DbPoolConfig::default();
+        assert_eq!(pool.max_connections, 200);
+        assert_eq!(pool.min_connections, 5);
+        assert_eq!(pool.connect_timeout, 10);
+        assert_eq!(pool.acquire_timeout, 10);
+        assert_eq!(pool.idle_timeout, 300);
+        assert_eq!(pool.max_lifetime, 1800);
+        assert!(!pool.sqlx_logging);
+    }
+
+    #[test]
+    fn db_pool_partial_serde_keeps_numeric_defaults() {
+        let cfg: BatataTypedConfig = serde_json::from_str(
+            r#"{"db":{"pool":{"max_connections":42},"url":"sqlite::memory:"}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.db.pool.max_connections, 42);
+        assert_eq!(cfg.db.pool.min_connections, 5);
+        assert_eq!(cfg.db.pool.max_lifetime, 1800);
+        assert_eq!(cfg.db.url.as_deref(), Some("sqlite::memory:"));
+    }
+
+    #[test]
+    fn plugin_defaults_agree_with_raw_from_config_keys() {
+        let plugin = PluginConfig::default();
+        assert_eq!(plugin.consul.port, 8500);
+        assert_eq!(plugin.apollo.port, 8080);
+        assert_eq!(plugin.apollo.http.workers, 0);
+        assert!(!plugin.consul.enabled);
+        assert!(!plugin.apollo.enabled);
+    }
+}

@@ -2,6 +2,7 @@
 //!
 //! This module handles loading and accessing application configuration.
 
+use std::fmt;
 use std::time::Duration;
 
 use clap::Parser;
@@ -41,14 +42,97 @@ pub struct Configuration {
     pub typed: typed_config::BatataTypedConfig,
 }
 
+/// A single typed-configuration field that failed validation.
+///
+/// Keeping the key and the constraint separate from the rendered message lets
+/// startup callers report *which* field is wrong (and lets tests assert on the
+/// field instead of parsing prose).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfigValidationError {
+    /// Fully qualified configuration key, e.g. `batata.db.pool.max_connections`.
+    key: String,
+    /// Human-readable description of the violated constraint.
+    detail: String,
+}
+
+impl ConfigValidationError {
+    fn new(key: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for ConfigValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.key, self.detail)
+    }
+}
+
+impl std::error::Error for ConfigValidationError {}
+
+fn invalid(key: impl Into<String>, detail: impl Into<String>) -> ConfigValidationError {
+    ConfigValidationError::new(key, detail)
+}
+
+/// Practical upper bound for a pool timeout in seconds (one day). Values above
+/// this are almost certainly a misplaced millisecond value; clamping them to
+/// `u64::MAX` seconds would leave the process hanging on a broken database.
+const MAX_DB_POOL_TIMEOUT_SECS: i64 = 86_400;
+/// A connection pool with tens of thousands of connections is never useful and
+/// exhausts the database's own connection limit.
+const MAX_DB_POOL_CONNECTIONS: i64 = 10_000;
+
+/// Validate a half-open/range constraint and return a structured error.
+fn check_range(
+    key: &'static str,
+    value: i64,
+    min: i64,
+    max: i64,
+) -> Result<(), ConfigValidationError> {
+    if !(min..=max).contains(&value) {
+        return Err(invalid(
+            key,
+            format!("must be in {min}..={max}, got {value}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Checked `i64 -> u16` conversion shared by typed and raw config reads.
+///
+/// The config crate stores integers as `i64`; a plain `as u16` would silently
+/// turn `70000` into `4464`. Callers decide whether a failure is fatal.
+fn checked_u16(value: i64, key: &str) -> Result<u16, ConfigValidationError> {
+    u16::try_from(value).map_err(|_| {
+        invalid(
+            "config value",
+            format!("{key}={value} is outside 0..=65535"),
+        )
+    })
+}
+
+fn checked_u32(value: i64, key: &str) -> Result<u32, ConfigValidationError> {
+    u32::try_from(value)
+        .map_err(|_| invalid(key, format!("must be in 0..={}, got {value}", u32::MAX)))
+}
+
+fn checked_u64(value: i64, key: &str) -> Result<u64, ConfigValidationError> {
+    u64::try_from(value)
+        .map_err(|_| invalid(key, format!("must be in 0..={}, got {value}", u64::MAX)))
+}
+
 /// Convert a typed `i64` port to `u16` without silently truncating it.
 ///
-/// The config crate stores all integers as `i64`; a plain `as u16` would turn
-/// `70000` into `4464`. `Configuration::new()` validates every port up front,
-/// so this is unreachable in production. It remains a hard failure (rather than
-/// a guessed port) for `Configuration` values assembled directly, e.g. in tests.
+/// `Configuration::new()` validates every typed port up front, so this panic
+/// is unreachable for configurations built through the normal startup path.
+/// It remains a hard failure for `Configuration` values assembled directly.
 fn port_to_u16(value: i64, key: &str) -> u16 {
-    u16::try_from(value).unwrap_or_else(|_| panic!("invalid {key}: {value} is outside 0..=65535"))
+    match checked_u16(value, key) {
+        Ok(port) => port,
+        Err(e) => panic!("invalid {key}: {value} is outside 0..=65535 ({e})"),
+    }
 }
 
 /// Validate the ports that receive arithmetic offsets at runtime.
@@ -57,25 +141,20 @@ fn port_to_u16(value: i64, key: &str) -> u16 {
 /// applied, so a value that is too small or too large would either panic in
 /// debug builds or wrap in release builds and produce a bogus node address.
 /// Failing here makes a bad configuration an explicit startup error.
-fn validate_typed_config(typed: &typed_config::BatataTypedConfig) -> anyhow::Result<()> {
+fn validate_typed_config(
+    typed: &typed_config::BatataTypedConfig,
+) -> Result<(), ConfigValidationError> {
     let raft_offset = i64::from(batata_api::model::Member::DEFAULT_RAFT_OFFSET_PORT);
     let max_add = i64::from(SDK_GRPC_PORT_DEFAULT_OFFSET.max(CLUSTER_GRPC_PORT_DEFAULT_OFFSET));
     let max_port = i64::from(u16::MAX);
     let main = typed.server.main.port;
 
-    if !(1..=max_port).contains(&main) {
-        anyhow::bail!("batata.server.main.port must be in 1..=65535, got {main}");
-    }
-    if main <= raft_offset {
-        anyhow::bail!(
-            "batata.server.main.port ({main}) must be greater than the raft offset {raft_offset}"
-        );
-    }
-    if main + max_add > max_port {
-        anyhow::bail!(
-            "batata.server.main.port ({main}) leaves no room for the gRPC offsets (max {max_add})"
-        );
-    }
+    check_range(
+        "batata.server.main.port",
+        main,
+        1 + raft_offset,
+        max_port - max_add,
+    )?;
 
     for (key, value) in [
         ("batata.console.port", typed.console.port),
@@ -91,9 +170,33 @@ fn validate_typed_config(typed: &typed_config::BatataTypedConfig) -> anyhow::Res
             typed.istio.mcp.server.service_entry_port,
         ),
     ] {
-        if !(0..=max_port).contains(&value) {
-            anyhow::bail!("{key} must be in 0..=65535, got {value}");
-        }
+        check_range(key, value, 0, max_port)?;
+    }
+
+    // Database pool fields used to be cast with `as u32/u64` at startup: a
+    // negative timeout became an enormous Duration and a negative connection
+    // count wrapped into a huge pool. Validate at the boundary so the error
+    // names the offending key instead of surfacing later inside SeaORM.
+    let pool = &typed.db.pool;
+    check_range(
+        "batata.db.pool.max_connections",
+        pool.max_connections,
+        1,
+        MAX_DB_POOL_CONNECTIONS,
+    )?;
+    check_range(
+        "batata.db.pool.min_connections",
+        pool.min_connections,
+        0,
+        pool.max_connections,
+    )?;
+    for (key, value) in [
+        ("batata.db.pool.connect_timeout", pool.connect_timeout),
+        ("batata.db.pool.acquire_timeout", pool.acquire_timeout),
+        ("batata.db.pool.idle_timeout", pool.idle_timeout),
+        ("batata.db.pool.max_lifetime", pool.max_lifetime),
+    ] {
+        check_range(key, value, 0, MAX_DB_POOL_TIMEOUT_SECS)?;
     }
     Ok(())
 }
@@ -479,11 +582,21 @@ impl Configuration {
     }
 
     /// Port configured for a protocol adapter plugin in this process.
+    ///
+    /// Plugin ports come from the raw config tree and are *not* covered by
+    /// `validate_typed_config`. A bad value therefore cannot take down startup:
+    /// log it and fall back to the plugin's own default.
     pub fn plugin_port(&self, name: &str) -> u16 {
         let default = if name == "apollo" { 8080 } else { 8500 };
         let key = format!("batata.plugin.{name}.port");
         let value = self.config.get_int(&key).unwrap_or(default);
-        port_to_u16(value, &key)
+        match checked_u16(value, &key) {
+            Ok(port) => port,
+            Err(e) => {
+                tracing::warn!("{e}; using default port {default} for plugin {name}");
+                default as u16
+            }
+        }
     }
 
     /// Check if console is in remote mode.
@@ -966,12 +1079,33 @@ impl Configuration {
     pub async fn database_connection(
         &self,
     ) -> std::result::Result<DatabaseConnection, Box<dyn std::error::Error>> {
-        let max_connections = self.typed.db.pool.max_connections as u32;
-        let min_connections = self.typed.db.pool.min_connections as u32;
-        let connect_timeout = self.typed.db.pool.connect_timeout as u64;
-        let acquire_timeout = self.typed.db.pool.acquire_timeout as u64;
-        let idle_timeout = self.typed.db.pool.idle_timeout as u64;
-        let max_lifetime = self.typed.db.pool.max_lifetime as u64;
+        // These values are range-checked in `validate_typed_config` at startup,
+        // but `Configuration` can also be assembled directly (tests, embeds).
+        // Checked conversions keep a bad value from wrapping into a huge pool.
+        let max_connections = checked_u32(
+            self.typed.db.pool.max_connections,
+            "batata.db.pool.max_connections",
+        )?;
+        let min_connections = checked_u32(
+            self.typed.db.pool.min_connections,
+            "batata.db.pool.min_connections",
+        )?;
+        let connect_timeout = checked_u64(
+            self.typed.db.pool.connect_timeout,
+            "batata.db.pool.connect_timeout",
+        )?;
+        let acquire_timeout = checked_u64(
+            self.typed.db.pool.acquire_timeout,
+            "batata.db.pool.acquire_timeout",
+        )?;
+        let idle_timeout = checked_u64(
+            self.typed.db.pool.idle_timeout,
+            "batata.db.pool.idle_timeout",
+        )?;
+        let max_lifetime = checked_u64(
+            self.typed.db.pool.max_lifetime,
+            "batata.db.pool.max_lifetime",
+        )?;
         let sqlx_logging = self.typed.db.pool.sqlx_logging;
 
         let url = self
@@ -3949,6 +4083,135 @@ batata.server.main.port: 8888
                 .unwrap();
             let err = load_typed_config(&config).unwrap_err();
             assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+    }
+
+    // --- Typed config boundary: database pool mutants -----------------------
+
+    /// Every invalid DB-pool value must be rejected by name, before a cast can
+    /// wrap it into an enormous pool or Duration. The table doubles as a
+    /// mutation guard: changing a bound silently makes one of these fail.
+    #[test]
+    fn test_db_pool_invalid_values_are_structured_errors() {
+        let cases: &[(&str, i64)] = &[
+            ("batata.db.pool.max_connections", 0),
+            ("batata.db.pool.max_connections", -1),
+            (
+                "batata.db.pool.max_connections",
+                MAX_DB_POOL_CONNECTIONS + 1,
+            ),
+            ("batata.db.pool.min_connections", -1),
+            ("batata.db.pool.min_connections", 201), // > default max
+            ("batata.db.pool.connect_timeout", -1),
+            (
+                "batata.db.pool.connect_timeout",
+                MAX_DB_POOL_TIMEOUT_SECS + 1,
+            ),
+            ("batata.db.pool.acquire_timeout", -1),
+            ("batata.db.pool.idle_timeout", -1),
+            ("batata.db.pool.max_lifetime", -1),
+            ("batata.db.pool.max_lifetime", MAX_DB_POOL_TIMEOUT_SECS + 1),
+        ];
+        for (key, value) in cases {
+            let mut typed = typed_config::BatataTypedConfig::default();
+            let mut builder = Config::builder();
+            match *key {
+                "batata.db.pool.max_connections" => typed.db.pool.max_connections = *value,
+                "batata.db.pool.min_connections" => typed.db.pool.min_connections = *value,
+                "batata.db.pool.connect_timeout" => typed.db.pool.connect_timeout = *value,
+                "batata.db.pool.acquire_timeout" => typed.db.pool.acquire_timeout = *value,
+                "batata.db.pool.idle_timeout" => typed.db.pool.idle_timeout = *value,
+                "batata.db.pool.max_lifetime" => typed.db.pool.max_lifetime = *value,
+                _ => panic!("unmapped mutant key {key}"),
+            }
+            let err = validate_typed_config(&typed).unwrap_err();
+            assert_eq!(err.key.as_str(), *key, "{key}={value}: {err}");
+            assert!(err.detail.contains(&value.to_string()), "{err}");
+
+            // The startup path must carry the same key in its error message.
+            builder = builder
+                .set_override("batata.server.main.port", 8848_i64)
+                .unwrap();
+            builder = builder.set_override(key, *value).unwrap();
+            let startup_err = load_typed_config(&builder.build().unwrap()).unwrap_err();
+            assert!(startup_err.to_string().contains(key), "{startup_err}");
+        }
+    }
+
+    #[test]
+    fn test_db_pool_boundary_values_are_accepted() {
+        let mut typed = typed_config::BatataTypedConfig::default();
+        typed.db.pool.max_connections = 1;
+        typed.db.pool.min_connections = 0;
+        typed.db.pool.connect_timeout = 0;
+        typed.db.pool.acquire_timeout = 0;
+        typed.db.pool.idle_timeout = 0;
+        typed.db.pool.max_lifetime = 0;
+        assert!(validate_typed_config(&typed).is_ok());
+
+        typed.db.pool.max_connections = MAX_DB_POOL_CONNECTIONS;
+        typed.db.pool.min_connections = MAX_DB_POOL_CONNECTIONS;
+        typed.db.pool.connect_timeout = MAX_DB_POOL_TIMEOUT_SECS;
+        typed.db.pool.acquire_timeout = MAX_DB_POOL_TIMEOUT_SECS;
+        typed.db.pool.idle_timeout = MAX_DB_POOL_TIMEOUT_SECS;
+        typed.db.pool.max_lifetime = MAX_DB_POOL_TIMEOUT_SECS;
+        assert!(validate_typed_config(&typed).is_ok());
+    }
+
+    #[test]
+    fn test_checked_conversions_never_wrap() {
+        assert_eq!(checked_u16(65_535, "k").unwrap(), u16::MAX);
+        assert_eq!(checked_u32(i64::from(u32::MAX), "k").unwrap(), u32::MAX);
+        assert_eq!(checked_u64(i64::MAX, "k").unwrap(), i64::MAX as u64);
+        for (key, value) in [("u16", -1), ("u32", -1), ("u64", -1)] {
+            let result = match key {
+                "u16" => checked_u16(value, key).map(|_| ()),
+                "u32" => checked_u32(value, key).map(|_| ()),
+                _ => checked_u64(value, key).map(|_| ()),
+            };
+            assert!(result.is_err(), "{key} accepted {value}");
+        }
+        // Typed ports still panic; raw plugin ports must never panic.
+        assert!(std::panic::catch_unwind(|| port_to_u16(-1, "typed.port")).is_err());
+    }
+
+    #[test]
+    fn test_raw_plugin_port_falls_back_instead_of_panicking() {
+        let cfg = build_config(vec![("batata.plugin.apollo.port", 70_000_i64.into())]);
+        assert_eq!(cfg.plugin_port("apollo"), 8080);
+        let cfg = build_config(vec![("batata.plugin.consul.port", (-1_i64).into())]);
+        assert_eq!(cfg.plugin_port("consul"), 8500);
+        let cfg = build_config(vec![("batata.plugin.apollo.port", 8081_i64.into())]);
+        assert_eq!(cfg.plugin_port("apollo"), 8081);
+    }
+
+    #[test]
+    fn test_database_connection_source_uses_checked_conversions_only() {
+        let source = include_str!("config.rs");
+        let body = source
+            .split("pub async fn database_connection")
+            .nth(1)
+            .expect("database_connection must exist")
+            .split("/// Check if database migration is enabled")
+            .next()
+            .unwrap();
+        assert!(
+            !body.contains(" as u32") && !body.contains(" as u64"),
+            "unchecked casts must not reappear in database_connection"
+        );
+        assert!(
+            body.contains("checked_u32(") && body.contains("checked_u64("),
+            "database_connection must use checked conversions"
+        );
+        for key in [
+            "max_connections",
+            "min_connections",
+            "connect_timeout",
+            "acquire_timeout",
+            "idle_timeout",
+            "max_lifetime",
+        ] {
+            assert!(body.contains(key), "database_connection lost {key}");
         }
     }
 

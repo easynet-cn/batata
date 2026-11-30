@@ -57,16 +57,16 @@ impl ConfigChangePluginV2 for WebhookConfigChangePlugin {
         200 // Run after audit plugin
     }
 
-    fn interested_pointcuts(&self) -> Vec<ConfigPointcut> {
-        vec![
+    fn interested_pointcuts(&self) -> &'static [ConfigPointcut] {
+        &[
             ConfigPointcut::Publish,
             ConfigPointcut::Remove,
             ConfigPointcut::Import,
         ]
     }
 
-    fn interested_execute_types(&self) -> Vec<ExecuteType> {
-        vec![ExecuteType::After] // Only notify after successful operations
+    fn interested_execute_types(&self) -> &'static [ExecuteType] {
+        &[ExecuteType::After] // Only notify after successful operations
     }
 
     async fn execute(&self, ctx: &mut ConfigChangeRequest) -> ConfigChangeResult {
@@ -80,5 +80,42 @@ impl ConfigChangePluginV2 for WebhookConfigChangePlugin {
             );
         }
         ConfigChangeResult::allow()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::webhook::DefaultWebhookPlugin;
+
+    #[tokio::test]
+    async fn webhook_interested_pointcuts_are_exact_static_slice() {
+        let plugin = WebhookConfigChangePlugin::new(Arc::new(DefaultWebhookPlugin::new()));
+        let first = plugin.interested_pointcuts();
+        assert_eq!(
+            first,
+            &[
+                ConfigPointcut::Publish,
+                ConfigPointcut::Remove,
+                ConfigPointcut::Import,
+            ],
+            "webhooks must stay limited to publish/remove/import"
+        );
+        assert!(
+            std::ptr::eq(first, plugin.interested_pointcuts()),
+            "interest slices must be 'static, not freshly allocated per call"
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_interested_execute_types_are_exact_static_slice() {
+        let plugin = WebhookConfigChangePlugin::new(Arc::new(DefaultWebhookPlugin::new()));
+        let first = plugin.interested_execute_types();
+        assert_eq!(
+            first,
+            &[ExecuteType::After],
+            "webhooks only fire after successful operations"
+        );
+        assert!(std::ptr::eq(first, plugin.interested_execute_types()));
     }
 }

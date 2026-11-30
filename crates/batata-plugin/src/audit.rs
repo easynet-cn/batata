@@ -293,8 +293,8 @@ impl ConfigChangePluginV2 for AuditPlugin {
         100 // Run after most Before plugins, before After side-effect plugins
     }
 
-    fn interested_pointcuts(&self) -> Vec<ConfigPointcut> {
-        vec![
+    fn interested_pointcuts(&self) -> &'static [ConfigPointcut] {
+        &[
             ConfigPointcut::Publish,
             ConfigPointcut::Remove,
             ConfigPointcut::Get,
@@ -303,8 +303,8 @@ impl ConfigChangePluginV2 for AuditPlugin {
         ]
     }
 
-    fn interested_execute_types(&self) -> Vec<ExecuteType> {
-        vec![ExecuteType::Before, ExecuteType::After]
+    fn interested_execute_types(&self) -> &'static [ExecuteType] {
+        &[ExecuteType::Before, ExecuteType::After]
     }
 
     async fn execute(&self, ctx: &mut ConfigChangeRequest) -> ConfigChangeResult {
@@ -551,20 +551,44 @@ mod tests {
     async fn test_audit_plugin_interested_pointcuts() {
         let plugin = AuditPlugin::with_memory_store(100);
         let pointcuts = plugin.interested_pointcuts();
-        assert!(pointcuts.contains(&ConfigPointcut::Publish));
-        assert!(pointcuts.contains(&ConfigPointcut::Remove));
-        assert!(pointcuts.contains(&ConfigPointcut::Get));
-        assert!(pointcuts.contains(&ConfigPointcut::Import));
-        assert!(pointcuts.contains(&ConfigPointcut::Export));
-        assert!(!pointcuts.contains(&ConfigPointcut::History));
+        assert_eq!(
+            pointcuts,
+            &[
+                ConfigPointcut::Publish,
+                ConfigPointcut::Remove,
+                ConfigPointcut::Get,
+                ConfigPointcut::Import,
+                ConfigPointcut::Export,
+            ],
+            "the audit hook set must keep its exact membership and order; \
+             notably History is not audited"
+        );
     }
 
     #[tokio::test]
     async fn test_audit_plugin_interested_execute_types() {
         let plugin = AuditPlugin::with_memory_store(100);
-        let types = plugin.interested_execute_types();
-        assert!(types.contains(&ExecuteType::Before));
-        assert!(types.contains(&ExecuteType::After));
+        assert_eq!(
+            plugin.interested_execute_types(),
+            &[ExecuteType::Before, ExecuteType::After]
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_interested_slices_are_static_not_reallocated() {
+        let plugin = AuditPlugin::with_memory_store(100);
+        let first = plugin.interested_pointcuts();
+        let second = plugin.interested_pointcuts();
+        assert!(
+            std::ptr::eq(first, second),
+            "pointcut interests must be a stable 'static slice, not a fresh Vec"
+        );
+        let first_types = plugin.interested_execute_types();
+        let second_types = plugin.interested_execute_types();
+        assert!(
+            std::ptr::eq(first_types, second_types),
+            "execute-type interests must be a stable 'static slice"
+        );
     }
 
     #[test]

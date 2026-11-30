@@ -26,7 +26,6 @@ use std::time::Duration;
 
 use batata_auth::service::oauth::OAuthService;
 use batata_naming::healthcheck::{HealthCheckConfig, HealthCheckManager};
-use batata_plugin::Plugin as _;
 #[cfg(any(feature = "consul", feature = "apollo"))]
 use batata_plugin::ProtocolAdapterPlugin as _;
 use batata_plugin::context_keys;
@@ -85,7 +84,7 @@ impl Drop for TaskRegistry {
 /// Tracks tokio tasks owned by the server startup path so shutdown can cancel
 /// and join them instead of relying on runtime teardown.
 #[derive(Clone, Default)]
-struct BackgroundTasks {
+pub(crate) struct BackgroundTasks {
     tasks: Arc<TaskRegistry>,
 }
 
@@ -96,7 +95,7 @@ impl BackgroundTasks {
         }
     }
 
-    fn spawn<F>(&self, name: &'static str, future: F)
+    pub(crate) fn spawn<F>(&self, name: &'static str, future: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
@@ -435,7 +434,12 @@ impl AppBuilder {
             info!("Starting in console remote mode - connecting to remote server");
             startup::persistence::PersistenceContext::empty()
         } else {
-            startup::persistence::init_persistence(config.as_ref(), &plugin_cf_names).await?
+            startup::persistence::init_persistence(
+                config.as_ref(),
+                &plugin_cf_names,
+                &self.background_tasks,
+            )
+            .await?
         };
 
         self.persistence_ctx = Some(persistence_ctx);
@@ -470,42 +474,23 @@ impl AppBuilder {
                 .clone()
                 .map(|ns| ns as Arc<dyn batata_api::naming::NamingServiceProvider>);
 
-        // Plugin state providers (consul + apollo adapters expose their
-        // runtime state through the `/v3/admin/core/state` endpoint).
-        // `mut` is only needed when a consul/apollo feature pushes a provider;
-        // keep this attribute so --no-default-features builds stay warning-free.
-        #[allow(unused_mut)]
-        let mut plugin_state_providers: Vec<Arc<dyn batata_plugin::PluginStateProvider>> =
-            Vec::new();
-        #[cfg(feature = "consul")]
-        if let Some(plugin) = self.consul_plugin_ref.clone() {
-            plugin_state_providers.push(plugin as Arc<dyn batata_plugin::PluginStateProvider>);
-        }
-        #[cfg(feature = "apollo")]
-        if let Some(plugin) = self.apollo_plugin_ref.clone() {
-            plugin_state_providers.push(plugin as Arc<dyn batata_plugin::PluginStateProvider>);
-        }
+        // One provider vector feeds both the console datasource and AppState.
+        // Apollo/Consul (and future providers) therefore cannot be dropped from
+        // the `/v3/admin/core/state` view while still showing up in shared state.
+        let plugin_state_providers = super::plugin_wiring::collect_plugin_state_providers(
+            #[cfg(feature = "consul")]
+            self.consul_plugin_ref.clone(),
+            #[cfg(feature = "apollo")]
+            self.apollo_plugin_ref.clone(),
+        );
 
         // Console datasource
-        #[cfg(feature = "consul")]
-        let ds_plugins: Vec<Arc<dyn batata_plugin::PluginStateProvider>> = {
-            let consul_for_ds = self.consul_plugin_ref.clone();
-            if let Some(ref c) = consul_for_ds {
-                vec![c.clone() as Arc<dyn batata_plugin::PluginStateProvider>]
-            } else {
-                Vec::new()
-            }
-        };
-        #[cfg(not(feature = "consul"))]
-        let ds_plugins: Vec<Arc<dyn batata_plugin::PluginStateProvider>> = Vec::new();
-
-        let console_datasource = batata_console::create_datasource(
+        let console_datasource = super::service_wiring::create_console_datasource(
             config,
-            persistence_ctx.cluster_manager.clone(),
+            persistence_ctx,
             config_subscriber_manager.clone(),
             naming_service.clone(),
-            persistence_ctx.persistence.clone(),
-            ds_plugins.clone(),
+            plugin_state_providers.clone(),
         )
         .await?;
 
@@ -513,124 +498,28 @@ impl AppBuilder {
         let oauth_service = init_oauth_service(config)?;
 
         // Health check manager
-        let health_check_manager: Option<Arc<HealthCheckManager>> = if let Some(ref ns) =
-            naming_service_concrete
-        {
-            let health_check_config = Arc::new(HealthCheckConfig {
-                heartbeat_interval_secs: config.naming_heartbeat_check_interval_secs(),
-                ttl_monitor_interval_secs: config.naming_ttl_monitor_interval_secs(),
-                deregister_monitor_interval_secs: config.naming_deregister_monitor_interval_secs(),
-                ..HealthCheckConfig::default()
-            });
-            let expire_enabled = config.expire_instance_enabled();
-            let health_check_enabled = health_check_config.is_enabled();
-            let manager = Arc::new(HealthCheckManager::new(
-                ns.clone(),
-                health_check_config,
-                expire_enabled,
-                None,
-                None,
-            ));
-
-            info!(
-                "Health check manager created (expire_enabled={}, health_check_enabled={})",
-                expire_enabled, health_check_enabled
-            );
-
-            Some(manager)
-        } else {
-            info!("No naming service available - skipping health check manager");
-            None
-        };
+        let health_check_manager = super::service_wiring::create_health_check_manager(
+            config,
+            naming_service_concrete.as_ref(),
+        );
 
         let server_status = Arc::new(ServerStatusManager::new());
 
         // Control plugin
-        let control_plugin = init_control_plugin(config).await;
+        let control_plugin = super::service_wiring::init_control_plugin(config).await;
 
         // Encryption service
-        let encryption_service = init_encryption_service(config);
+        let encryption_service = super::service_wiring::init_encryption_service(config);
 
-        // Auth data service
-        //
-        // Backs both the local auth plugin and the `/v3/auth/**` management
-        // handlers (user, role, permission CRUD) that the console serves to its
-        // own UI — in a separated deployment those handlers run in the console
-        // process, so they need the remote backend just as much as the plugin
-        // does.
-        //
-        // The plugin always runs in this process, so token validation and the
-        // RBAC decision stay local and are made with the real end-user identity.
-        // Only the user/role/permission *data* it reads switches backend with
-        // the deployment mode, mirroring the split Nacos makes between
-        // `NacosUserServiceDirectImpl` and `NacosUserServiceRemoteImpl`:
-        //
-        //   - merged / server -> the local persistence service
-        //   - console         -> HTTP to the core this console fronts
-        //
-        // The console must never depend on the database, raft or rocksdb, and it
-        // must not delegate the authorization decision itself: proxied requests
-        // carry the server identity, so the core cannot re-check the real user.
-        let ldap_config = if config.auth_system_type() == "ldap" {
-            Some(config.ldap_config())
-        } else {
-            None
-        };
-
-        let auth_data: Option<Arc<dyn batata_auth::service::AuthDataService>> = if self
-            .is_console_remote
-        {
-            let base = batata_auth::service::RemoteAuthDataService::base_from_addrs(
-                &config.resolve_remote_server_addrs(),
-                &config.server_context_path(),
-            );
-
-            match batata_auth::service::RemoteAuthDataService::new(
-                &base,
-                config.server_identity_key(),
-                config.server_identity_value(),
-                config.console_remote_connect_timeout_ms(),
-                config.console_remote_read_timeout_ms(),
-            ) {
-                Ok(remote) => {
-                    if config.server_identity_key().is_empty() {
-                        tracing::warn!(
-                            "Console-remote auth data reads need a configured server identity \
-                                 (batata.core.auth.server.identity.key/value); the core will reject \
-                                 them and guarded console APIs will fail closed."
-                        );
-                    }
-
-                    Some(Arc::new(remote))
-                }
-                Err(e) => {
-                    error!(
-                        "Console-remote mode requires a working remote auth data service, but \
-                             it failed to initialize: {}. Guarded console APIs will return 403 \
-                             until resolved (check batata.console.remote.server_addr).",
-                        e
-                    );
-                    None
-                }
-            }
-        } else {
-            persistence_ctx.persistence.as_ref().map(|p| {
-                Arc::new(batata_auth::service::PersistenceAuthDataService::new(
-                    p.clone(),
-                )) as Arc<dyn batata_auth::service::AuthDataService>
-            })
-        };
-
-        let auth_plugin: Option<Arc<dyn batata_common::AuthPlugin>> =
-            auth_data.as_ref().map(|data| {
-                batata_auth::plugin::create_auth_plugin(
-                    &config.auth_system_type(),
-                    config.token_secret_key(),
-                    config.auth_token_expire_seconds(),
-                    data.clone(),
-                    ldap_config.clone(),
-                )
-            });
+        // Auth data service + plugin. The backend choice (local persistence vs
+        // HTTP to the core in console-remote mode) lives in service_wiring; the
+        // authorization decision itself always stays in this process.
+        let auth_data = super::service_wiring::create_auth_data(
+            config,
+            self.is_console_remote,
+            persistence_ctx.persistence.as_ref(),
+        );
+        let auth_plugin = super::service_wiring::create_auth_plugin(config, auth_data.as_ref());
 
         // Clone Arc fields before moving into AppState
         let console_datasource_for_self = console_datasource.clone();
@@ -638,32 +527,14 @@ impl AppBuilder {
         let control_plugin_for_self = control_plugin.clone();
         let auth_plugin_for_self = auth_plugin.clone();
 
-        // Register built-in plugins on the same manager created in Phase 2.
-        // `Arc::get_mut` is valid here because AppState has not taken its
-        // reference yet; after this point the manager is immutable and shared.
-        {
-            let shared = self
-                .plugin_manager
+        // Register built-ins on the Phase 2 manager while it is still unique,
+        // then share that exact manager with AppState. Both steps live in
+        // plugin_wiring so the ordering cannot drift.
+        let plugin_manager = super::plugin_wiring::register_builtin_plugins(
+            self.plugin_manager
                 .as_mut()
-                .expect("plugin manager must be created before services");
-            let plugin_manager = Arc::get_mut(shared)
-                .expect("plugin manager must not be shared before built-in registration");
-
-            // Register audit plugin
-            plugin_manager.register_config_change_v2(Arc::new(batata_plugin::AuditPlugin::new(
-                Arc::new(batata_plugin::InMemoryAuditLogStore::new(10000)),
-            )));
-            // Register webhook config change plugin (bridges config changes to webhook delivery)
-            let webhook_plugin: Arc<dyn batata_plugin::WebhookPlugin> =
-                Arc::new(batata_plugin::DefaultWebhookPlugin::new());
-            plugin_manager.register_config_change_v2(Arc::new(
-                batata_plugin::WebhookConfigChangePlugin::new(webhook_plugin),
-            ));
-        }
-        let plugin_manager = self
-            .plugin_manager
-            .clone()
-            .expect("plugin manager must be created before services");
+                .expect("plugin manager must be created before services"),
+        );
 
         // Build app state
         let app_state = Arc::new(AppState {
@@ -1360,98 +1231,6 @@ fn init_oauth_service(
     } else {
         Ok(None)
     }
-}
-
-/// Initialize control plugin for TPS rate limiting and connection control.
-async fn init_control_plugin(
-    configuration: &Configuration,
-) -> Option<Arc<dyn batata_plugin::ControlPlugin>> {
-    let control_config = configuration.control_plugin_config();
-
-    if !control_config.enabled {
-        info!("Control plugin disabled by configuration");
-        return None;
-    }
-
-    let rule_file = configuration.control_rule_file();
-    let rule_store = match batata_plugin::control::create_rule_store(
-        &control_config.storage_type,
-        Some(&rule_file),
-    )
-    .await
-    {
-        Ok(store) => store,
-        Err(e) => {
-            tracing::warn!("Failed to load control rules from {}: {}", rule_file, e);
-            return None;
-        }
-    };
-
-    let plugin =
-        batata_plugin::DefaultControlPlugin::new(control_config).with_rule_store(rule_store);
-
-    if let Err(e) = plugin.init().await {
-        tracing::warn!("Failed to initialize control plugin: {}", e);
-        return None;
-    }
-
-    info!(
-        "Control plugin initialized (TPS limit={}, max connections={})",
-        configuration.control_plugin_default_tps(),
-        configuration.control_plugin_max_connections()
-    );
-
-    Some(Arc::new(plugin))
-}
-
-/// Initialize config encryption service.
-fn init_encryption_service(
-    configuration: &Configuration,
-) -> Arc<batata_config::service::encryption::ConfigEncryptionService> {
-    use batata_config::service::encryption::{ConfigEncryptionService, EncryptionPattern};
-
-    let registry = batata_plugin::global_encryption_registry();
-    registry.register(Arc::new(batata_plugin::NoopEncryptionPlugin::new()));
-
-    if configuration.encryption_enabled() {
-        match configuration.encryption_key() {
-            Some(key) if !key.is_empty() => {
-                match batata_common::crypto::AesGcmEncryptionPlugin::new(&key) {
-                    Ok(plugin) => {
-                        registry.register(Arc::new(plugin));
-                    }
-                    Err(e) => {
-                        tracing::warn!("Failed to build AES-GCM encryption plugin: {}", e);
-                    }
-                }
-            }
-            _ => {
-                tracing::warn!("Encryption enabled but no key configured");
-            }
-        }
-    }
-
-    let default_patterns = vec![EncryptionPattern::Prefix("cipher-".to_string())];
-    let plugin_name = configuration.encryption_plugin_type();
-
-    if let Some(plugin) = registry.find(&plugin_name) {
-        if plugin.is_enabled() {
-            info!("Config encryption enabled via plugin '{}'", plugin.name());
-        } else {
-            info!("Config encryption plugin '{}' is disabled", plugin.name());
-        }
-        return Arc::new(ConfigEncryptionService::from_plugin(
-            plugin,
-            default_patterns,
-        ));
-    }
-
-    tracing::warn!(
-        "Encryption plugin '{}' not found in registry; disabling encryption",
-        plugin_name
-    );
-
-    Arc::new(ConfigEncryptionService::disabled())
 }
 
 /// Start health check background tasks.
@@ -2381,7 +2160,13 @@ mod phase_tests {
     use super::*;
     use config::Config;
 
-    const SOURCE: &str = include_str!("app_builder.rs");
+    // Source guards cover the orchestrator plus the two wiring modules that
+    // now own the helpers it calls.
+    const SOURCE: &str = concat!(
+        include_str!("app_builder.rs"),
+        include_str!("plugin_wiring.rs"),
+        include_str!("service_wiring.rs"),
+    );
 
     fn config_with_auth(secret: &str) -> Configuration {
         config_with_auth_settings(true, secret)
@@ -2832,36 +2617,61 @@ mod phase_tests {
         let first_draining = shutdown
             .find("set_draining()")
             .expect("shutdown must publish draining state");
-        let first_stopped = shutdown
-            .find("set_stopped()")
-            .expect("shutdown must publish stopped state");
+        let first_finish = shutdown
+            .find("finish_listener(")
+            .expect("stopped-state publication must be gated by a join outcome");
         assert!(
-            first_draining < first_stopped,
-            "gRPC state must be DRAINING before STOPPED so health checks drain first"
+            first_draining < first_finish,
+            "gRPC state must be DRAINING before any listener can reach STOPPED"
         );
+
+        let helper_start = SOURCE
+            .find("fn finish_listener(")
+            .expect("stopped-state gate must exist");
+        let helper = &SOURCE[helper_start..];
+        let gate = helper
+            .find("GrpcJoinOutcome::StillRunning")
+            .expect("an unjoinable listener must not be marked stopped");
+        let stopped = helper
+            .find("state.set_stopped()")
+            .expect("a joined listener must publish stopped state");
+        assert!(gate < stopped, "Stopped must follow the outcome gate");
     }
 
     #[test]
     fn grpc_shutdown_joins_each_listener_before_marking_stopped() {
         const SOURCE: &str = include_str!("../startup/grpc.rs");
-        for listener in ["sdk_server", "cluster_server", "raft_server"] {
-            let handle = format!("self.{listener}.take()");
-            let stopped = match listener {
-                "sdk_server" => "self.sdk_state.set_stopped()",
-                "cluster_server" => "self.cluster_state.set_stopped()",
-                _ => "self.raft_state.set_stopped()",
-            };
-            let take = SOURCE
-                .find(&handle)
+        let shutdown = SOURCE
+            .split("pub async fn shutdown(&mut self, timeout: Duration)")
+            .nth(1)
+            .expect("GrpcServers::shutdown must exist")
+            .split("/// Get naming service")
+            .next()
+            .expect("shutdown method boundary must exist");
+
+        for (listener, state) in [
+            ("sdk_server", "sdk_state"),
+            ("cluster_server", "cluster_state"),
+            ("raft_server", "raft_state"),
+        ] {
+            let take = shutdown
+                .find(&format!("self.{listener}.take()"))
                 .unwrap_or_else(|| panic!("{listener} handle must be taken on shutdown"));
-            let state = SOURCE
-                .find(stopped)
-                .unwrap_or_else(|| panic!("{listener} state must be published stopped"));
+            let finish = shutdown
+                .find(&format!("&self.{state},"))
+                .unwrap_or_else(|| panic!("{listener} state must be passed to the outcome gate"));
             assert!(
-                take < state,
-                "{listener} must be joined before its state is STOPPED"
+                take < finish,
+                "{listener} must be joined before its state can be STOPPED"
             );
         }
+        let join = shutdown
+            .find("join_grpc_task(")
+            .expect("shutdown must join listener tasks");
+        let finish = shutdown
+            .find("finish_listener(")
+            .expect("shutdown must gate Stopped on the join outcome");
+        assert!(join < finish, "join must precede the stopped-state gate");
     }
 
     #[test]
@@ -2964,6 +2774,221 @@ mod phase_tests {
         assert!(
             TIMING.contains(".increment(1)"),
             "failed phases must increment the failure counter"
+        );
+    }
+
+    #[test]
+    fn console_datasource_uses_the_shared_plugin_state_provider_vector() {
+        let services_start = SOURCE.find("pub async fn with_services").unwrap();
+        let services_end = SOURCE.find("pub async fn with_shutdown_and_ai").unwrap();
+        let services = &SOURCE[services_start..services_end];
+
+        assert!(
+            services.contains("plugin_state_providers.clone()"),
+            "console datasource and AppState must consume the same provider vector"
+        );
+        assert!(
+            !services.contains("ds_plugins"),
+            "no provider subset may be rebuilt for the console datasource"
+        );
+
+        // Split literals: scanning SOURCE must not match this guard's own text.
+        let wiring_start = SOURCE
+            .find(concat!("pub(crate) fn collect_plugin_", "state_providers"))
+            .expect("state-provider collection must live in plugin_wiring");
+        let wiring_end = SOURCE
+            .find(concat!(
+                "/// Register the built-in config-",
+                "change plugins"
+            ))
+            .expect("collection helper boundary must exist");
+        let wiring = &SOURCE[wiring_start..wiring_end];
+        assert!(wiring.contains("apollo_plugin"));
+        assert!(wiring.contains("consul_plugin"));
+        assert!(
+            wiring
+                .contains("providers.push(plugin as Arc<dyn batata_plugin::PluginStateProvider>)"),
+            "both adapters must be pushed into the same vector"
+        );
+    }
+
+    #[cfg(feature = "apollo")]
+    #[test]
+    fn apollo_runtime_state_is_not_dropped_from_console_providers() {
+        use batata_plugin_apollo::{ApolloPlugin, ApolloPluginConfig};
+
+        let mut config = ApolloPluginConfig::default();
+        config.port = 18080;
+        config.http_workers = 7;
+        config.version = "9.9.9".to_string();
+        let plugin = Arc::new(ApolloPlugin::from_plugin_config(config));
+
+        #[cfg(feature = "consul")]
+        let providers =
+            crate::builder::plugin_wiring::collect_plugin_state_providers(None, Some(plugin));
+        #[cfg(not(feature = "consul"))]
+        let providers = crate::builder::plugin_wiring::collect_plugin_state_providers(Some(plugin));
+
+        assert_eq!(
+            providers.len(),
+            1,
+            "the apollo adapter must reach the console provider list"
+        );
+        let state = providers[0].plugin_state();
+        assert_eq!(
+            state.get("apollo_port").and_then(|v| v.as_deref()),
+            Some("18080")
+        );
+        assert_eq!(
+            state.get("apollo_http_workers").and_then(|v| v.as_deref()),
+            Some("7")
+        );
+        assert_eq!(
+            state.get("apollo_version").and_then(|v| v.as_deref()),
+            Some("9.9.9")
+        );
+    }
+
+    #[test]
+    fn builtin_plugins_are_registered_before_app_state_shares_the_manager() {
+        let services_start = SOURCE.find("pub async fn with_services").unwrap();
+        let services_end = SOURCE.find("pub async fn with_shutdown_and_ai").unwrap();
+        let services = &SOURCE[services_start..services_end];
+
+        let register = services
+            .find("register_builtin_plugins(")
+            .expect("built-in registration must be called from with_services");
+        let shared = services
+            .find("let app_state = Arc::new(AppState {")
+            .expect("AppState construction must live in with_services");
+        assert!(
+            register < shared,
+            "Arc::get_mut registration must finish before AppState takes the manager"
+        );
+        assert!(
+            !services.contains("Arc::get_mut("),
+            "the unique-manager projection belongs in plugin_wiring, not the orchestrator"
+        );
+
+        let wiring_start = SOURCE
+            .find(concat!("pub(crate) fn register_builtin_", "plugins("))
+            .expect("built-in registration must live in plugin_wiring");
+        let wiring = &SOURCE[wiring_start..];
+        assert!(wiring.contains("register_config_change_v2"));
+        assert!(wiring.contains("AuditPlugin::new"));
+        assert!(wiring.contains("WebhookConfigChangePlugin::new"));
+        assert!(wiring.contains("shared.clone()"));
+    }
+
+    #[test]
+    fn background_tasks_are_threaded_into_persistence_and_cluster_paths() {
+        const PERSISTENCE: &str = include_str!("../startup/persistence.rs");
+        const BUILDER_MOD: &str = include_str!("mod.rs");
+
+        assert!(
+            BUILDER_MOD.contains("pub(crate) use app_builder::BackgroundTasks;"),
+            "startup phases must be able to reach the shared task registry"
+        );
+        assert!(SOURCE.contains("pub(crate) struct BackgroundTasks"));
+        assert!(SOURCE.contains("pub(crate) fn spawn<F>"));
+
+        let init_start = PERSISTENCE
+            .find("pub(crate) async fn init_persistence(")
+            .unwrap();
+        let init_end = PERSISTENCE.find("/// ExternalDb + Standalone").unwrap();
+        let init = &PERSISTENCE[init_start..init_end];
+        assert!(init.contains("tasks: &BackgroundTasks"));
+        assert!(init.contains("init_external_db_cluster(configuration, extra_cf_names, tasks)"));
+        assert!(init.contains("init_embedded_cluster(configuration, extra_cf_names, tasks)"));
+
+        let publisher_start = PERSISTENCE.find("fn spawn_raft_leader_publisher(").unwrap();
+        let publisher_end = PERSISTENCE
+            .find("/// Create a RaftNode + RocksDB instance")
+            .unwrap();
+        let publisher = &PERSISTENCE[publisher_start..publisher_end];
+        assert!(
+            publisher.contains("tasks.spawn(\"raft-leader-publisher\""),
+            "the Raft publisher must be tracked, not detached"
+        );
+        assert!(!publisher.contains("tokio::spawn("));
+
+        let phase_start = SOURCE.find("pub async fn with_persistence").unwrap();
+        let phase_end = phase_start
+            + SOURCE[phase_start..]
+                .find("// Phase 4: Create shared services")
+                .expect("persistence phase boundary must exist");
+        assert!(
+            SOURCE[phase_start..phase_end].contains("&self.background_tasks"),
+            "Phase 3 must hand the builder registry to persistence"
+        );
+    }
+
+    #[test]
+    fn readiness_warmup_short_circuit_takes_precedence_over_all_subsystems() {
+        assert_eq!(
+            readiness_decision(false, false, false, Some("stale raft reason".into()), false),
+            ReadinessDecision::Up,
+            "warmup disabled must win before any subsystem reason is considered"
+        );
+        assert_eq!(
+            readiness_decision(false, true, true, None, true),
+            ReadinessDecision::Up
+        );
+    }
+
+    #[test]
+    fn readiness_reasons_are_ordered_db_raft_distro() {
+        assert_eq!(
+            readiness_decision(true, false, false, Some("no leader".into()), false),
+            ReadinessDecision::Down(vec![
+                "database not ready".into(),
+                "no leader".into(),
+                "distro initial data not loaded".into(),
+            ])
+        );
+        assert_eq!(
+            readiness_decision(true, false, true, None, false),
+            ReadinessDecision::Down(vec![
+                "database not ready".into(),
+                "distro initial data not loaded".into(),
+            ])
+        );
+    }
+
+    #[test]
+    fn readiness_ignores_stale_raft_reason_when_raft_is_ready() {
+        let stale = Some("leader lost 5m ago".to_string());
+        assert_eq!(
+            readiness_decision(true, true, true, stale.clone(), true),
+            ReadinessDecision::Up
+        );
+        assert_eq!(
+            readiness_decision(true, true, true, stale, false),
+            ReadinessDecision::Down(vec!["distro initial data not loaded".into()]),
+            "a stale Raft reason must never be published alongside distro-only failures"
+        );
+    }
+
+    #[test]
+    fn readiness_tracks_cluster_distro_initialization() {
+        assert_eq!(
+            readiness_decision(true, true, true, None, false),
+            ReadinessDecision::Down(vec!["distro initial data not loaded".into()])
+        );
+        assert_eq!(
+            readiness_decision(true, true, true, None, true),
+            ReadinessDecision::Up
+        );
+
+        let start = SOURCE.find("async fn refresh_server_status(").unwrap();
+        let end = SOURCE
+            .find("/// Publish the final startup barrier")
+            .unwrap();
+        let body = &SOURCE[start..end];
+        assert!(body.contains("if is_standalone"));
+        assert!(
+            body.contains("smm.is_distro_initialized().await"),
+            "cluster readiness must read the live Distro state"
         );
     }
 }

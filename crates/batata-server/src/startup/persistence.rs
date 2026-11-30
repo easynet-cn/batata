@@ -11,8 +11,13 @@ use batata_core::cluster::{RaftLeaderView, ServerMemberManager};
 use batata_migration::{Migrator, MigratorTrait};
 use batata_persistence::{DeployTopology, PersistenceService, StorageBackend};
 use batata_server_common::model::config::Configuration;
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement, TransactionTrait};
+use sea_orm::sea_query::{Alias, Expr, Query, SelectStatement};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, DbErr, Statement, TransactionTrait,
+};
 use tracing::{info, warn};
+
+use crate::builder::BackgroundTasks;
 
 /// Cross-process advisory lock so concurrent batata startups (e.g. 3-node
 /// cluster sharing the same DB) serialize their `Migrator::up` calls. Without
@@ -22,61 +27,133 @@ use tracing::{info, warn};
 /// as pending and tries again. The advisory lock is session-scoped and is
 /// released automatically when the connection closes.
 ///
-/// MySQL: `GET_LOCK(name, timeout)` / `RELEASE_LOCK(name)`
-/// Postgres: `pg_advisory_lock(key)` / `pg_advisory_unlock(key)`
+/// MySQL: `GET_LOCK(name, 0)` / `RELEASE_LOCK(name)` — timeout 0 makes the
+/// acquisition a non-blocking try, so a node can never wait on a lock held by
+/// a peer that is no longer running.
+/// Postgres: `pg_try_advisory_lock(key)` / `pg_advisory_unlock(key)`
 /// SQLite: no-op (single-writer by design)
 const MIGRATION_LOCK_NAME: &str = "batata_migration";
 const MIGRATION_LOCK_KEY: i64 = 0x6261_7461_7461_4d49u64 as i64; // "batataMI"
 
-async fn run_migrations_with_lock(db: &DatabaseConnection) -> Result<(), sea_orm::DbErr> {
+/// Upper bound on how long a node retries before surfacing a stuck lock.
+/// Mirrors the Apollo migrator: well below the cluster readiness window.
+const MIGRATION_LOCK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+/// Backoff between two non-blocking lock attempts.
+const MIGRATION_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(200);
+
+async fn run_migrations_with_lock(db: &DatabaseConnection) -> Result<(), DbErr> {
     let backend = db.get_database_backend();
+
+    // Fast path: nothing pending, so no lock contention at all. This is the
+    // steady state on every restart.
+    if pending_count(db).await? == 0 {
+        return Ok(());
+    }
+
     info!("Running database migrations (acquiring advisory lock)...");
 
-    // Use a transaction to ensure GET_LOCK and RELEASE_LOCK happen on the
-    // same underlying connection. SeaORM's connection pool may assign
-    // different connections for each execute call, which would cause
-    // RELEASE_LOCK to silently fail (it operates on a different connection
-    // than the one that holds the lock), leaving the lock permanently held.
-    let txn = db.begin().await?;
-    acquire_migration_lock(&txn, backend).await?;
+    let deadline = std::time::Instant::now() + MIGRATION_LOCK_DEADLINE;
+    loop {
+        // A peer may have finished while we were backing off.
+        if pending_count(db).await? == 0 {
+            info!("Database migrations already applied by a peer node");
+            return Ok(());
+        }
 
-    let result = Migrator::up(db, None).await;
+        // Keep GET_LOCK and RELEASE_LOCK on the same pooled connection: a
+        // release issued from a different connection is a silent no-op and
+        // would leave the lock held for the rest of the peer's session.
+        let txn = db.begin().await?;
 
-    if let Err(e) = release_migration_lock(&txn, backend).await {
-        warn!("Failed to release migration advisory lock: {}", e);
+        match try_acquire_migration_lock(&txn, backend).await {
+            Ok(true) => {
+                let result = if pending_count(db).await? == 0 {
+                    Ok(())
+                } else {
+                    Migrator::up(db, None).await
+                };
+                if let Err(e) = release_migration_lock(&txn, backend).await {
+                    warn!("Failed to release migration advisory lock: {}", e);
+                }
+                // Rollback the empty transaction to return the connection.
+                let _ = txn.rollback().await;
+                result?;
+                info!("Database migrations completed successfully");
+                return Ok(());
+            }
+            Ok(false) => {
+                let _ = txn.rollback().await;
+            }
+            Err(e) => {
+                warn!("Failed to acquire migration advisory lock: {}", e);
+                let _ = txn.rollback().await;
+            }
+        }
+
+        if std::time::Instant::now() >= deadline {
+            return Err(DbErr::Custom(format!(
+                "Timed out after {}s waiting for the migration lock",
+                MIGRATION_LOCK_DEADLINE.as_secs()
+            )));
+        }
+        tokio::time::sleep(MIGRATION_LOCK_RETRY).await;
     }
-    // Rollback the empty transaction to return the connection to the pool
-    let _ = txn.rollback().await;
-
-    result?;
-    info!("Database migrations completed successfully");
-    Ok(())
 }
 
-async fn acquire_migration_lock<C: ConnectionTrait>(
+/// Number of migrations that have not been applied yet.
+async fn pending_count(db: &DatabaseConnection) -> Result<usize, DbErr> {
+    Ok(Migrator::get_pending_migrations_read_only(db).await?.len())
+}
+
+/// Try to take the advisory lock without waiting for it.
+async fn try_acquire_migration_lock<C: ConnectionTrait>(
     db: &C,
     backend: DatabaseBackend,
-) -> Result<(), sea_orm::DbErr> {
+) -> Result<bool, DbErr> {
     match backend {
         DatabaseBackend::MySql => {
-            // 5-min timeout — covers slow startups; a normal migration is < 5s.
-            db.execute_raw(Statement::from_string(
-                backend,
-                format!("SELECT GET_LOCK('{}', 300)", MIGRATION_LOCK_NAME),
-            ))
-            .await?;
+            let stmt = lock_select(&format!("GET_LOCK('{}', 0)", MIGRATION_LOCK_NAME));
+            read_bool(db, &stmt, backend).await
         }
         DatabaseBackend::Postgres => {
-            db.execute_raw(Statement::from_string(
-                backend,
-                format!("SELECT pg_advisory_lock({})", MIGRATION_LOCK_KEY),
-            ))
-            .await?;
+            let stmt = lock_select(&format!("pg_try_advisory_lock({})", MIGRATION_LOCK_KEY));
+            read_bool(db, &stmt, backend).await
         }
-        DatabaseBackend::Sqlite => { /* no-op */ }
-        _ => {}
+        DatabaseBackend::Sqlite => Ok(true),
+        _ => Ok(true),
     }
-    Ok(())
+}
+
+/// `SELECT <expr> AS locked` — `query_one` takes a `StatementBuilder`, so the
+/// raw lock call is wrapped in a `SelectStatement` and read back explicitly.
+fn lock_select(expr: &str) -> SelectStatement {
+    Query::select()
+        .expr_as(Expr::cust(expr.to_string()), Alias::new("locked"))
+        .take()
+}
+
+/// Read the first column of a one-row statement as a boolean-ish value.
+async fn read_bool<C: ConnectionTrait>(
+    db: &C,
+    stmt: &SelectStatement,
+    backend: DatabaseBackend,
+) -> Result<bool, DbErr> {
+    let row = match db.query_one(stmt).await? {
+        Some(row) => row,
+        None => return Ok(false),
+    };
+    match backend {
+        // MySQL returns 1 / 0 / NULL.
+        DatabaseBackend::MySql => {
+            let value: Option<i32> = row.try_get("", "locked")?;
+            Ok(value == Some(1))
+        }
+        // Postgres returns a bool.
+        _ => {
+            let value: Option<bool> = row.try_get("", "locked")?;
+            Ok(value.unwrap_or(false))
+        }
+    }
 }
 
 async fn release_migration_lock<C: ConnectionTrait>(
@@ -144,9 +221,10 @@ impl PersistenceContext {
 ///
 /// `extra_cf_names` are additional RocksDB column families required by plugins.
 /// They are created alongside the core CFs when RocksDB is opened.
-pub async fn init_persistence(
+pub(crate) async fn init_persistence(
     configuration: &Configuration,
     extra_cf_names: &[String],
+    tasks: &BackgroundTasks,
 ) -> Result<PersistenceContext, Box<dyn std::error::Error>> {
     let storage_backend = configuration.storage_backend();
     let deploy_topology = configuration.deploy_topology();
@@ -160,13 +238,13 @@ pub async fn init_persistence(
             init_external_db_standalone(configuration).await
         }
         (StorageBackend::ExternalDb, DeployTopology::Cluster) => {
-            init_external_db_cluster(configuration, extra_cf_names).await
+            init_external_db_cluster(configuration, extra_cf_names, tasks).await
         }
         (StorageBackend::Embedded, DeployTopology::Standalone) => {
             init_embedded_standalone(configuration).await
         }
         (StorageBackend::Embedded, DeployTopology::Cluster) => {
-            init_embedded_cluster(configuration, extra_cf_names).await
+            init_embedded_cluster(configuration, extra_cf_names, tasks).await
         }
     }
 }
@@ -250,6 +328,7 @@ async fn init_embedded_standalone(
 async fn init_external_db_cluster(
     configuration: &Configuration,
     extra_cf_names: &[String],
+    tasks: &BackgroundTasks,
 ) -> Result<PersistenceContext, Box<dyn std::error::Error>> {
     // DB connection + migrations (same as standalone)
     let db = configuration.database_connection().await?;
@@ -277,7 +356,7 @@ async fn init_external_db_cluster(
     let core_config = configuration.to_core_config();
     let smm = Arc::new(ServerMemberManager::new(&core_config));
     let cm: Arc<dyn ClusterManager> = smm.clone();
-    spawn_raft_leader_publisher(&raft_node, &smm);
+    spawn_raft_leader_publisher(&raft_node, &smm, tasks);
 
     Ok(PersistenceContext {
         database_connection: Some(db),
@@ -304,10 +383,14 @@ async fn init_external_db_cluster(
 /// still reported an empty one.
 const RAFT_LEADER_PUBLISH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-fn spawn_raft_leader_publisher(raft_node: &Arc<RaftNode>, smm: &Arc<ServerMemberManager>) {
+fn spawn_raft_leader_publisher(
+    raft_node: &Arc<RaftNode>,
+    smm: &Arc<ServerMemberManager>,
+    tasks: &BackgroundTasks,
+) {
     let raft_node = raft_node.clone();
     let smm = smm.clone();
-    tokio::spawn(async move {
+    tasks.spawn("raft-leader-publisher", async move {
         let mut ticker = tokio::time::interval(RAFT_LEADER_PUBLISH_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -394,6 +477,7 @@ async fn create_raft_node(
 async fn init_embedded_cluster(
     configuration: &Configuration,
     extra_cf_names: &[String],
+    tasks: &BackgroundTasks,
 ) -> Result<PersistenceContext, Box<dyn std::error::Error>> {
     let (raft_node, rdb) = create_raft_node(configuration, extra_cf_names).await?;
     let raft_node = Arc::new(raft_node);
@@ -438,7 +522,7 @@ async fn init_embedded_cluster(
     let core_config = configuration.to_core_config();
     let smm = Arc::new(ServerMemberManager::new(&core_config));
     let cm: Arc<dyn ClusterManager> = smm.clone();
-    spawn_raft_leader_publisher(&raft_node, &smm);
+    spawn_raft_leader_publisher(&raft_node, &smm, tasks);
 
     Ok(PersistenceContext {
         database_connection: None,
@@ -448,4 +532,62 @@ async fn init_embedded_cluster(
         rocks_db: Some(rdb),
         raft_node: Some(raft_node),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::sea_query::{MysqlQueryBuilder, PostgresQueryBuilder};
+
+    #[test]
+    fn try_lock_sql_is_checked_and_non_blocking() {
+        let mysql = lock_select(&format!("GET_LOCK('{}', 0)", MIGRATION_LOCK_NAME))
+            .build(MysqlQueryBuilder)
+            .0;
+        assert!(
+            mysql.contains("GET_LOCK('batata_migration', 0)"),
+            "MySQL acquisition must be a zero-timeout try-lock: {mysql}"
+        );
+        assert!(
+            mysql.contains("locked"),
+            "result must be aliased for try_get"
+        );
+
+        let postgres = lock_select(&format!("pg_try_advisory_lock({})", MIGRATION_LOCK_KEY))
+            .build(PostgresQueryBuilder)
+            .0;
+        assert!(
+            postgres.contains("pg_try_advisory_lock("),
+            "Postgres acquisition must not block: {postgres}"
+        );
+        assert!(
+            postgres.contains("locked"),
+            "result must be aliased for try_get"
+        );
+    }
+
+    #[test]
+    fn migration_lock_retries_within_a_bounded_deadline() {
+        const SOURCE: &str = include_str!("persistence.rs");
+        // Production section only: the guard's own literals must not satisfy it.
+        let source = &SOURCE[..SOURCE.find("#[cfg(test)]").unwrap()];
+        assert!(source.contains("GET_LOCK('{}', 0)"));
+        assert!(source.contains("pg_try_advisory_lock({})"));
+        assert!(source.contains("db.query_one(stmt).await?"));
+        assert!(source.contains("row.try_get(\"\", \"locked\")?"));
+        assert!(source.contains("DbErr::Custom("));
+        assert!(source.contains("MIGRATION_LOCK_DEADLINE"));
+        assert!(source.contains("MIGRATION_LOCK_RETRY"));
+        assert!(
+            !source.contains("GET_LOCK('{}', 300)"),
+            "a blocking 5-minute GET_LOCK must not return"
+        );
+        assert!(
+            !source.contains("SELECT pg_advisory_lock("),
+            "the blocking Postgres lock must not return"
+        );
+        // Release stays on the same connection as acquisition.
+        assert!(source.contains("RELEASE_LOCK('{}')"));
+        assert!(source.contains("pg_advisory_unlock({})"));
+    }
 }

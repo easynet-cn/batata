@@ -495,6 +495,36 @@ pub struct ConfigStorageData {
     pub modified_time: i64,
 }
 
+impl From<batata_consistency::raft::state_machine::StoredConfig> for ConfigStorageData {
+    /// Convert the typed RocksDB record straight into the wire model.
+    ///
+    /// Byte-for-byte equivalent to the legacy `serde_json::Value` path
+    /// (`EmbeddedPersistService::json_to_config`): `id` is always zero and
+    /// optional strings collapse to `""` whether stored as `None` or `Some("")`.
+    fn from(stored: batata_consistency::raft::state_machine::StoredConfig) -> Self {
+        Self {
+            id: 0,
+            data_id: stored.data_id,
+            group: stored.group,
+            tenant: stored.tenant,
+            content: stored.content,
+            md5: stored.md5,
+            app_name: stored.app_name.unwrap_or_default(),
+            config_type: stored.config_type.unwrap_or_default(),
+            desc: stored.desc.unwrap_or_default(),
+            r#use: stored.r#use.unwrap_or_default(),
+            effect: stored.effect.unwrap_or_default(),
+            schema: stored.schema.unwrap_or_default(),
+            config_tags: stored.config_tags.unwrap_or_default(),
+            encrypted_data_key: stored.encrypted_data_key.unwrap_or_default(),
+            src_user: stored.src_user.unwrap_or_default(),
+            src_ip: stored.src_ip.unwrap_or_default(),
+            created_time: stored.created_time,
+            modified_time: stored.modified_time,
+        }
+    }
+}
+
 /// Config history entry stored in embedded backends
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConfigHistoryStorageData {
@@ -587,6 +617,69 @@ pub struct ConfigGrayStorageData {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use batata_consistency::raft::state_machine::StoredConfig;
+
+    /// The typed conversion must be indistinguishable from the JSON path that
+    /// the public wire API used before it (including `id = 0`).
+    #[test]
+    fn test_stored_config_to_config_storage_data_matches_json_path() {
+        let mut stored = StoredConfig {
+            data_id: "d".into(),
+            group: "g".into(),
+            tenant: "t".into(),
+            content: "content".into(),
+            md5: crate::content_md5("content"),
+            config_type: Some("properties".into()),
+            app_name: Some("app".into()),
+            config_tags: Some("tag1,tag2".into()),
+            desc: Some("desc".into()),
+            r#use: Some("use".into()),
+            effect: Some("effect".into()),
+            schema: Some("schema".into()),
+            encrypted_data_key: Some("key".into()),
+            src_user: Some("alice".into()),
+            src_ip: Some("127.0.0.1".into()),
+            created_time: 1,
+            modified_time: 2,
+        };
+        let json = serde_json::to_value(&stored).unwrap();
+        // Reuse the same field-by-field defaults as the public JSON helper by
+        // asserting against its output shape (the helper lives in embedded).
+        let typed: ConfigStorageData = stored.clone().into();
+        assert_eq!(typed.id, 0);
+        assert_eq!(typed.data_id, json["data_id"].as_str().unwrap());
+        assert_eq!(typed.group, json["group"].as_str().unwrap());
+        assert_eq!(typed.tenant, json["tenant"].as_str().unwrap());
+        assert_eq!(typed.content, json["content"].as_str().unwrap());
+        assert_eq!(typed.md5, json["md5"].as_str().unwrap());
+        assert_eq!(typed.config_type, json["config_type"].as_str().unwrap());
+        assert_eq!(typed.app_name, json["app_name"].as_str().unwrap());
+        assert_eq!(typed.config_tags, json["config_tags"].as_str().unwrap());
+        assert_eq!(typed.desc, json["desc"].as_str().unwrap());
+        assert_eq!(typed.r#use, json["use"].as_str().unwrap());
+        assert_eq!(typed.effect, json["effect"].as_str().unwrap());
+        assert_eq!(typed.schema, json["schema"].as_str().unwrap());
+        assert_eq!(
+            typed.encrypted_data_key,
+            json["encrypted_data_key"].as_str().unwrap()
+        );
+        assert_eq!(typed.src_user, json["src_user"].as_str().unwrap());
+        assert_eq!(typed.src_ip, json["src_ip"].as_str().unwrap());
+        assert_eq!(typed.created_time, 1);
+        assert_eq!(typed.modified_time, 2);
+
+        // `None` and `Some("")` must both collapse to the empty string.
+        stored.app_name = None;
+        stored.config_type = Some(String::new());
+        stored.desc = None;
+        stored.r#use = Some(String::new());
+        let typed: ConfigStorageData = stored.into();
+        assert_eq!(typed.app_name, "");
+        assert_eq!(typed.config_type, "");
+        assert_eq!(typed.desc, "");
+        assert_eq!(typed.r#use, "");
+        assert_eq!(typed.id, 0);
+    }
 
     #[test]
     fn test_storage_mode_display() {

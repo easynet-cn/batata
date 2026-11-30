@@ -69,22 +69,83 @@ use crate::{
     },
 };
 
-/// Join one gRPC listener task without letting an unresponsive listener hold
-/// up the whole shutdown sequence.
+/// Result of joining one listener task.
+#[derive(Debug, PartialEq, Eq)]
+enum GrpcJoinOutcome {
+    /// The listener future completed (or had already panicked); no live task.
+    Finished,
+    /// The listener was explicitly aborted and the abort was joined.
+    ForcedAbort,
+    /// The task did not yield even to `abort()`; the caller keeps the handle.
+    StillRunning,
+}
+
+/// Grace period for joining a task after requesting `abort()`. Abort is
+/// cooperative; joining is what proves the listener future (and its bound
+/// port) was actually dropped instead of silently detached.
+const ABORT_JOIN_GRACE: Duration = Duration::from_secs(1);
+
+/// Join one gRPC listener with a caller-supplied remaining budget. On timeout
+/// the listener is aborted and joined so shutdown never leaves a live detached
+/// listener behind. The outcome tells the caller whether it may publish
+/// `Stopped` or must keep ownership for a later retry.
 async fn join_grpc_task(
     name: &'static str,
-    handle: tokio::task::JoinHandle<()>,
-    deadline: std::time::Instant,
-) {
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    match tokio::time::timeout(remaining, handle).await {
-        Ok(Ok(())) => info!("{} server task stopped", name),
-        Ok(Err(error)) => warn!(error = %error, "{} server task panicked", name),
-        Err(_) => warn!(
-            "{} server task did not stop before the drain deadline",
-            name
-        ),
+    handle: &mut tokio::task::JoinHandle<()>,
+    remaining: Duration,
+) -> GrpcJoinOutcome {
+    match tokio::time::timeout(remaining, &mut *handle).await {
+        Ok(Ok(())) => {
+            info!("{} server task stopped", name);
+            GrpcJoinOutcome::Finished
+        }
+        Ok(Err(error)) if error.is_cancelled() => {
+            info!("{} server task already aborted", name);
+            GrpcJoinOutcome::ForcedAbort
+        }
+        Ok(Err(error)) => {
+            warn!(error = %error, "{} server task panicked", name);
+            GrpcJoinOutcome::Finished
+        }
+        Err(_) => {
+            warn!(
+                "{} server task did not stop before the drain deadline; aborting",
+                name
+            );
+            handle.abort();
+            match tokio::time::timeout(ABORT_JOIN_GRACE, &mut *handle).await {
+                Ok(Ok(())) | Ok(Err(_)) => {
+                    info!("{} server task aborted", name);
+                    GrpcJoinOutcome::ForcedAbort
+                }
+                Err(_) => {
+                    warn!("{} server task did not yield to abort", name);
+                    GrpcJoinOutcome::StillRunning
+                }
+            }
+        }
     }
+}
+
+/// Publish `Stopped` only when the listener is really gone. If it ignored
+/// abort, retain the handle in its slot instead of detaching a live listener.
+fn finish_listener(
+    name: &'static str,
+    handle: tokio::task::JoinHandle<()>,
+    outcome: GrpcJoinOutcome,
+    slot: &mut Option<tokio::task::JoinHandle<()>>,
+    state: &batata_core::ServerStateTracker,
+) {
+    if outcome == GrpcJoinOutcome::StillRunning {
+        warn!(
+            "{} server state stays Draining: task did not exit after abort",
+            name
+        );
+        *slot = Some(handle);
+        return;
+    }
+    drop(handle);
+    state.set_stopped();
 }
 
 /// gRPC server configuration and state.
@@ -130,22 +191,57 @@ impl GrpcServers {
         self.raft_state.set_draining();
         let _ = self.shutdown_tx.send(true);
 
+        // One overall deadline, but a fresh remaining budget per listener: a
+        // stuck SDK listener cannot consume the cluster/Raft drain windows.
         let deadline = std::time::Instant::now() + timeout;
 
-        if let Some(handle) = self.sdk_server.take() {
-            join_grpc_task("SDK gRPC", handle, deadline).await;
+        if let Some(mut handle) = self.sdk_server.take() {
+            let outcome = join_grpc_task(
+                "SDK gRPC",
+                &mut handle,
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            )
+            .await;
+            finish_listener(
+                "SDK gRPC",
+                handle,
+                outcome,
+                &mut self.sdk_server,
+                &self.sdk_state,
+            );
         }
-        self.sdk_state.set_stopped();
 
-        if let Some(handle) = self.cluster_server.take() {
-            join_grpc_task("cluster gRPC", handle, deadline).await;
+        if let Some(mut handle) = self.cluster_server.take() {
+            let outcome = join_grpc_task(
+                "cluster gRPC",
+                &mut handle,
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            )
+            .await;
+            finish_listener(
+                "cluster gRPC",
+                handle,
+                outcome,
+                &mut self.cluster_server,
+                &self.cluster_state,
+            );
         }
-        self.cluster_state.set_stopped();
 
-        if let Some(handle) = self.raft_server.take() {
-            join_grpc_task("Raft gRPC", handle, deadline).await;
+        if let Some(mut handle) = self.raft_server.take() {
+            let outcome = join_grpc_task(
+                "Raft gRPC",
+                &mut handle,
+                deadline.saturating_duration_since(std::time::Instant::now()),
+            )
+            .await;
+            finish_listener(
+                "Raft gRPC",
+                handle,
+                outcome,
+                &mut self.raft_server,
+                &self.raft_state,
+            );
         }
-        self.raft_state.set_stopped();
     }
 
     /// Get naming service as trait object for HTTP consumers.
@@ -1163,4 +1259,94 @@ pub fn start_grpc_servers(
         config_change_notifier,
         handler_registry: handler_registry_arc,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    #[tokio::test]
+    async fn join_grpc_task_aborts_and_drops_a_stubborn_listener() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(dropped.clone());
+        let mut handle = tokio::spawn(async move {
+            let _flag = flag;
+            loop {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            }
+        });
+        tokio::task::yield_now().await;
+
+        let outcome = join_grpc_task("stubborn", &mut handle, Duration::from_millis(1)).await;
+        assert_eq!(outcome, GrpcJoinOutcome::ForcedAbort);
+        assert!(
+            handle.is_finished(),
+            "the aborted listener must be joined before shutdown returns"
+        );
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "the stubborn listener future must be dropped, not detached"
+        );
+    }
+
+    #[tokio::test]
+    async fn join_grpc_task_reports_a_listener_that_exits_on_signal() {
+        let mut handle = tokio::spawn(async {});
+        let outcome = join_grpc_task("quick", &mut handle, Duration::from_secs(1)).await;
+        assert_eq!(outcome, GrpcJoinOutcome::Finished);
+        assert!(handle.is_finished());
+    }
+
+    #[test]
+    fn shutdown_uses_independent_remaining_budgets_and_gated_stopped_states() {
+        const SOURCE: &str = include_str!("grpc.rs");
+        let start = SOURCE
+            .find("pub async fn shutdown(&mut self, timeout: Duration)")
+            .expect("shutdown must exist");
+        let end = SOURCE
+            .find("/// Get naming service")
+            .expect("shutdown boundary must exist");
+        let shutdown = &SOURCE[start..end];
+
+        assert!(
+            shutdown.contains("let deadline = std::time::Instant::now() + timeout;"),
+            "all listeners must share one overall deadline"
+        );
+        assert_eq!(
+            shutdown
+                .matches("deadline.saturating_duration_since(")
+                .count(),
+            3,
+            "each listener must receive its own remaining budget"
+        );
+        assert_eq!(
+            shutdown.matches("finish_listener(").count(),
+            3,
+            "each stopped state must be gated by the join outcome"
+        );
+        assert!(
+            !shutdown.contains("set_stopped()"),
+            "no state may be stopped directly in the shutdown loop"
+        );
+
+        let helper_start = SOURCE
+            .find("fn finish_listener(")
+            .expect("stopped-state gate must exist");
+        let helper = &SOURCE[helper_start..];
+        assert!(helper.contains("state.set_stopped()"));
+        assert!(helper.contains("GrpcJoinOutcome::StillRunning"));
+        assert!(
+            helper.contains("*slot = Some(handle);"),
+            "a listener that ignores abort must stay owned, never detached"
+        );
+    }
 }

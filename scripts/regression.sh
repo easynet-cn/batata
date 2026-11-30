@@ -26,16 +26,19 @@
 #
 # Levels:
 #   quick     fmt, check, unit(core), sim, integration(standalone, rust SDK)
-#   standard  + unit(all crates), integration(java + go SDK)
-#   full      + matrix (standalone/cluster x rock/mysql/postgres)
+#   standard  + unit(13 crates), integration(java + go SDK)
+#   full      + unit(24 workspace crates; live-server integration-tests excluded), matrix (standalone/cluster x rock/mysql/postgres)
 #
 # The matrix stage additionally asserts Raft health: zero steady-state
 # elections and zero apply/client-write timeouts (scripts/raft_health_check.py).
 # A missing telemetry liveness marker fails closed rather than passing silently.
-# The check stage runs six script gates' self-tests plus a static sim-stage
-# wiring guard so the classifiers, the canonical SDK port list, the perf
-# observability helpers, the leader attribution parser, the dual-path split
-# and the protocol-level simulation stage cannot silently drift. The perf
+# The check stage runs the script gates' self-tests plus static guards for the
+# sim suite source-of-truth (scripts/sim_suites.txt), workspace unit-crate
+# coverage with one explicit live-server exclusion, and the matrix
+# result-status parser, so the classifiers, the
+# canonical SDK port list, the perf observability helpers, the leader
+# attribution parser, the dual-path split and the protocol-level simulation
+# stage cannot silently drift. The perf
 # dispersion criterion (perf_dispersion.py) rejects a median whose recorded
 # rounds do not describe one population, perf_leader.py says which Raft leader
 # served each round, and perf_paths.py reports a median per write path.
@@ -89,6 +92,8 @@ ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 WHITELIST="${SCRIPT_DIR}/regression_whitelist.txt"
 PERF_BASELINE="${PERF_BASELINE:-${SCRIPT_DIR}/regression_perf_baseline.txt}"
 MATRIX_BASELINE="${SCRIPT_DIR}/regression_matrix_baseline.txt"
+# Source of truth for the protocol-level simulation suites; see stage_sim.
+SIM_TESTS_FILE="${SCRIPT_DIR}/sim_suites.txt"
 
 # Minimum fraction of the anchor a scenario may regress before it is reported.
 # The real tolerance is max(anchor cv_pct, PERF_TOLERANCE): cv_pct is the
@@ -127,7 +132,20 @@ CORE_CRATES=(batata-core batata-client batata-config batata-naming batata-plugin
 # also kept them out of the gate; they now run on the embedded backend, so the
 # crate has to be here or 51 of them are nobody's responsibility.
 STANDARD_CRATES=(batata-api batata-auth batata-persistence batata-consistency batata-server-common batata-console batata-ai batata-server)
-FULL_CRATES=(batata-plugin-apollo)
+# The ten workspace members that had no unit-stage owner. They stay at
+# `full` so quick/standard timings do not change; the check stage compares
+# this union against Cargo.toml and blocks if any member falls out of it.
+FULL_CRATES=(
+    batata-plugin-apollo
+    batata-common batata-plugin batata-plugin-cloud batata-mesh
+    batata-maintainer-client batata-copilot batata-consul-client
+    batata-migration batata-visibility batata-server-api
+)
+# `batata-integration-tests` is the one workspace member that must not run in
+# the per-crate unit stage: most of its tests dial a live server on 8081 and
+# fail with connection refused otherwise. It is owned by the live integration
+# stage below, not silently dropped. Keep this allowlist explicit.
+UNIT_STAGE_EXCLUSIONS=(batata-integration-tests)
 
 LEVEL=quick
 RUN_PERF=0
@@ -243,6 +261,115 @@ stage_end() {
 
 should_run() { [ -z "$ONLY" ] || [ "$ONLY" = "$1" ]; }
 
+# Print one top-level function body from this script. Static guards use this
+# so their own source text (elsewhere in the file) cannot satisfy them.
+extract_fn() {
+    awk -v sig="$1" '
+        index($0, sig) == 1 { inside = 1 }
+        inside { print }
+        inside && $0 == "}" { exit }
+    ' "${SCRIPT_DIR}/regression.sh"
+}
+
+# The three guards below are callable on their own so they can be exercised
+# without paying for cargo check; stage_check aggregates their verdicts.
+
+guard_sim_wiring() {
+    local sim_wiring_ok=1 sim_body load_body expected_suites actual_suites suite_file
+    expected_suites="deterministic_raft_simulation openraft_storage_conformance config_cluster_ordered_pairs"
+    actual_suites=$(awk '
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*$/  { next }
+        { sub(/[[:space:]]+$/, ""); print }
+    ' "$SIM_TESTS_FILE" 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+    [ "$actual_suites" = "$expected_suites" ] || sim_wiring_ok=0
+    for suite_file in $expected_suites; do
+        [ -f "${ROOT}/crates/batata-consistency/tests/${suite_file}.rs" ] || sim_wiring_ok=0
+    done
+    sim_body=$(extract_fn 'stage_sim() {')
+    load_body=$(extract_fn 'load_sim_tests() {')
+    grep -q 'load_sim_tests' <<< "$sim_body" || sim_wiring_ok=0
+    grep -Fq '${SIM_TESTS[@]}' <<< "$sim_body" || sim_wiring_ok=0
+    grep -q 'SIM_TESTS_FILE' <<< "$load_body" || sim_wiring_ok=0
+    # A hardcoded array would shadow the file again. The backslash in this
+    # pattern keeps the guard's own source from matching it.
+    if grep -Eq 'SIM_TESTS=\([^)]' "${SCRIPT_DIR}/regression.sh"; then sim_wiring_ok=0; fi
+    grep -q '^    stage_sim$' "${SCRIPT_DIR}/regression.sh" || sim_wiring_ok=0
+    if [ "$sim_wiring_ok" -eq 1 ]; then
+        echo "SELF-TEST PASS: sim stage wired with all three suites" \
+            > "$LOG_DIR/check-sim-wiring.log"
+        return 0
+    fi
+    echo "SELF-TEST FAIL: sim stage wiring incomplete" \
+        > "$LOG_DIR/check-sim-wiring.log"
+    record_failure check "sim stage wiring missing or incomplete"
+    return 1
+}
+
+# Every workspace member must be owned by a unit-stage crate set at --full.
+# An exclusion would need an explicit allowlist here, not a silent omission.
+guard_crate_coverage() {
+    local workspace_crates expected_crates gate_crates uncovered_gates phantom_gates ws_count excluded bogus_exclusions
+    workspace_crates=$(awk '
+        /^\[workspace\]/ { in_ws = 1; next }
+        in_ws && /^\[/ { in_ws = 0 }
+        in_ws && /^members[[:space:]]*=/ { in_members = 1; next }
+        in_members && /^\]/ { in_members = 0 }
+        in_members {
+            gsub(/[",]/, "")
+            sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "")
+            if ($0 ~ /^crates\//) { sub(/^crates\//, ""); print }
+        }
+    ' "${ROOT}/Cargo.toml" | grep -v '^$' | sort -u)
+    expected_crates="$workspace_crates"
+    bogus_exclusions=""
+    for excluded in "${UNIT_STAGE_EXCLUSIONS[@]}"; do
+        [ -n "$excluded" ] || continue
+        if ! printf '%s\n' "$workspace_crates" | grep -qx "$excluded"; then
+            bogus_exclusions="${bogus_exclusions} ${excluded}"
+        fi
+        expected_crates=$(printf '%s\n' "$expected_crates" | grep -vxF "$excluded" || true)
+    done
+    gate_crates=$(printf '%s\n' "${CORE_CRATES[@]}" "${STANDARD_CRATES[@]}" "${FULL_CRATES[@]}" \
+        | grep -v '^$' | sort -u)
+    uncovered_gates=$(comm -23 <(printf '%s\n' "$expected_crates") <(printf '%s\n' "$gate_crates"))
+    phantom_gates=$(comm -13 <(printf '%s\n' "$workspace_crates") <(printf '%s\n' "$gate_crates"))
+    ws_count=$(printf '%s\n' "$expected_crates" | grep -c .); ws_count=${ws_count:-0}
+    if [ -n "$uncovered_gates" ] || [ -n "$phantom_gates" ] || [ "$ws_count" -eq 0 ] || [ -n "$bogus_exclusions" ]; then
+        [ -n "$uncovered_gates" ] && \
+            record_failure check "full-level unit coverage missing crates: $(echo "$uncovered_gates" | tr '\n' ' ')"
+        [ -n "$phantom_gates" ] && \
+            record_failure check "unit crate sets name non-workspace crates: $(echo "$phantom_gates" | tr '\n' ' ')"
+        [ -n "$bogus_exclusions" ] && \
+            record_failure check "unit-stage exclusions are not workspace members:$(echo "$bogus_exclusions")"
+        [ "$ws_count" -eq 0 ] && record_failure check "could not parse workspace members from Cargo.toml"
+        echo "SELF-TEST FAIL: full-level unit coverage incomplete" \
+            > "$LOG_DIR/check-crate-coverage.log"
+        return 1
+    fi
+    echo "SELF-TEST PASS: full-level unit coverage includes ${ws_count} workspace crates (${#UNIT_STAGE_EXCLUSIONS[@]} explicit live-server exclusion)" \
+        > "$LOG_DIR/check-crate-coverage.log"
+    return 0
+}
+
+# The matrix result-status parser is checked with fixtures, and its call from
+# stage_matrix is checked statically here (extract_fn avoids self-satisfaction).
+guard_matrix_wiring() {
+    local matrix_body token
+    if ! matrix_result_self_test; then
+        record_failure check "matrix result-status parser self-test failed"
+        return 1
+    fi
+    matrix_body=$(extract_fn 'stage_matrix() {')
+    for token in 'matrix_result_gate' 'failed)' 'regressed)' 'result_bad' 'result-status:'; do
+        if ! grep -Fq "$token" <<< "$matrix_body"; then
+            record_failure check "matrix result-status gate not wired into stage_matrix (missing ${token})"
+            return 1
+        fi
+    done
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # Stage: fmt
 # ---------------------------------------------------------------------------
@@ -354,30 +481,16 @@ stage_check() {
         record_failure check "nacos reference files drifted from pin"
         guard_rc=1
     fi
-    # Guard the sim-stage wiring. Checking the declaration line (not the whole
-    # file) keeps this guard's own text from satisfying the check.
-    local sim_line sim_wiring_ok=1
-    sim_line=$(grep '^SIM_TESTS=' "${SCRIPT_DIR}/regression.sh" || true)
-    case "$sim_line" in
-        *deterministic_raft_simulation*openraft_storage_conformance*config_cluster_ordered_pairs*) ;;
-        *) sim_wiring_ok=0 ;;
-    esac
-    grep -q '^stage_sim() {' "${SCRIPT_DIR}/regression.sh" || sim_wiring_ok=0
-    grep -q '^    stage_sim$' "${SCRIPT_DIR}/regression.sh" || sim_wiring_ok=0
-    if [ "$sim_wiring_ok" -eq 1 ]; then
-        echo "SELF-TEST PASS: sim stage wired with all three suites" \
-            > "$LOG_DIR/check-sim-wiring.log"
-    else
-        echo "SELF-TEST FAIL: sim stage wiring incomplete" \
-            > "$LOG_DIR/check-sim-wiring.log"
-        record_failure check "sim stage wiring missing or incomplete"
-        guard_rc=1
-    fi
-    # Guard the wiring itself: if a future edit drops one of the six
-    # self-tests or the sim wiring guard, the stage must not pass merely
-    # because nothing failed. Each prints an explicit PASS marker, so a
-    # missing/empty artifact is a red gate. The perf helpers also check the
-    # perf-stage flags statically.
+    guard_sim_wiring || guard_rc=1
+
+    guard_crate_coverage || guard_rc=1
+    guard_matrix_wiring || guard_rc=1
+
+    # Guard the wiring itself: if a future edit drops one of the script
+    # self-tests or a gate, the stage must not pass merely because nothing
+    # failed. Each prints an explicit PASS marker, so a missing/empty artifact
+    # is a red gate. The perf helpers also check the perf-stage flags
+    # statically.
     if ! grep -q 'PASS' "$LOG_DIR/check-port-guard.log" 2>/dev/null \
         || ! grep -q 'passed' "$LOG_DIR/check-raft-health.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-perf-observability.log" 2>/dev/null \
@@ -386,7 +499,9 @@ stage_check() {
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-perf-paths.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-nacos-drift.log" 2>/dev/null \
         || ! grep -q 'NACOS CONF PIN OK' "$LOG_DIR/check-nacos-drift.log" 2>/dev/null \
-        || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-sim-wiring.log" 2>/dev/null; then
+        || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-sim-wiring.log" 2>/dev/null \
+        || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-crate-coverage.log" 2>/dev/null \
+        || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-matrix-results.log" 2>/dev/null; then
         record_failure check "script self-test artifacts missing or incomplete"
         guard_rc=1
     fi
@@ -473,11 +588,27 @@ stage_unit() {
 # linearizability). A dedicated stage gives a protocol-level regression its own
 # name and log instead of burying it in `unit|batata-consistency`.
 # ---------------------------------------------------------------------------
-SIM_TESTS=(deterministic_raft_simulation openraft_storage_conformance config_cluster_ordered_pairs)
+# SIM_TESTS comes from scripts/sim_suites.txt, not from a declaration here:
+# the check stage validates that file and this stage's wiring independently.
+load_sim_tests() {
+    SIM_TESTS=()
+    [ -f "$SIM_TESTS_FILE" ] || return 1
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|\#*) continue ;; esac
+        SIM_TESTS+=("$line")
+    done < "$SIM_TESTS_FILE"
+    [ "${#SIM_TESTS[@]}" -gt 0 ]
+}
 
 stage_sim() {
     should_run sim || return 0
     STAGE_START=$(date +%s)
+    if ! load_sim_tests; then
+        record_failure sim "missing or empty ${SIM_TESTS_FILE}"
+        stage_end sim 1 "0 simulation/conformance suites"
+        return 0
+    fi
     local rc=0 test log test_rc passed failed
     for test in "${SIM_TESTS[@]}"; do
         log="$LOG_DIR/sim-${test}.log"
@@ -602,6 +733,105 @@ stage_integration() {
 }
 
 # ---------------------------------------------------------------------------
+# Matrix result-status gate.
+#
+# results.tsv: combo|suite|total|passed|failed|errors|skipped
+# baseline:    combo|suite|total[|passed[|failed+errors]]
+# The first three baseline fields stay valid (backward compatible). The 4th
+# anchors the passed count; the 5th records the captured run's failed+errors.
+# The current run is rejected whenever failed+errors > 0, even if the runner
+# exited 0 — rc alone cannot tell a skipped module from a green matrix.
+# ---------------------------------------------------------------------------
+is_uint() {
+    case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
+    return 0
+}
+
+# matrix_result_gate <baseline> <tsv> -> one "kind|key|..." line per anomaly.
+# Kinds: missing, shrunk, failed, regressed, malformed.
+matrix_result_gate() {
+    local baseline="$1" tsv="$2"
+    local combo suite total anchor_passed anchor_bad extra row
+    local r_combo r_suite r_total r_passed r_failed r_errors r_skipped bad
+    [ -f "$baseline" ] && [ -f "$tsv" ] || return 0
+    while IFS='|' read -r combo suite total anchor_passed anchor_bad extra; do
+        [ -n "${combo:-}" ] || continue
+        case "$combo" in \#*) continue ;; esac
+        row=$(awk -F'|' -v c="$combo" -v s="$suite" '$1==c && $2==s {print; exit}' "$tsv")
+        if [ -z "$row" ]; then
+            printf 'missing|%s/%s|%s\n' "$combo" "$suite" "$total"
+            continue
+        fi
+        IFS='|' read -r r_combo r_suite r_total r_passed r_failed r_errors r_skipped <<< "$row"
+        if ! is_uint "$r_total" || ! is_uint "$r_passed" \
+            || ! is_uint "$r_failed" || ! is_uint "$r_errors"; then
+            printf 'malformed|%s/%s|bad numeric fields\n' "$combo" "$suite"
+            continue
+        fi
+        if [ "$r_total" -lt "$total" ]; then
+            printf 'shrunk|%s/%s|%s|%s\n' "$combo" "$suite" "$r_total" "$total"
+        fi
+        bad=$(( 10#$r_failed + 10#$r_errors ))
+        if [ "$bad" -gt 0 ]; then
+            printf 'failed|%s/%s|%s|%s\n' "$combo" "$suite" "$r_failed" "$r_errors"
+        fi
+        if [ -n "${anchor_passed:-}" ] && is_uint "$anchor_passed" \
+            && [ "$r_passed" -lt "$anchor_passed" ]; then
+            printf 'regressed|%s/%s|%s|%s\n' "$combo" "$suite" "$r_passed" "$anchor_passed"
+        fi
+    done < <(awk -F'|' '/^#/ {next} NF>=3 {print}' "$baseline")
+}
+
+# Fixture-driven check: a gutted parser (or a removed failed/errors/passed
+# branch) fails here, independently of whether a matrix run is available.
+matrix_result_self_test() {
+    local log="$LOG_DIR/check-matrix-results.log"
+    local baseline="$LOG_DIR/matrix-selftest-baseline.txt"
+    local tsv="$LOG_DIR/matrix-selftest-results.tsv"
+    local out="$LOG_DIR/matrix-selftest-out.txt"
+    local expect bad=0 count
+    cat > "$baseline" <<'EOF'
+# combo|suite|total|passed|failed+errors
+ok-suite|baseline-pass|3|3|0
+rc-zero-fail|baseline-pass|2|2|0
+shrunk-suite|baseline-pass|5|4|0
+missing-suite|baseline-pass|4|4|0
+errors-suite|baseline-pass|2|2|0
+legacy-suite|legacy-only|2
+EOF
+    cat > "$tsv" <<'EOF'
+ok-suite|baseline-pass|3|3|0|0|0
+rc-zero-fail|baseline-pass|2|1|1|0|0
+shrunk-suite|baseline-pass|4|4|0|0|0
+errors-suite|baseline-pass|2|2|0|1|0
+legacy-suite|legacy-only|2|2|0|0|0
+EOF
+    matrix_result_gate "$baseline" "$tsv" > "$out"
+    for expect in \
+        'failed|rc-zero-fail/baseline-pass|1|0' \
+        'regressed|rc-zero-fail/baseline-pass|1|2' \
+        'shrunk|shrunk-suite/baseline-pass|4|5' \
+        'missing|missing-suite/baseline-pass|4' \
+        'failed|errors-suite/baseline-pass|0|1'; do
+        grep -Fqx "$expect" "$out" || bad=1
+    done
+    for expect in 'ok-suite/' 'legacy-suite/'; do
+        grep -Fq "$expect" "$out" && bad=1
+    done
+    count=$(grep -c . "$out" || true); count=${count:-0}
+    [ "$count" -eq 5 ] || bad=1
+    if [ "$bad" -eq 0 ]; then
+        echo "SELF-TEST PASS: matrix result-status parser (failed/errors/passed)" > "$log"
+        return 0
+    fi
+    {
+        echo "SELF-TEST FAIL: matrix result-status parser"
+        cat "$out"
+    } > "$log"
+    return 1
+}
+
+# ---------------------------------------------------------------------------
 # Stage: matrix (standalone/cluster x rock/mysql/postgres), --full only
 # ---------------------------------------------------------------------------
 stage_matrix() {
@@ -621,11 +851,12 @@ stage_matrix() {
     fi
     pkill -f batata-server 2>/dev/null
 
-    # Coverage check against scripts/regression_matrix_baseline.txt. rc only
-    # tells us nothing crashed; it cannot tell that a suite silently ran 40
-    # cases instead of 539 because Maven skipped a module. Anchoring the case
-    # count per (combination, suite) is what makes "the DB backends are covered"
-    # a claim the gate can actually verify.
+    # Coverage + result-status check against scripts/regression_matrix_baseline.txt.
+    # rc only tells us nothing crashed; it cannot tell that a suite silently
+    # ran 40 cases instead of 539 because Maven skipped a module, nor that a
+    # runner exited 0 while reporting failed/errors. The anchored case count
+    # and the TSV's result fields are what make "the DB backends are covered
+    # and green" a claim the gate can actually verify.
     local tsv="${ROOT}/reports/sdk/latest/results.tsv"
     if [ ! -f "$MATRIX_BASELINE" ]; then
         echo "    missing $MATRIX_BASELINE — record anchors after a green run"
@@ -637,26 +868,39 @@ stage_matrix() {
         stage_end matrix 1 "6 combinations (no results)"
         return 0
     fi
-    local combo suite total passed have missing=0 shrunk=0
-    while IFS='|' read -r combo suite total; do
-        [ -n "${combo:-}" ] || continue
-        case "$combo" in \#*) continue ;; esac
-        have=$(awk -F'|' -v c="$combo" -v s="$suite" '$1==c && $2==s {print $3; exit}' "$tsv")
-        if [ -z "$have" ]; then
-            record_failure matrix "${combo}/${suite}: missing from the run (baseline ${total} cases)"
-            missing=$((missing + 1))
-            continue
-        fi
-        if [ "$have" -lt "$total" ]; then
-            record_failure matrix "${combo}/${suite}: ${have} cases < baseline ${total}"
-            shrunk=$((shrunk + 1))
-        fi
-    done < <(awk -F'|' '/^#/ {next} NF>=3 {print $1"|"$2"|"$3}' "$MATRIX_BASELINE")
+    local result_log="$LOG_DIR/matrix-results.log"
+    matrix_result_gate "$MATRIX_BASELINE" "$tsv" > "$result_log"
+    local kind key a b missing=0 shrunk=0 result_bad=0
+    while IFS='|' read -r kind key a b; do
+        case "$kind" in
+            missing)
+                record_failure matrix "${key}: missing from the run (baseline ${a} cases)"
+                missing=$((missing + 1)) ;;
+            shrunk)
+                record_failure matrix "${key}: ${a} cases < baseline ${b}"
+                shrunk=$((shrunk + 1)) ;;
+            failed)
+                record_failure matrix "${key}: ${a} failed, ${b} errors (rc=0 is not a pass)"
+                result_bad=$((result_bad + 1)) ;;
+            regressed)
+                record_failure matrix "${key}: ${a} passed < baseline ${b} passed"
+                result_bad=$((result_bad + 1)) ;;
+            malformed)
+                record_failure matrix "${key}: malformed results.tsv result fields"
+                result_bad=$((result_bad + 1)) ;;
+        esac
+    done < "$result_log"
     if [ "$missing" -gt 0 ] || [ "$shrunk" -gt 0 ]; then
         echo "    coverage: ${missing} missing, ${shrunk} shrunk"
         rc=1
     else
         echo "    coverage: every anchored (combination, suite) ran its full case count"
+    fi
+    if [ "$result_bad" -gt 0 ]; then
+        echo "    result-status: ${result_bad} suites with failures/errors or fewer passed cases"
+        rc=1
+    else
+        echo "    result-status: every anchored suite had 0 failures/errors and met its passed anchor"
     fi
 
     # Raft health gate. matrix.log aggregates every node's WARN lines for all

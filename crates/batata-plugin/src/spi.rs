@@ -5,7 +5,9 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use anyhow::Context as _;
 
 /// Plugin lifecycle and metadata
 pub trait Plugin: Send + Sync {
@@ -281,8 +283,11 @@ pub trait ConfigChangePluginV2: Send + Sync {
         true
     }
     /// Pointcuts this plugin wants to intercept.
-    fn interested_pointcuts(&self) -> Vec<ConfigPointcut> {
-        vec![
+    ///
+    /// Returned as a `'static` slice so the dispatch hot path performs no
+    /// per-call `Vec` allocation. All implementations are in-tree.
+    fn interested_pointcuts(&self) -> &'static [ConfigPointcut] {
+        &[
             ConfigPointcut::Publish,
             ConfigPointcut::Remove,
             ConfigPointcut::Get,
@@ -292,8 +297,8 @@ pub trait ConfigChangePluginV2: Send + Sync {
         ]
     }
     /// Execute types (before/after) this plugin wants to handle.
-    fn interested_execute_types(&self) -> Vec<ExecuteType> {
-        vec![ExecuteType::Before, ExecuteType::After]
+    fn interested_execute_types(&self) -> &'static [ExecuteType] {
+        &[ExecuteType::Before, ExecuteType::After]
     }
     /// Run the plugin against the mutable request, returning an allow/deny result.
     async fn execute(&self, ctx: &mut ConfigChangeRequest) -> ConfigChangeResult;
@@ -316,8 +321,8 @@ impl ConfigChangePluginV2 for ConfigChangePluginAdapter {
     fn is_enabled(&self) -> bool {
         self.inner.is_enabled()
     }
-    fn interested_pointcuts(&self) -> Vec<ConfigPointcut> {
-        vec![ConfigPointcut::Publish, ConfigPointcut::Remove]
+    fn interested_pointcuts(&self) -> &'static [ConfigPointcut] {
+        &[ConfigPointcut::Publish, ConfigPointcut::Remove]
     }
     async fn execute(&self, ctx: &mut ConfigChangeRequest) -> ConfigChangeResult {
         match (ctx.pointcut, ctx.execute_type) {
@@ -822,6 +827,12 @@ pub struct PluginManager {
     config_change_plugins_v2: Vec<Arc<dyn ConfigChangePluginV2>>,
     control_plugins: Vec<Arc<dyn ControlPlugin>>,
     protocol_adapters: Vec<Arc<dyn ProtocolAdapterPlugin>>,
+    /// Indices into `protocol_adapters` that were enabled when `init` ran and
+    /// completed initialization. `None` means `init` has not run yet, in which
+    /// case shutdown falls back to the currently enabled adapters for
+    /// backwards compatibility. Once set, teardown uses this snapshot rather
+    /// than re-reading `is_enabled()` (which may have changed at runtime).
+    initialized_adapters: Mutex<Option<Vec<usize>>>,
 }
 
 impl PluginManager {
@@ -833,6 +844,7 @@ impl PluginManager {
             config_change_plugins_v2: Vec::new(),
             control_plugins: Vec::new(),
             protocol_adapters: Vec::new(),
+            initialized_adapters: Mutex::new(None),
         }
     }
 
@@ -959,13 +971,60 @@ impl PluginManager {
         self.protocol_adapters.sort_by_key(|p| p.priority());
     }
 
+    /// Record (or clear) the set of adapters that completed initialization.
+    fn set_initialized_adapter_indices(&self, indices: Option<Vec<usize>>) {
+        *self
+            .initialized_adapters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = indices;
+    }
+
+    /// Snapshot the adapters that were initialized at startup.
+    fn initialized_adapter_indices(&self) -> Option<Vec<usize>> {
+        self.initialized_adapters
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Initialize all registered protocol adapters with the given context.
+    ///
+    /// Only enabled adapters are initialized. If one fails, adapters that were
+    /// already initialized are shut down in reverse order and the *original*
+    /// initialization error is returned with the failing plugin's name in its
+    /// context chain.
     pub async fn init_protocol_adapters(&self, ctx: &PluginContext) -> anyhow::Result<()> {
-        for plugin in &self.protocol_adapters {
-            if plugin.is_enabled() {
-                plugin.init(ctx).await?;
+        // A fresh init run replaces any previous snapshot.
+        self.set_initialized_adapter_indices(Some(Vec::new()));
+        let mut initialized: Vec<usize> = Vec::new();
+
+        for (index, plugin) in self.protocol_adapters.iter().enumerate() {
+            if !plugin.is_enabled() {
+                continue;
             }
+            if let Err(error) = plugin.init(ctx).await {
+                let mut rollback_failures = Vec::new();
+                for &done_index in initialized.iter().rev() {
+                    let done = &self.protocol_adapters[done_index];
+                    if let Err(shutdown_error) = done.shutdown().await {
+                        rollback_failures.push(format!("'{}': {}", done.name(), shutdown_error));
+                    }
+                }
+                self.set_initialized_adapter_indices(Some(Vec::new()));
+                if !rollback_failures.is_empty() {
+                    tracing::warn!(
+                        "protocol adapter init rollback failures: {}",
+                        rollback_failures.join("; ")
+                    );
+                }
+                return Err(error).with_context(|| {
+                    format!("failed to initialize protocol adapter '{}'", plugin.name())
+                });
+            }
+            initialized.push(index);
         }
+
+        self.set_initialized_adapter_indices(Some(initialized));
         Ok(())
     }
 
@@ -973,20 +1032,51 @@ impl PluginManager {
     pub async fn start_protocol_adapter_tasks(&self) -> anyhow::Result<()> {
         for plugin in &self.protocol_adapters {
             if plugin.is_enabled() {
-                plugin.start_background_tasks().await?;
+                plugin.start_background_tasks().await.with_context(|| {
+                    format!(
+                        "failed to start background tasks for protocol adapter '{}'",
+                        plugin.name()
+                    )
+                })?;
             }
         }
         Ok(())
     }
 
-    /// Shut down all registered protocol adapters
+    /// Shut down all registered protocol adapters.
+    ///
+    /// Teardown walks the startup snapshot in reverse and calls `shutdown()` on
+    /// every initialized adapter even when an earlier one fails. All failures
+    /// are aggregated into a single error. The current `is_enabled()` value is
+    /// deliberately ignored: a plugin disabled at runtime still needs its
+    /// resources released.
     pub async fn shutdown_protocol_adapters(&self) -> anyhow::Result<()> {
-        for plugin in self.protocol_adapters.iter().rev() {
-            if plugin.is_enabled() {
-                plugin.shutdown().await?;
+        let snapshot = self.initialized_adapter_indices().unwrap_or_else(|| {
+            self.protocol_adapters
+                .iter()
+                .enumerate()
+                .filter(|(_, plugin)| plugin.is_enabled())
+                .map(|(index, _)| index)
+                .collect()
+        });
+
+        let mut failures = Vec::new();
+        for &index in snapshot.iter().rev() {
+            let plugin = &self.protocol_adapters[index];
+            if let Err(error) = plugin.shutdown().await {
+                failures.push(format!("'{}': {}", plugin.name(), error));
             }
         }
-        Ok(())
+        self.set_initialized_adapter_indices(Some(Vec::new()));
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "protocol adapter shutdown failures: {}",
+                failures.join("; ")
+            )
+        }
     }
 
     /// Returns all registered auth plugins in priority order.
@@ -1532,5 +1622,376 @@ mod tests {
         let described = ctx.describe();
         assert_eq!(described["flag"], "bool");
         assert_eq!(described["count"], "u64");
+    }
+
+    // ------------------------------------------------------------------
+    // Protocol adapter lifecycle: rollback, aggregation, init snapshot
+    // ------------------------------------------------------------------
+
+    #[derive(Default, Clone)]
+    struct LifecycleRecorder {
+        init: Arc<Mutex<Vec<&'static str>>>,
+        shutdown: Arc<Mutex<Vec<&'static str>>>,
+        background: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    struct LifecycleAdapter {
+        id: &'static str,
+        enabled: Arc<std::sync::atomic::AtomicBool>,
+        init_error: Option<&'static str>,
+        shutdown_error: Option<&'static str>,
+        background_error: Option<&'static str>,
+        recorder: LifecycleRecorder,
+    }
+
+    impl LifecycleAdapter {
+        fn new(id: &'static str, enabled: bool, recorder: &LifecycleRecorder) -> Self {
+            Self {
+                id,
+                enabled: Arc::new(std::sync::atomic::AtomicBool::new(enabled)),
+                init_error: None,
+                shutdown_error: None,
+                background_error: None,
+                recorder: recorder.clone(),
+            }
+        }
+
+        fn with_init_error(mut self, error: &'static str) -> Self {
+            self.init_error = Some(error);
+            self
+        }
+
+        fn with_shutdown_error(mut self, error: &'static str) -> Self {
+            self.shutdown_error = Some(error);
+            self
+        }
+
+        fn with_background_error(mut self, error: &'static str) -> Self {
+            self.background_error = Some(error);
+            self
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProtocolAdapterPlugin for LifecycleAdapter {
+        fn name(&self) -> &str {
+            self.id
+        }
+        fn protocol(&self) -> &str {
+            self.id
+        }
+        fn is_enabled(&self) -> bool {
+            self.enabled.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn default_port(&self) -> u16 {
+            0
+        }
+        fn configure(&self, _cfg: &mut actix_web::web::ServiceConfig) {}
+
+        async fn init(&self, _ctx: &PluginContext) -> anyhow::Result<()> {
+            self.recorder.init.lock().unwrap().push(self.id);
+            match self.init_error {
+                Some(error) => anyhow::bail!(error),
+                None => Ok(()),
+            }
+        }
+
+        async fn shutdown(&self) -> anyhow::Result<()> {
+            self.recorder.shutdown.lock().unwrap().push(self.id);
+            match self.shutdown_error {
+                Some(error) => anyhow::bail!(error),
+                None => Ok(()),
+            }
+        }
+
+        async fn start_background_tasks(&self) -> anyhow::Result<()> {
+            self.recorder.background.lock().unwrap().push(self.id);
+            match self.background_error {
+                Some(error) => anyhow::bail!(error),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn init_failure_rolls_back_completed_adapters_in_reverse_and_names_plugin() {
+        let recorder = LifecycleRecorder::default();
+        let mut manager = PluginManager::new();
+        manager
+            .register_protocol_adapter(Arc::new(LifecycleAdapter::new("first", true, &recorder)));
+        manager
+            .register_protocol_adapter(Arc::new(LifecycleAdapter::new("second", true, &recorder)));
+        manager.register_protocol_adapter(Arc::new(
+            LifecycleAdapter::new("broken", true, &recorder).with_init_error("init exploded"),
+        ));
+        manager
+            .register_protocol_adapter(Arc::new(LifecycleAdapter::new("never", true, &recorder)));
+
+        let error = manager
+            .init_protocol_adapters(&PluginContext::new())
+            .await
+            .expect_err("the failing adapter must abort initialization");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("broken"),
+            "the original error must be reported with the failing plugin name: {rendered}"
+        );
+        assert!(
+            rendered.contains("init exploded"),
+            "the original error message must survive context wrapping: {rendered}"
+        );
+
+        assert_eq!(
+            *recorder.init.lock().unwrap(),
+            vec!["first", "second", "broken"],
+            "initialization must stop at the first failure"
+        );
+        assert_eq!(
+            *recorder.shutdown.lock().unwrap(),
+            vec!["second", "first"],
+            "only already-initialized adapters are rolled back, in reverse"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_continues_after_error_and_aggregates_all_failures() {
+        let recorder = LifecycleRecorder::default();
+        let mut manager = PluginManager::new();
+        manager.register_protocol_adapter(Arc::new(
+            LifecycleAdapter::new("alpha", true, &recorder)
+                .with_shutdown_error("alpha shutdown failed"),
+        ));
+        manager.register_protocol_adapter(Arc::new(LifecycleAdapter::new("beta", true, &recorder)));
+        manager.register_protocol_adapter(Arc::new(
+            LifecycleAdapter::new("gamma", true, &recorder)
+                .with_shutdown_error("gamma shutdown failed"),
+        ));
+
+        manager
+            .init_protocol_adapters(&PluginContext::new())
+            .await
+            .expect("all adapters initialize");
+
+        let error = manager
+            .shutdown_protocol_adapters()
+            .await
+            .expect_err("every shutdown failure must be reported");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("alpha shutdown failed")
+                && rendered.contains("gamma shutdown failed"),
+            "both failures must be aggregated, not hidden behind the first one: {rendered}"
+        );
+        assert_eq!(
+            *recorder.shutdown.lock().unwrap(),
+            vec!["gamma", "beta", "alpha"],
+            "teardown must continue through failures in reverse init order"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_uses_init_enabled_snapshot_not_current_enabled_state() {
+        let recorder = LifecycleRecorder::default();
+        let enabled_at_init = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let disabled_at_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut manager = PluginManager::new();
+        let mut enabled_adapter = LifecycleAdapter::new("enabled-at-init", true, &recorder);
+        enabled_adapter.enabled = enabled_at_init.clone();
+        let mut disabled_adapter = LifecycleAdapter::new("disabled-at-init", false, &recorder);
+        disabled_adapter.enabled = disabled_at_init.clone();
+        manager.register_protocol_adapter(Arc::new(enabled_adapter));
+        manager.register_protocol_adapter(Arc::new(disabled_adapter));
+
+        manager
+            .init_protocol_adapters(&PluginContext::new())
+            .await
+            .expect("init succeeds");
+        assert_eq!(*recorder.init.lock().unwrap(), vec!["enabled-at-init"]);
+
+        // Flip both flags after init. Shutdown must still follow the snapshot.
+        enabled_at_init.store(false, std::sync::atomic::Ordering::SeqCst);
+        disabled_at_init.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        manager
+            .shutdown_protocol_adapters()
+            .await
+            .expect("no shutdown errors");
+        assert_eq!(
+            *recorder.shutdown.lock().unwrap(),
+            vec!["enabled-at-init"],
+            "adapters disabled after init must still be shut down, and adapters \
+             that were disabled during init must never be shut down"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_task_failure_names_the_plugin() {
+        let recorder = LifecycleRecorder::default();
+        let mut manager = PluginManager::new();
+        manager.register_protocol_adapter(Arc::new(
+            LifecycleAdapter::new("bad-tasks", true, &recorder)
+                .with_background_error("task exploded"),
+        ));
+        manager.register_protocol_adapter(Arc::new(LifecycleAdapter::new(
+            "good-tasks",
+            true,
+            &recorder,
+        )));
+        manager.register_protocol_adapter(Arc::new(LifecycleAdapter::new(
+            "off-tasks",
+            false,
+            &recorder,
+        )));
+
+        let error = manager
+            .start_protocol_adapter_tasks()
+            .await
+            .expect_err("the failing background task must abort startup");
+        let rendered = format!("{error:#}");
+        assert!(
+            rendered.contains("bad-tasks") && rendered.contains("task exploded"),
+            "background task errors must include the plugin name and original message: {rendered}"
+        );
+        assert_eq!(
+            *recorder.background.lock().unwrap(),
+            vec!["bad-tasks"],
+            "background tasks must stop at the first failure and skip disabled adapters"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Hook allocation: exact static slices and dispatch skipping
+    // ------------------------------------------------------------------
+
+    struct DefaultHooksPlugin;
+
+    #[async_trait::async_trait]
+    impl ConfigChangePluginV2 for DefaultHooksPlugin {
+        fn name(&self) -> &str {
+            "default-hooks"
+        }
+        async fn execute(&self, _ctx: &mut ConfigChangeRequest) -> ConfigChangeResult {
+            ConfigChangeResult::allow()
+        }
+    }
+
+    #[test]
+    fn default_interested_hooks_are_exact_static_slices() {
+        let plugin = DefaultHooksPlugin;
+        assert_eq!(
+            plugin.interested_pointcuts(),
+            &[
+                ConfigPointcut::Publish,
+                ConfigPointcut::Remove,
+                ConfigPointcut::Get,
+                ConfigPointcut::Import,
+                ConfigPointcut::Export,
+                ConfigPointcut::History,
+            ],
+            "the default pointcut set must keep its exact order"
+        );
+        assert_eq!(
+            plugin.interested_execute_types(),
+            &[ExecuteType::Before, ExecuteType::After]
+        );
+    }
+
+    #[tokio::test]
+    async fn adapter_interested_hooks_are_exact() {
+        let adapter = ConfigChangePluginAdapter {
+            inner: Arc::new(TestConfigPlugin),
+        };
+        assert_eq!(
+            adapter.interested_pointcuts(),
+            &[ConfigPointcut::Publish, ConfigPointcut::Remove]
+        );
+        assert_eq!(
+            adapter.interested_execute_types(),
+            &[ExecuteType::Before, ExecuteType::After],
+            "the adapter relies on the default execute-type set"
+        );
+    }
+
+    struct HookProbe {
+        id: &'static str,
+        pointcuts: &'static [ConfigPointcut],
+        execute_types: &'static [ExecuteType],
+        enabled: bool,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ConfigChangePluginV2 for HookProbe {
+        fn name(&self) -> &str {
+            self.id
+        }
+        fn is_enabled(&self) -> bool {
+            self.enabled
+        }
+        fn interested_pointcuts(&self) -> &'static [ConfigPointcut] {
+            self.pointcuts
+        }
+        fn interested_execute_types(&self) -> &'static [ExecuteType] {
+            self.execute_types
+        }
+        async fn execute(&self, _ctx: &mut ConfigChangeRequest) -> ConfigChangeResult {
+            self.calls.lock().unwrap().push(self.id);
+            ConfigChangeResult::allow()
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_skips_plugins_outside_their_interested_hooks() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut manager = PluginManager::new();
+        manager.register_config_change_v2(Arc::new(HookProbe {
+            id: "narrow",
+            pointcuts: &[ConfigPointcut::Publish],
+            execute_types: &[ExecuteType::After],
+            enabled: true,
+            calls: calls.clone(),
+        }));
+        manager.register_config_change_v2(Arc::new(HookProbe {
+            id: "disabled",
+            pointcuts: &[ConfigPointcut::Publish],
+            execute_types: &[ExecuteType::After],
+            enabled: false,
+            calls: calls.clone(),
+        }));
+
+        let request = |pointcut, execute_type| {
+            ConfigChangeRequest::new("d", "g", "t", "c", pointcut, execute_type, "op")
+        };
+
+        let response = manager
+            .execute_config_change_v2(request(ConfigPointcut::Publish, ExecuteType::After))
+            .await;
+        assert!(response.allowed);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec!["narrow"],
+            "a matching enabled hook must run exactly once"
+        );
+
+        calls.lock().unwrap().clear();
+        let response = manager
+            .execute_config_change_v2(request(ConfigPointcut::Publish, ExecuteType::Before))
+            .await;
+        assert!(response.allowed);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a non-interested execute type must be skipped entirely"
+        );
+
+        calls.lock().unwrap().clear();
+        let response = manager
+            .execute_config_change_v2(request(ConfigPointcut::Get, ExecuteType::After))
+            .await;
+        assert!(response.allowed);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a non-interested pointcut must be skipped entirely"
+        );
     }
 }

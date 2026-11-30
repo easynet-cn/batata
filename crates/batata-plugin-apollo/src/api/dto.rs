@@ -1253,4 +1253,393 @@ mod serde_naming_contract {
         assert_eq!(parsed.app_id, "app-1");
         assert_eq!(parsed.owner_email, "a@b.c");
     }
+
+    // ====================================================================
+    // BaseDTO characterization (table-driven)
+    // ====================================================================
+
+    use serde::{Serialize, de::DeserializeOwned};
+    use serde_json::{Value, json};
+
+    /// `(name, minimal wire fixture, has dataChangeCreatedBy, has lastTime)`
+    ///
+    /// Covers every DTO in this module that carries upstream `BaseDTO` fields
+    /// (the 21 classic ones plus the batata-specific import/audit records).
+    fn base_field_dtos() -> Vec<(&'static str, Value, bool, bool)> {
+        vec![
+            (
+                "AppDTO",
+                json!({"appId":"a","name":"n","orgId":"o","orgName":"on","ownerName":"u","ownerEmail":"e"}),
+                true,
+                true,
+            ),
+            (
+                "NamespaceDTO",
+                json!({"appId":"a","clusterName":"c","namespaceName":"n"}),
+                true,
+                true,
+            ),
+            ("ItemDTO", json!({"key":"k","value":"v"}), true, true),
+            (
+                "ReleaseDTO",
+                json!({"releaseKey":"rk","name":"n","appId":"a","clusterName":"c","namespaceName":"ns"}),
+                true,
+                false,
+            ),
+            ("ClusterDTO", json!({"name":"c","appId":"a"}), true, true),
+            (
+                "CommitDTO",
+                json!({"changeSets":"{}","appId":"a","clusterName":"c","namespaceName":"ns"}),
+                true,
+                false,
+            ),
+            (
+                "GrayReleaseRuleDTO",
+                json!({"appId":"a","clusterName":"c","namespaceName":"ns","branchName":"b","releaseId":1}),
+                true,
+                false,
+            ),
+            (
+                "InstanceDTO",
+                json!({"appId":"a","clusterName":"c","dataCenter":"dc","ip":"127.0.0.1"}),
+                false,
+                true,
+            ),
+            (
+                "ServerConfigDTO",
+                json!({"key":"k","value":"v"}),
+                true,
+                false,
+            ),
+            (
+                "AccessKeyDTO",
+                json!({"appId":"a","secret":"s","mode":0,"enabled":true}),
+                true,
+                false,
+            ),
+            (
+                "ReleaseHistoryDTO",
+                json!({"appId":"a","clusterName":"c","namespaceName":"ns","branchName":"b","releaseId":2,"previousReleaseId":1,"operation":1,"operationContext":{}}),
+                true,
+                false,
+            ),
+            (
+                "AppNamespaceDTO",
+                json!({"name":"n","appId":"a","format":"properties","isPublic":true,"comment":""}),
+                true,
+                false,
+            ),
+            (
+                "InstanceConfigDTO",
+                json!({"instanceId":1,"namespaceName":"ns","clusterName":"c","releaseKey":"rk"}),
+                true,
+                true,
+            ),
+            (
+                "AuditDTO",
+                json!({"auditKey":"ak","entityName":"en","entityId":"ei","opName":"op","opTime":"t","opBy":"u","opClientIp":"ip"}),
+                true,
+                false,
+            ),
+            (
+                "ConsumerDTO",
+                json!({"appId":"a","name":"n","orgId":"o","orgName":"on","ownerName":"u","ownerEmail":"e"}),
+                true,
+                false,
+            ),
+            (
+                "ConsumerTokenDTO",
+                json!({"consumerId":1,"token":"t"}),
+                true,
+                false,
+            ),
+            (
+                "PermissionDTO",
+                json!({"permissionType":1,"targetId":"t"}),
+                true,
+                false,
+            ),
+            (
+                "RoleDTO",
+                json!({"roleName":"r","roleType":1,"targetId":"t"}),
+                true,
+                false,
+            ),
+            (
+                "UserDTO",
+                json!({"username":"u","password":"p"}),
+                true,
+                false,
+            ),
+            (
+                "ConsumerRoleDTO",
+                json!({"consumerId":1,"roleId":2}),
+                true,
+                false,
+            ),
+            ("UserRoleDTO", json!({"userId":"u","roleId":2}), true, false),
+            (
+                "FavoriteDTO",
+                json!({"userId":"u","appId":"a"}),
+                true,
+                false,
+            ),
+            (
+                "ConfigImportDTO",
+                json!({"appId":"a","clusterName":"c","namespaceName":"ns","items":[]}),
+                true,
+                false,
+            ),
+            (
+                "AuditLogDTO",
+                json!({"traceId":"tr","spanId":"sp","operator":"u","opType":"t","opName":"n","isDeleted":false,"deletedAt":0,"dataInfluences":[]}),
+                false,
+                true,
+            ),
+        ]
+    }
+
+    fn assert_base_fields<T: DeserializeOwned + Serialize>(
+        name: &str,
+        mut fixture: Value,
+        has_created_by: bool,
+        has_last_time: bool,
+    ) -> Value {
+        fixture["dataChangeCreatedBy"] = json!("alice");
+        fixture["dataChangeCreatedTime"] = json!("created");
+        if has_last_time {
+            fixture["dataChangeLastModifiedTime"] = json!("last");
+        }
+        let parsed: T = serde_json::from_value(fixture)
+            .unwrap_or_else(|e| panic!("{name}: fixture must deserialize: {e}"));
+        let out = serde_json::to_value(parsed).unwrap();
+        // AuditDTO carries only `dataChangeCreatedBy` upstream; the other
+        // records also carry `dataChangeCreatedTime`.
+        if out
+            .as_object()
+            .unwrap()
+            .contains_key("dataChangeCreatedTime")
+        {
+            assert_eq!(out["dataChangeCreatedTime"], json!("created"), "{name}");
+        }
+        if has_created_by {
+            assert_eq!(out["dataChangeCreatedBy"], json!("alice"), "{name}");
+        }
+        if has_last_time {
+            assert_eq!(out["dataChangeLastModifiedTime"], json!("last"), "{name}");
+            assert!(
+                !out.as_object().unwrap().contains_key("dataChangeLastTime"),
+                "{name} must not emit the legacy alias"
+            );
+        }
+        out
+    }
+
+    /// One shared helper per DTO keeps the table readable: each row is
+    /// deserialized and re-serialized through its own concrete type.
+    macro_rules! check_base {
+        ($name:expr, $fixture:expr, $created:expr, $last:expr, $ty:ty) => {{ assert_base_fields::<$ty>($name, $fixture, $created, $last) }};
+    }
+
+    #[test]
+    fn all_base_dtos_round_trip_their_base_fields() {
+        let cases = base_field_dtos();
+        assert!(
+            cases.len() >= 21,
+            "expected at least the 21 BaseDTO-carrying DTOs, got {}",
+            cases.len()
+        );
+        for (name, fixture, created, last) in cases {
+            match name {
+                "AppDTO" => {
+                    check_base!(name, fixture, created, last, AppDTO);
+                }
+                "NamespaceDTO" => {
+                    check_base!(name, fixture, created, last, NamespaceDTO);
+                }
+                "ItemDTO" => {
+                    check_base!(name, fixture, created, last, ItemDTO);
+                }
+                "ReleaseDTO" => {
+                    check_base!(name, fixture, created, last, ReleaseDTO);
+                }
+                "ClusterDTO" => {
+                    check_base!(name, fixture, created, last, ClusterDTO);
+                }
+                "CommitDTO" => {
+                    check_base!(name, fixture, created, last, CommitDTO);
+                }
+                "GrayReleaseRuleDTO" => {
+                    check_base!(name, fixture, created, last, GrayReleaseRuleDTO);
+                }
+                "InstanceDTO" => {
+                    check_base!(name, fixture, created, last, InstanceDTO);
+                }
+                "ServerConfigDTO" => {
+                    check_base!(name, fixture, created, last, ServerConfigDTO);
+                }
+                "AccessKeyDTO" => {
+                    check_base!(name, fixture, created, last, AccessKeyDTO);
+                }
+                "ReleaseHistoryDTO" => {
+                    check_base!(name, fixture, created, last, ReleaseHistoryDTO);
+                }
+                "AppNamespaceDTO" => {
+                    check_base!(name, fixture, created, last, AppNamespaceDTO);
+                }
+                "InstanceConfigDTO" => {
+                    check_base!(name, fixture, created, last, InstanceConfigDTO);
+                }
+                "AuditDTO" => {
+                    check_base!(name, fixture, created, last, AuditDTO);
+                }
+                "ConsumerDTO" => {
+                    check_base!(name, fixture, created, last, ConsumerDTO);
+                }
+                "ConsumerTokenDTO" => {
+                    check_base!(name, fixture, created, last, ConsumerTokenDTO);
+                }
+                "PermissionDTO" => {
+                    check_base!(name, fixture, created, last, PermissionDTO);
+                }
+                "RoleDTO" => {
+                    check_base!(name, fixture, created, last, RoleDTO);
+                }
+                "UserDTO" => {
+                    check_base!(name, fixture, created, last, UserDTO);
+                }
+                "ConsumerRoleDTO" => {
+                    check_base!(name, fixture, created, last, ConsumerRoleDTO);
+                }
+                "UserRoleDTO" => {
+                    check_base!(name, fixture, created, last, UserRoleDTO);
+                }
+                "FavoriteDTO" => {
+                    check_base!(name, fixture, created, last, FavoriteDTO);
+                }
+                "ConfigImportDTO" => {
+                    check_base!(name, fixture, created, last, ConfigImportDTO);
+                }
+                "AuditLogDTO" => {
+                    check_base!(name, fixture, created, last, AuditLogDTO);
+                }
+                other => panic!("table entry {other} has no concrete type assertion"),
+            }
+        }
+    }
+
+    #[test]
+    fn all_seven_data_change_last_time_aliases_are_accepted() {
+        let aliased: Vec<_> = base_field_dtos()
+            .into_iter()
+            .filter(|(_, _, _, has_last)| *has_last)
+            .collect();
+        assert_eq!(aliased.len(), 7, "upstream audit identified seven aliases");
+        for (name, mut fixture, _, _) in aliased {
+            fixture["dataChangeLastTime"] = json!("legacy-time");
+            let out = match name {
+                "AppDTO" => assert_base_fields::<AppDTO>(name, fixture, false, false),
+                "NamespaceDTO" => assert_base_fields::<NamespaceDTO>(name, fixture, false, false),
+                "ItemDTO" => assert_base_fields::<ItemDTO>(name, fixture, false, false),
+                "ClusterDTO" => assert_base_fields::<ClusterDTO>(name, fixture, false, false),
+                "InstanceDTO" => assert_base_fields::<InstanceDTO>(name, fixture, false, false),
+                "InstanceConfigDTO" => {
+                    assert_base_fields::<InstanceConfigDTO>(name, fixture, false, false)
+                }
+                "AuditLogDTO" => assert_base_fields::<AuditLogDTO>(name, fixture, false, false),
+                other => panic!("missing alias case for {other}"),
+            };
+            // The legacy key is accepted on input but canonical on output.
+            assert_eq!(
+                out["dataChangeLastModifiedTime"],
+                json!("legacy-time"),
+                "{name}"
+            );
+            assert!(
+                !out.as_object().unwrap().contains_key("dataChangeLastTime"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_log_dto_emits_null_last_modified_time() {
+        let (_, fixture, _, _) = base_field_dtos()
+            .into_iter()
+            .find(|(name, _, _, _)| *name == "AuditLogDTO")
+            .unwrap();
+        let mut legacy_null = fixture.clone();
+        legacy_null["dataChangeLastTime"] = Value::Null;
+        let parsed: AuditLogDTO = serde_json::from_value(legacy_null).unwrap();
+        assert!(parsed.data_change_last_time.is_none());
+        let out = serde_json::to_value(parsed).unwrap();
+        // Unlike the other six DTOs, AuditLogDTO has no skip_serializing_if on
+        // this field: upstream emits the JSON null explicitly.
+        assert!(
+            out.as_object()
+                .unwrap()
+                .contains_key("dataChangeLastModifiedTime")
+        );
+        assert_eq!(out["dataChangeLastModifiedTime"], Value::Null);
+
+        let mut canonical_null = fixture;
+        canonical_null["dataChangeLastModifiedTime"] = Value::Null;
+        let parsed: AuditLogDTO = serde_json::from_value(canonical_null).unwrap();
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap()["dataChangeLastModifiedTime"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn gray_release_rule_accepts_legacy_string_and_array_rule_items() {
+        let mut base = json!({
+            "appId":"a","clusterName":"c","namespaceName":"ns","branchName":"b","releaseId":1
+        });
+        base["rules"] = json!("[{\"clientAppId\":\"legacy\",\"clientIpList\":[\"*\"]}]");
+        let legacy: GrayReleaseRuleDTO = serde_json::from_value(base.clone()).unwrap();
+        // The alias and canonical key must not be supplied together: serde
+        // treats them as the same field and would reject the duplicate.
+        base.as_object_mut().unwrap().remove("rules");
+        base["ruleItems"] = json!([{"clientAppId":"legacy","clientIpList":["*"]}]);
+        let array: GrayReleaseRuleDTO = serde_json::from_value(base).unwrap();
+        assert_eq!(legacy.rule_items, array.rule_items);
+        let out = serde_json::to_value(legacy).unwrap();
+        assert_eq!(out["ruleItems"][0]["clientAppId"], json!("legacy"));
+        assert!(!out.as_object().unwrap().contains_key("rules"));
+
+        let empty: GrayReleaseRuleDTO = serde_json::from_value(json!({
+            "appId":"a","clusterName":"c","namespaceName":"ns","branchName":"b","releaseId":1,
+            "rules":""
+        }))
+        .unwrap();
+        assert_eq!(empty.rule_items, Some(vec![]));
+    }
+
+    #[test]
+    fn access_key_emits_enabled_and_reads_is_enabled_alias() {
+        for (key, expected) in [("enabled", true), ("isEnabled", false)] {
+            let mut fixture = json!({"appId":"a","secret":"s","mode":0});
+            fixture[key] = json!(expected);
+            let parsed: AccessKeyDTO = serde_json::from_value(fixture).unwrap();
+            assert_eq!(parsed.is_enabled, expected, "{key}");
+            let out = serde_json::to_value(parsed).unwrap();
+            assert_eq!(out["enabled"], json!(expected), "{key}");
+            assert!(!out.as_object().unwrap().contains_key("isEnabled"), "{key}");
+        }
+    }
+
+    #[test]
+    fn source_guard_keeps_alias_and_rename_attributes_intact() {
+        let source = include_str!("dto.rs");
+        let alias_count = source.matches("alias = \"dataChangeLastTime\"").count();
+        assert_eq!(alias_count, 7, "seven DTOs must keep the legacy alias");
+        assert_eq!(
+            source
+                .matches("#[serde(rename = \"enabled\", alias = \"isEnabled\")]")
+                .count(),
+            1
+        );
+        assert_eq!(source.matches("alias = \"rules\"").count(), 1);
+    }
 }

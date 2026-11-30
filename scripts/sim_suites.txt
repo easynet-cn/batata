@@ -1,0 +1,12 @@
+# Canonical list of protocol-level simulation/conformance suites.
+#
+# This file is the source of truth for scripts/regression.sh's `sim` stage:
+# one integration-test binary name per line, no duplicates. The `check` stage
+# asserts this exact set and that `stage_sim` still reads it from here, so a
+# suite cannot disappear by editing only the shell script.
+#
+# To add or remove a suite, edit this file (and its test binary) in the same
+# commit. Comments and blank lines are ignored.
+deterministic_raft_simulation
+openraft_storage_conformance
+config_cluster_ordered_pairs

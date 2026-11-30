@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::TryStreamExt;
-use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
+use openraft::storage::{ApplyResponder, EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend};
 use rocksdb::{BlockBasedOptions, ColumnFamily, ColumnFamilyDescriptor, DB, Options};
 use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
@@ -229,6 +229,49 @@ fn sync_write_options() -> rocksdb::WriteOptions {
 /// `Arc`, so one read lock yields an atomically consistent generation and
 /// nothing is held across the blocking hop.
 type ApplyHooks = Arc<HookSet>;
+
+/// Test-only instrumentation for apply batching.
+///
+/// The counter lives on the async thread (the batch is dispatched from
+/// `apply()` before `spawn_blocking`), so a thread-local keeps concurrent
+/// tests independent without adding any production state.
+#[cfg(test)]
+mod test_instrumentation {
+    use std::cell::Cell;
+
+    thread_local! {
+        static APPLY_DISPATCHES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn note_apply_dispatch() {
+        APPLY_DISPATCHES.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(crate) fn reset() {
+        APPLY_DISPATCHES.with(|c| c.set(0));
+    }
+
+    pub(crate) fn dispatch_count() -> usize {
+        APPLY_DISPATCHES.with(|c| c.get())
+    }
+}
+
+/// Maximum number of consecutive `Normal` entries grouped into one blocking
+/// apply dispatch. Bounded so a very long committed run cannot monopolize a
+/// blocking-pool worker or delay its responders for an unbounded time.
+const APPLY_BATCH_CAP: usize = 128;
+
+/// One `Normal` entry waiting for the batch's single blocking dispatch.
+///
+/// `hooks` is the per-entry `Arc<HookSet>` snapshot resolved on the async
+/// thread. Keeping it per entry preserves the existing rule that a hook
+/// registration between two entries is visible only to the later entry.
+struct PendingApply {
+    log_id: LogId,
+    request: RaftRequest,
+    responder: Option<ApplyResponder<TypeConfig>>,
+    hooks: ApplyHooks,
+}
 
 /// Run synchronous state-machine work on Tokio's blocking pool.
 ///
@@ -1995,6 +2038,67 @@ impl RocksStateMachine {
         Ok(())
     }
 
+    /// Dispatch one accumulated batch of consecutive `Normal` entries through
+    /// a single blocking task.
+    ///
+    /// Work (request + per-entry hook snapshot) is separated from the
+    /// responders before the blocking hop: if the task fails, the responders
+    /// stay on the async side and every one of them gets a failure response
+    /// instead of being dropped (which would hang its `client_write`).
+    async fn flush_apply_batch(
+        &self,
+        pending: &mut Vec<PendingApply>,
+        last_log_id: &mut Option<LogId>,
+    ) -> Result<(), std::io::Error> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        let batch = std::mem::take(pending);
+        let mut work = Vec::with_capacity(batch.len());
+        let mut responders = Vec::with_capacity(batch.len());
+        for item in batch {
+            work.push((item.log_id, item.request, item.hooks));
+            responders.push(item.responder);
+        }
+
+        let handle = self.handle();
+        #[cfg(test)]
+        test_instrumentation::note_apply_dispatch();
+        let applied = blocking_apply_io(move || {
+            work.into_iter()
+                .map(|(log_id, request, hooks)| {
+                    let response = handle.apply_request(request, log_id.index, &hooks);
+                    (log_id, response)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+
+        match applied {
+            Ok(applied) => {
+                for ((log_id, response), responder) in applied.into_iter().zip(responders) {
+                    *last_log_id = Some(log_id);
+                    if let Some(responder) = responder {
+                        responder.send(response);
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let message = format!("state-machine apply batch failed: {e}");
+                error!("{message}");
+                // Every waiting client must be released, even though the
+                // batch as a whole failed. `RaftResponse::failure` keeps the
+                // business-level failure answer intact for each entry.
+                for responder in responders.into_iter().flatten() {
+                    responder.send(RaftResponse::failure(message.clone()));
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Column families to stream into a snapshot, in the order they are
     /// written.
     ///
@@ -2167,36 +2271,57 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
             + OptionalSend,
     {
         let mut last_log_id: Option<LogId> = None;
+        let mut pending: Vec<PendingApply> = Vec::with_capacity(APPLY_BATCH_CAP);
 
-        // openraft 0.10 streams entries paired with a responder, so a client
-        // write is answered as soon as its own entry has been applied.
+        // openraft 0.10 streams entries paired with a responder. Consecutive
+        // Normal entries are buffered and dispatched in ONE blocking task;
+        // Membership and Blank are batch boundaries, so a membership change
+        // can never be reordered relative to the writes around it.
         while let Some((entry, responder)) = entries.try_next().await? {
             let log_id = entry.log_id;
 
-            let response = match entry.payload {
+            match entry.payload {
                 EntryPayload::Normal(request) => {
-                    // Resolve shared handles on the async thread, then move every
-                    // RocksDB read/write to the blocking pool. The join is awaited
-                    // before the next entry is pulled, so apply order, responder
-                    // semantics and durability are unchanged.
+                    // Resolve the hook snapshot on the async thread for each
+                    // entry (one read lock, one Arc clone), exactly as before.
+                    // A registration between entries is therefore visible to
+                    // the later entry but not to an already-buffered one.
                     let hooks = self.apply_hooks().await;
-                    let handle = self.handle();
-                    blocking_apply_io(move || handle.apply_request(request, log_id.index, &hooks))
-                        .await?
+                    pending.push(PendingApply {
+                        log_id,
+                        request,
+                        responder,
+                        hooks,
+                    });
+                    if pending.len() >= APPLY_BATCH_CAP {
+                        self.flush_apply_batch(&mut pending, &mut last_log_id)
+                            .await?;
+                    }
                 }
                 EntryPayload::Membership(membership) => {
+                    self.flush_apply_batch(&mut pending, &mut last_log_id)
+                        .await?;
                     let stored = StoredMembership::new(Some(log_id), membership);
                     self.save_membership(stored).await?;
-                    RaftResponse::success()
+                    last_log_id = Some(log_id);
+                    if let Some(responder) = responder {
+                        responder.send(RaftResponse::success());
+                    }
                 }
-                EntryPayload::Blank => RaftResponse::success(),
-            };
-
-            last_log_id = Some(log_id);
-            if let Some(responder) = responder {
-                responder.send(response);
+                EntryPayload::Blank => {
+                    self.flush_apply_batch(&mut pending, &mut last_log_id)
+                        .await?;
+                    last_log_id = Some(log_id);
+                    if let Some(responder) = responder {
+                        responder.send(RaftResponse::success());
+                    }
+                }
             }
         }
+
+        // Trailing batch (always flushed, including the last entry).
+        self.flush_apply_batch(&mut pending, &mut last_log_id)
+            .await?;
 
         // Persist last_applied once after the whole stream, not per entry.
         if let Some(log_id) = last_log_id {
@@ -2313,6 +2438,7 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
 mod tests {
     use super::*;
     use crate::raft::reader::RocksDbReader;
+    use crate::raft::types::Entry;
     use batata_common::datetime::DateTimeExt;
 
     /// Fixed leader clock for lock tests: assertions must not depend on the
@@ -2364,12 +2490,32 @@ mod tests {
             .expect("get_current_snapshot must exist");
         let body = &production[start..end];
         assert!(
-            body.contains("blocking_apply_io("),
-            "apply must dispatch RocksDB work through the blocking pool"
+            body.contains("flush_apply_batch("),
+            "apply must dispatch accumulated batches through flush_apply_batch"
         );
         assert!(
             body.contains(".await?"),
-            "apply must await the blocking task before pulling the next entry"
+            "apply must await each batch before pulling the next entry"
+        );
+        assert!(
+            body.contains("APPLY_BATCH_CAP"),
+            "apply must bound the number of entries buffered per batch"
+        );
+
+        let flush = production
+            .find("async fn flush_apply_batch")
+            .expect("flush_apply_batch must exist");
+        let flush_end = production
+            .find("/// Column families to stream into a snapshot")
+            .expect("snapshot doc must exist");
+        let flush_body = &production[flush..flush_end];
+        assert!(
+            flush_body.contains("blocking_apply_io("),
+            "the batch flush must dispatch RocksDB work through the blocking pool"
+        );
+        assert!(
+            flush_body.contains("RaftResponse::failure(message.clone())"),
+            "a blocking failure must send a failure response to every pending responder"
         );
 
         let helper = production
@@ -2691,6 +2837,168 @@ mod tests {
         assert!(
             production[reg..reg_end].contains("register_plugin_handler(&self.hooks, handler)"),
             "registration must go through the atomic shared installer"
+        );
+    }
+
+    /// Counting plugin used by the apply-batching tests. Its `apply` echoes
+    /// the op_type so a mis-ordered or mis-routed responder is observable.
+    #[derive(Clone, Default)]
+    struct OrderRecordingPlugin {
+        applied: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl RaftPluginHandler for OrderRecordingPlugin {
+        fn plugin_id(&self) -> &str {
+            "order-recording"
+        }
+
+        fn column_families(&self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn apply(&self, _db: &DB, op_type: &str, _payload: &[u8], _log_index: u64) -> RaftResponse {
+            self.applied
+                .lock()
+                .expect("plugin lock")
+                .push(op_type.to_string());
+            RaftResponse::success_with_data(op_type.as_bytes().to_vec())
+        }
+
+        fn build_snapshot(&self, _db: &DB) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+
+        fn install_snapshot(&self, _db: &DB, _data: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn normal_entry(index: u64, op: &str) -> Entry {
+        Entry {
+            log_id: LogId::new(
+                crate::raft::types::CommittedLeaderId {
+                    term: 1,
+                    node_id: 1,
+                },
+                index,
+            ),
+            payload: EntryPayload::Normal(RaftRequest::PluginWrite {
+                plugin_id: "order-recording".to_string(),
+                op_type: op.to_string(),
+                payload: Vec::new(),
+            }),
+        }
+    }
+
+    fn entry_stream(
+        entries: Vec<Entry>,
+    ) -> impl futures::Stream<Item = Result<EntryResponder<TypeConfig>, std::io::Error>> {
+        futures::stream::iter(entries.into_iter().map(|entry| Ok((entry, None))))
+    }
+
+    /// Consecutive Normal entries must be applied in log order through a
+    /// single blocking dispatch, with the last applied marker advanced once.
+    #[tokio::test]
+    async fn apply_batches_consecutive_normal_entries_into_one_dispatch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut sm = RocksStateMachine::new(dir.path())
+            .await
+            .expect("state machine");
+        let plugin = Arc::new(OrderRecordingPlugin::default());
+        sm.register_plugin(plugin.clone()).await.expect("register");
+
+        let entries: Vec<Entry> = (1..=5u64)
+            .map(|i| normal_entry(i, &i.to_string()))
+            .collect();
+        test_instrumentation::reset();
+        sm.apply(entry_stream(entries)).await.expect("apply batch");
+        assert_eq!(
+            test_instrumentation::dispatch_count(),
+            1,
+            "five consecutive Normal entries must use one blocking dispatch"
+        );
+        assert_eq!(
+            *plugin.applied.lock().expect("plugin lock"),
+            vec!["1", "2", "3", "4", "5"],
+            "apply order must follow log order inside the batch"
+        );
+        assert_eq!(
+            sm.last_applied.read().await.map(|l| l.index),
+            Some(5),
+            "last applied marker must advance past the whole batch"
+        );
+    }
+
+    /// The cap (128) and Membership/Blank boundaries must each force a new
+    /// dispatch without changing the order in which Normal entries apply.
+    #[tokio::test]
+    async fn apply_batch_cap_and_boundaries_keep_log_order() {
+        use crate::raft::types::Membership;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut sm = RocksStateMachine::new(dir.path())
+            .await
+            .expect("state machine");
+        let plugin = Arc::new(OrderRecordingPlugin::default());
+        sm.register_plugin(plugin.clone()).await.expect("register");
+
+        let mut entries: Vec<Entry> = Vec::new();
+        for i in 1..=3u64 {
+            entries.push(normal_entry(i, &i.to_string()));
+        }
+        entries.push(Entry {
+            log_id: LogId::new(
+                crate::raft::types::CommittedLeaderId {
+                    term: 1,
+                    node_id: 1,
+                },
+                4,
+            ),
+            payload: EntryPayload::Blank,
+        });
+        for i in 5..=7u64 {
+            entries.push(normal_entry(i, &i.to_string()));
+        }
+        entries.push(Entry {
+            log_id: LogId::new(
+                crate::raft::types::CommittedLeaderId {
+                    term: 1,
+                    node_id: 1,
+                },
+                8,
+            ),
+            payload: EntryPayload::Membership(Membership::default()),
+        });
+        for i in 9..=138u64 {
+            entries.push(normal_entry(i, &i.to_string()));
+        }
+        let last_index = 138u64;
+
+        test_instrumentation::reset();
+        sm.apply(entry_stream(entries))
+            .await
+            .expect("apply batches");
+        // 3 Normals | Blank boundary | 3 Normals | Membership boundary |
+        // 128 Normals (cap) | 2 Normals = 4 Normal dispatches.
+        assert_eq!(
+            test_instrumentation::dispatch_count(),
+            4,
+            "cap and non-Normal boundaries must each start a new dispatch"
+        );
+        let applied = {
+            let guard = plugin.applied.lock().expect("plugin lock");
+            guard.clone()
+        };
+        assert_eq!(applied.len(), 136, "every Normal entry must apply once");
+        assert_eq!(applied[0], "1");
+        assert_eq!(applied[2], "3");
+        assert_eq!(applied[3], "5");
+        assert_eq!(applied[5], "7");
+        assert_eq!(applied[6], "9");
+        assert_eq!(applied[applied.len() - 1], last_index.to_string());
+        assert_eq!(
+            sm.last_applied.read().await.map(|l| l.index),
+            Some(last_index)
         );
     }
 

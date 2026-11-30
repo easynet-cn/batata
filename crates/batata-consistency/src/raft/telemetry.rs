@@ -31,6 +31,17 @@ pub const HIGH_CPU_PCT: f64 = 85.0;
 /// the structured log stays machine-parseable.
 pub const RESOURCE_UNKNOWN: f64 = -1.0;
 
+/// Name of the live Raft term gauge emitted by [`record_health`].
+///
+/// This is the prefixed counterpart of the dead unprefixed `raft_term` family;
+/// do not rename it, as the `/prometheus` scrape depends on the name.
+pub const BATATA_RAFT_TERM: &str = "batata_raft_term";
+
+/// Name of the live Raft leader-id gauge emitted by [`record_health`].
+///
+/// Prefixed counterpart of the dead unprefixed `raft_leader_id` family.
+pub const BATATA_RAFT_LEADER_ID: &str = "batata_raft_leader_id";
+
 /// Latest process resource reading, in the units used by structured logs.
 ///
 /// The consensus crate deliberately does not depend on `sysinfo`: the server
@@ -410,9 +421,9 @@ impl RaftHealthTracker {
 /// with a `batata_` prefix so they cannot collide with the console's own
 /// metric stack.
 pub fn record_health(snapshot: &RaftHealthSnapshot, steady_state_elections: u64) {
-    gauge!("batata_raft_term").set(snapshot.term as f64);
+    gauge!(BATATA_RAFT_TERM).set(snapshot.term as f64);
     gauge!("batata_raft_role").set(snapshot.role.code());
-    gauge!("batata_raft_leader_id").set(snapshot.leader_id.map(|id| id as f64).unwrap_or(-1.0));
+    gauge!(BATATA_RAFT_LEADER_ID).set(snapshot.leader_id.map(|id| id as f64).unwrap_or(-1.0));
     gauge!("batata_raft_last_log_index").set(snapshot.last_log_index as f64);
     gauge!("batata_raft_last_applied_index").set(snapshot.last_applied_index as f64);
     gauge!("batata_raft_apply_lag").set(snapshot.apply_lag() as f64);
@@ -891,5 +902,41 @@ mod tests {
                 "{event} lost its anomaly context"
             );
         }
+    }
+
+    /// `record_health` is the only live emitter of the Raft term/leader-id
+    /// gauges. These are the prefixed counterparts of the dead unprefixed
+    /// families deleted from `batata-server`'s description surface, so a
+    /// rename here would silently break scrapes.
+    #[test]
+    fn test_live_raft_term_and_leader_id_emissions_are_frozen() {
+        assert_eq!(BATATA_RAFT_TERM, "batata_raft_term");
+        assert_eq!(BATATA_RAFT_LEADER_ID, "batata_raft_leader_id");
+
+        // Scan production code only: this test's own literals would otherwise
+        // satisfy the assertions after a real emission site is deleted.
+        let prod = include_str!("telemetry.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section");
+        let start = prod
+            .find("pub fn record_health(")
+            .expect("record_health is missing");
+        let tail = &prod[start..];
+        let end = tail.find("\n}").expect("end of record_health");
+        let body = &tail[..end];
+
+        assert!(
+            body.contains("gauge!(BATATA_RAFT_TERM)"),
+            "live batata_raft_term emission disappeared from record_health"
+        );
+        assert!(
+            body.contains("gauge!(BATATA_RAFT_LEADER_ID)"),
+            "live batata_raft_leader_id emission disappeared from record_health"
+        );
+        assert!(
+            !body.contains("gauge!(\"raft_term\")") && !body.contains("gauge!(\"raft_leader_id\")"),
+            "unprefixed raft lookalikes must not sneak back into record_health"
+        );
     }
 }

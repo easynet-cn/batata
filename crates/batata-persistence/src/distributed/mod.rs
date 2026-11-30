@@ -2,7 +2,6 @@
 // Provides multi-node consistency through Raft consensus
 
 use batata_common::datetime::DateTimeExt;
-use md5::Digest;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,6 +42,11 @@ pub struct DistributedPersistService {
     raft_port: Arc<dyn RaftStatePort>,
     /// Optional read cache for config_find_one (key: "dataId@@group@@tenant")
     config_cache: Option<Cache<String, Option<ConfigStorageData>>>,
+    /// Short-TTL cache for `config_find_all_grays`, keyed by
+    /// `(data_id, group, tenant)`. Invalidation is exposed publicly so Raft
+    /// followers and snapshot reloads can drop stale lists without waiting
+    /// for the TTL.
+    gray_cache: Cache<crate::GrayCacheKey, Vec<ConfigGrayStorageData>>,
 }
 
 impl DistributedPersistService {
@@ -92,6 +96,7 @@ impl DistributedPersistService {
             reader,
             raft_port,
             config_cache,
+            gray_cache: crate::new_gray_cache(),
         }
     }
 
@@ -111,6 +116,25 @@ impl DistributedPersistService {
     /// Follower nodes don't serve stale cached data until TTL expiry.
     pub fn invalidate_config_cache_from_cluster(&self, data_id: &str, group: &str, tenant: &str) {
         self.invalidate_config_cache(data_id, group, tenant);
+        self.invalidate_gray_cache(data_id, group, tenant);
+    }
+
+    /// Invalidate one gray lookup cache entry after a local Raft write or a
+    /// cluster sync notification. Sorting/matching stay in the handler, so
+    /// invalidating the unfiltered list preserves first-match semantics.
+    pub fn invalidate_gray_cache(&self, data_id: &str, group: &str, tenant: &str) {
+        self.gray_cache
+            .invalidate(&(data_id.to_string(), group.to_string(), tenant.to_string()));
+    }
+
+    /// Drop all cached gray lists after a full state transfer / snapshot
+    /// install. The state machine lives in `batata-consistency` (outside this
+    /// crate); until it calls this hook the short TTL bounds staleness.
+    pub fn invalidate_all_caches_for_snapshot(&self) {
+        self.gray_cache.invalidate_all();
+        if let Some(ref cache) = self.config_cache {
+            cache.invalidate_all();
+        }
     }
 
     /// Local, non-linearizable auth read, executed inline on the async worker.
@@ -150,9 +174,9 @@ impl DistributedPersistService {
         classify_raft_write(self.raft_port.write(request).await)
     }
 
-    /// Compute MD5 hash
+    /// Compute MD5 hash with the shared persistence helper.
     fn compute_md5(content: &str) -> String {
-        const_hex::encode(md5::Md5::digest(content.as_bytes()))
+        crate::content_md5(content)
     }
 }
 
@@ -170,14 +194,16 @@ impl ConfigPersistence for DistributedPersistService {
             if let Some(cached) = cache.get(&cache_key) {
                 return Ok(cached);
             }
-            // Cache miss — read from RocksDB (local read; raft-replicated, rarely changes)
-            let json = self.reader.get_config(data_id, group, namespace_id)?;
-            let result = json.as_ref().map(EmbeddedPersistService::json_to_config);
+            // Cache miss — typed read from RocksDB (local read; raft-replicated,
+            // rarely changes). The wire model conversion is shared with the
+            // embedded backend via `From<StoredConfig>`.
+            let stored = self.reader.get_config_typed(data_id, group, namespace_id)?;
+            let result = stored.map(ConfigStorageData::from);
             cache.insert(cache_key, result.clone());
             return Ok(result);
         }
-        let json = self.reader.get_config(data_id, group, namespace_id)?;
-        Ok(json.as_ref().map(EmbeddedPersistService::json_to_config))
+        let stored = self.reader.get_config_typed(data_id, group, namespace_id)?;
+        Ok(stored.map(ConfigStorageData::from))
     }
 
     async fn config_search_page(
@@ -375,6 +401,7 @@ impl ConfigPersistence for DistributedPersistService {
             },
         ));
         self.raft_write(request).await?;
+        self.invalidate_gray_cache(data_id, group_id, tenant_id);
         Ok(true)
     }
 
@@ -384,13 +411,24 @@ impl ConfigPersistence for DistributedPersistService {
         group: &str,
         namespace_id: &str,
     ) -> anyhow::Result<Vec<ConfigGrayStorageData>> {
+        let key = (
+            data_id.to_string(),
+            group.to_string(),
+            namespace_id.to_string(),
+        );
+        if let Some(cached) = self.gray_cache.get(&key) {
+            return Ok(cached);
+        }
+        // Errors are propagated uncached — identical to the pre-cache path.
         let jsons = self
             .reader
             .get_all_config_grays(data_id, group, namespace_id)?;
-        Ok(jsons
+        let grays: Vec<ConfigGrayStorageData> = jsons
             .iter()
             .map(EmbeddedPersistService::json_to_gray)
-            .collect())
+            .collect();
+        self.gray_cache.insert(key, grays.clone());
+        Ok(grays)
     }
 
     async fn config_delete_gray(
@@ -409,6 +447,7 @@ impl ConfigPersistence for DistributedPersistService {
             gray_name: gray_name.to_string(),
         };
         self.raft_write(request).await?;
+        self.invalidate_gray_cache(data_id, group, namespace_id);
         Ok(true)
     }
 
@@ -1111,6 +1150,250 @@ impl PersistenceService for DistributedPersistService {
     }
 
     fn invalidate_config_read_cache(&self, data_id: &str, group: &str, tenant: &str) {
-        self.invalidate_config_cache(data_id, group, tenant);
+        // Cluster-sync entry point used by `ConfigChangeClusterSyncHandler`:
+        // invalidate both the main config read cache and the gray list cache.
+        self.invalidate_config_cache_from_cluster(data_id, group, tenant);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::port::RaftWriteError;
+    use super::*;
+    use batata_consistency::raft::state_machine::{CF_CONFIG_GRAY, StoredConfigGray};
+    use tempfile::TempDir;
+
+    /// Compare cached lists without adding `PartialEq` to the public model.
+    fn gray_values(grays: &[ConfigGrayStorageData]) -> Vec<serde_json::Value> {
+        grays
+            .iter()
+            .map(|g| serde_json::to_value(g).unwrap())
+            .collect()
+    }
+
+    /// Applies gray writes to the local RocksDB exactly like a Raft state
+    /// machine would, so the cache can be exercised without a live cluster.
+    struct ApplyingPort {
+        db: Arc<rocksdb::DB>,
+    }
+
+    #[async_trait]
+    impl RaftStatePort for ApplyingPort {
+        async fn write(&self, request: RaftRequest) -> Result<RaftResponse, RaftWriteError> {
+            let cf = self
+                .db
+                .cf_handle(CF_CONFIG_GRAY)
+                .ok_or_else(|| std::io::Error::other("missing CF_CONFIG_GRAY"))?;
+            match request {
+                RaftRequest::ConfigGrayPublish(payload) => {
+                    let stored = StoredConfigGray {
+                        data_id: payload.data_id.clone(),
+                        group: payload.group.clone(),
+                        tenant: payload.tenant.clone(),
+                        content: payload.content.clone(),
+                        md5: crate::content_md5(&payload.content),
+                        app_name: payload.app_name.unwrap_or_default(),
+                        gray_name: payload.gray_name.clone(),
+                        gray_rule: payload.gray_rule.clone(),
+                        encrypted_data_key: payload.encrypted_data_key.unwrap_or_default(),
+                        src_user: payload.src_user.unwrap_or_default(),
+                        src_ip: payload.src_ip.unwrap_or_default(),
+                        created_time: payload.now_ms,
+                        modified_time: payload.now_ms,
+                    };
+                    let key = RocksStateMachine::config_gray_key(
+                        &payload.data_id,
+                        &payload.group,
+                        &payload.tenant,
+                        &payload.gray_name,
+                    );
+                    self.db
+                        .put_cf(
+                            cf,
+                            key.as_bytes(),
+                            crate::bincode::serialize(&stored).unwrap(),
+                        )
+                        .map_err(std::io::Error::other)?;
+                }
+                RaftRequest::ConfigGrayRemove {
+                    data_id,
+                    group,
+                    tenant,
+                    gray_name,
+                } => {
+                    let key =
+                        RocksStateMachine::config_gray_key(&data_id, &group, &tenant, &gray_name);
+                    self.db
+                        .delete_cf(cf, key.as_bytes())
+                        .map_err(std::io::Error::other)?;
+                }
+                other => panic!("unexpected Raft write in gray cache test: {other:?}"),
+            }
+            Ok(RaftResponse::success())
+        }
+
+        fn has_leader(&self) -> bool {
+            true
+        }
+    }
+
+    async fn create_test_service() -> (DistributedPersistService, TempDir) {
+        let tmp = TempDir::new().unwrap();
+        let sm = RocksStateMachine::new(tmp.path()).await.unwrap();
+        let port: Arc<dyn RaftStatePort> = Arc::new(ApplyingPort { db: sm.db() });
+        let reader = RocksDbReader::from_state_machine(&sm);
+        let service = DistributedPersistService::with_port(port, reader, 30, 1024);
+        (service, tmp)
+    }
+
+    async fn publish_gray(svc: &DistributedPersistService, content: &str) {
+        svc.config_create_or_update_gray(
+            "d",
+            "G",
+            "T",
+            content,
+            "beta",
+            "{}",
+            "admin",
+            "127.0.0.1",
+            "app",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Simulate a Raft apply on a follower (or a snapshot install) that
+    /// bypasses the persistence write methods: write the record directly to
+    /// the shared RocksDB without going through the cache invalidation path.
+    fn apply_gray_outside_persistence(svc: &DistributedPersistService, content: &str) {
+        let stored = StoredConfigGray {
+            data_id: "d".into(),
+            group: "G".into(),
+            tenant: "T".into(),
+            content: content.into(),
+            md5: crate::content_md5(content),
+            gray_name: "beta".into(),
+            gray_rule: "{}".into(),
+            ..Default::default()
+        };
+        let db = svc.reader.db();
+        let cf = db.cf_handle(CF_CONFIG_GRAY).unwrap();
+        let key = RocksStateMachine::config_gray_key("d", "G", "T", "beta");
+        db.put_cf(
+            cf,
+            key.as_bytes(),
+            crate::bincode::serialize(&stored).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_gray_cache_invalidated_on_raft_write_and_delete() {
+        let (svc, _tmp) = create_test_service().await;
+        publish_gray(&svc, "v1").await;
+        let first = svc.config_find_all_grays("d", "G", "T").await.unwrap();
+        let cached = svc.config_find_all_grays("d", "G", "T").await.unwrap();
+        assert_eq!(gray_values(&first), gray_values(&cached));
+        assert_eq!(cached[0].content, "v1");
+
+        publish_gray(&svc, "v2").await;
+        let after_update = svc.config_find_all_grays("d", "G", "T").await.unwrap();
+        assert_eq!(
+            after_update[0].content, "v2",
+            "gray write must invalidate cache"
+        );
+
+        svc.config_delete_gray("d", "G", "T", "beta", "127.0.0.1", "admin")
+            .await
+            .unwrap();
+        assert!(
+            svc.config_find_all_grays("d", "G", "T")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cluster_sync_and_snapshot_invalidate_gray_cache() {
+        let (svc, _tmp) = create_test_service().await;
+        publish_gray(&svc, "v1").await;
+        let _ = svc.config_find_all_grays("d", "G", "T").await.unwrap();
+
+        // Follower applies a write outside the persistence backend.
+        apply_gray_outside_persistence(&svc, "v2");
+        assert_eq!(
+            svc.config_find_all_grays("d", "G", "T").await.unwrap()[0].content,
+            "v1",
+            "cache is expected to be stale until an invalidation arrives"
+        );
+        PersistenceService::invalidate_config_read_cache(&svc, "d", "G", "T");
+        assert_eq!(
+            svc.config_find_all_grays("d", "G", "T").await.unwrap()[0].content,
+            "v2",
+            "cluster sync must invalidate the gray cache"
+        );
+
+        // Same story for a full snapshot install.
+        apply_gray_outside_persistence(&svc, "v3");
+        let _ = svc.config_find_all_grays("d", "G", "T").await.unwrap();
+        apply_gray_outside_persistence(&svc, "v4");
+        svc.invalidate_all_caches_for_snapshot();
+        assert_eq!(
+            svc.config_find_all_grays("d", "G", "T").await.unwrap()[0].content,
+            "v4",
+            "snapshot invalidation must drop every cached gray list"
+        );
+    }
+
+    #[test]
+    fn test_snapshot_install_outside_persistence_is_a_documented_residual() {
+        // Gray apply and snapshot install live in batata-consistency's state
+        // machine, which is outside the files this slice may edit. The public
+        // invalidation hooks above are available for that crate to call; until
+        // then the short TTL bounds how long a follower can serve a stale list.
+        let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../batata-consistency/src/raft/state_machine/mod.rs");
+        let text = std::fs::read_to_string(source).unwrap_or_default();
+        assert!(
+            text.contains("install_snapshot"),
+            "snapshot install path must still exist in batata-consistency"
+        );
+        let hooked = text.contains("invalidate_gray_cache")
+            || text.contains("invalidate_all_caches_for_snapshot");
+        assert!(
+            hooked || crate::GRAY_CACHE_TTL_SECS <= 5,
+            "residual snapshot gap must be bounded by the short gray cache TTL"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_gray_cache_preserves_unsorted_list_and_order() {
+        let (svc, _tmp) = create_test_service().await;
+        for (name, content) in [("z", "z-content"), ("a", "a-content")] {
+            svc.config_create_or_update_gray(
+                "d", "G", "T", content, name, "{}", "", "", "", "", None,
+            )
+            .await
+            .unwrap();
+        }
+        let direct = svc.reader.get_all_config_grays("d", "G", "T").unwrap();
+        let from_persistence = svc.config_find_all_grays("d", "G", "T").await.unwrap();
+        assert_eq!(direct.len(), from_persistence.len());
+        let cached = svc.config_find_all_grays("d", "G", "T").await.unwrap();
+        assert_eq!(
+            gray_values(&from_persistence),
+            gray_values(&cached),
+            "cache hit must preserve list order"
+        );
+        // The exact order is whatever the reader produced (key order); the
+        // cache must not sort or reorder it - the handler does that later.
+        assert_eq!(
+            gray_values(&cached),
+            direct,
+            "cache must preserve the reader's order"
+        );
     }
 }

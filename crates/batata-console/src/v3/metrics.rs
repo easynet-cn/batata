@@ -580,4 +580,114 @@ mod tests {
         assert!(output.contains("# TYPE batata_http_requests_total counter"));
         assert!(output.contains("# TYPE batata_service_count gauge"));
     }
+
+    /// Freeze the entire hand-rolled console exposition. This endpoint owns
+    /// its own `batata_*` stack with no labels, distinct from the `metrics`
+    /// facade families used elsewhere; a rename, an added label, or a change
+    /// to the metric set must fail here.
+    #[test]
+    fn test_prometheus_exposition_is_frozen() {
+        // `Default` leaves `start_time` as None, so uptime_seconds() is 0 and
+        // the whole exposition is deterministic.
+        let m = Metrics::default();
+        let output = m.to_prometheus_format(3, true);
+
+        let expected = [
+            "# HELP batata_http_requests_total Total number of HTTP requests received",
+            "# TYPE batata_http_requests_total counter",
+            "batata_http_requests_total 0",
+            "",
+            "# HELP batata_http_errors_total Total number of HTTP errors",
+            "# TYPE batata_http_errors_total counter",
+            "batata_http_errors_total 0",
+            "",
+            "# HELP batata_http_request_latency_ms Average HTTP request latency in milliseconds",
+            "# TYPE batata_http_request_latency_ms gauge",
+            "batata_http_request_latency_ms 0.000",
+            "",
+            "# HELP batata_grpc_requests_total Total number of gRPC requests received",
+            "# TYPE batata_grpc_requests_total counter",
+            "batata_grpc_requests_total 0",
+            "",
+            "# HELP batata_grpc_errors_total Total number of gRPC errors",
+            "# TYPE batata_grpc_errors_total counter",
+            "batata_grpc_errors_total 0",
+            "",
+            "# HELP batata_grpc_connections Current number of gRPC connections",
+            "# TYPE batata_grpc_connections gauge",
+            "batata_grpc_connections 0",
+            "",
+            "# HELP batata_config_publish_total Total number of config publish operations",
+            "# TYPE batata_config_publish_total counter",
+            "batata_config_publish_total 0",
+            "",
+            "# HELP batata_config_query_total Total number of config query operations",
+            "# TYPE batata_config_query_total counter",
+            "batata_config_query_total 0",
+            "",
+            "# HELP batata_config_listen_total Total number of config listen operations",
+            "# TYPE batata_config_listen_total counter",
+            "batata_config_listen_total 0",
+            "",
+            "# HELP batata_config_delete_total Total number of config delete operations",
+            "# TYPE batata_config_delete_total counter",
+            "batata_config_delete_total 0",
+            "",
+            "# HELP batata_config_count Current number of configurations",
+            "# TYPE batata_config_count gauge",
+            "batata_config_count 0",
+            "",
+            "# HELP batata_service_register_total Total number of service registration operations",
+            "# TYPE batata_service_register_total counter",
+            "batata_service_register_total 0",
+            "",
+            "# HELP batata_service_deregister_total Total number of service deregistration operations",
+            "# TYPE batata_service_deregister_total counter",
+            "batata_service_deregister_total 0",
+            "",
+            "# HELP batata_service_query_total Total number of service query operations",
+            "# TYPE batata_service_query_total counter",
+            "batata_service_query_total 0",
+            "",
+            "# HELP batata_service_subscribe_total Total number of service subscribe operations",
+            "# TYPE batata_service_subscribe_total counter",
+            "batata_service_subscribe_total 0",
+            "",
+            "# HELP batata_heartbeat_total Total number of heartbeat operations",
+            "# TYPE batata_heartbeat_total counter",
+            "batata_heartbeat_total 0",
+            "",
+            "# HELP batata_service_count Current number of services",
+            "# TYPE batata_service_count gauge",
+            "batata_service_count 0",
+            "",
+            "# HELP batata_instance_count Current number of instances",
+            "# TYPE batata_instance_count gauge",
+            "batata_instance_count 0",
+            "",
+            "# HELP batata_healthy_instance_count Current number of healthy instances",
+            "# TYPE batata_healthy_instance_count gauge",
+            "batata_healthy_instance_count 0",
+            "",
+            "# HELP batata_active_connections Current number of active HTTP connections",
+            "# TYPE batata_active_connections gauge",
+            "batata_active_connections 0",
+            "",
+            "# HELP batata_cluster_size Number of nodes in the cluster",
+            "# TYPE batata_cluster_size gauge",
+            "batata_cluster_size 3",
+            "",
+            "# HELP batata_healthy Whether the node is healthy (1=healthy, 0=unhealthy)",
+            "# TYPE batata_healthy gauge",
+            "batata_healthy 1",
+            "",
+            "# HELP batata_uptime_seconds Number of seconds since the server started",
+            "# TYPE batata_uptime_seconds gauge",
+            "batata_uptime_seconds 0",
+        ]
+        .join("\n");
+        let expected = format!("{expected}\n");
+
+        assert_eq!(output, expected, "console metric exposition changed");
+    }
 }
