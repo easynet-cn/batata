@@ -230,6 +230,41 @@ and re-initialize membership. Rolling or mixed-version restarts are not
 supported. See [Database](database.md#consensus-data-on-upgrade-openraft-010)
 for the full procedure, and export config data before the wipe.
 
+The 0.10 transport uses native V2 RPCs with no runtime fallback. `PreVote`,
+`TransferLeader`, the transfer-authorization field on `VoteRequest`, and the
+snapshot stream's size/CRC envelope are protocol behavior, not optional
+decorations: openraft's silent defaults grant every pre-vote, report every
+transfer target unreachable, and have no way to detect a truncated snapshot.
+A peer that answers those RPCs with an old shape must fail rather than degrade
+to a path that only looks healthy. Upgrade every node to the same binary before
+enabling the cluster; do not mix builds during a rollout.
+
+A native handover really does elect a new leader, so health telemetry must not
+report it as a spurious election. openraft resets the leader lease on every
+node that receives `TransferLeader`, not only the designated successor. The
+receiving handler therefore derives two terms from the authorizing leader's
+vote: the successor campaign in `from_leader.term + 1` and one bounded
+convergence term in `from_leader.term + 2`. Only those two terms are registered,
+on the receiving node and for a short window; local metrics are not used because
+they can lag during back-to-back handovers. The vote RPC only reaches the voters
+and cannot be used for this: the campaigning target originates it. Matching
+campaigns are emitted at INFO as `intentional_transfer_election` and counted
+under `batata_raft_intentional_transfer_elections`. Each marker is keyed by node
+id and term, expires after a short window, and is consumed once; a third term is
+still a blocker. Cluster bootstrap has a separate five-second settling window:
+a node that briefly observes a leader and campaigns again before its state
+converges still counts as a cold-start election. After that window any other
+election after a known leader emits the `steady_state_election` WARN and blocks
+the gate.
+
+`RaftNetworkV2::stream_append()` deliberately keeps openraft's sequential
+adapter: the follower handles each request with `Raft::append_entries()`, and
+native bidirectional pipelining is a measured throughput optimization rather
+than a correctness requirement. Dedicated heartbeat and snapshot clients are
+created per V2 factory call, so a long transfer cannot occupy the heartbeat
+channel. Snapshot chunking follows `RPCOption::snapshot_chunk_size()`, bounded
+by the gRPC message limit.
+
 ## Podman
 
 The image is built from the [`Containerfile`](../../Containerfile) at the

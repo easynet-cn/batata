@@ -47,7 +47,8 @@ use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{Backoff, RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, TransferLeaderRequest,
+    TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::{BasicNode, Config, OptionalSend, ReadPolicy};
 use tempfile::TempDir;
@@ -121,7 +122,10 @@ fn sim_config() -> Arc<Config> {
         enable_tick: false,
         enable_heartbeat: false,
         enable_elect: false,
-        enable_pre_vote: Some(false),
+        // Exercise the same Pre-Vote setting as production. SimNetwork already
+        // forwards pre_vote() to the target's Raft, so a lagging candidate can
+        // be refused deterministically instead of relying on a timing window.
+        enable_pre_vote: Some(true),
         enable_leader_restore: Some(false),
         backoff: Some("1ms".to_string()),
         max_payload_entries: 64,
@@ -559,6 +563,29 @@ impl RaftNetworkV2<TypeConfig> for SimNetwork {
         }
     }
 
+    async fn transfer_leader(
+        &mut self,
+        req: TransferLeaderRequest<TypeConfig>,
+        _option: RPCOption,
+    ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
+        if self.link_is_paused().await {
+            return Err(RPCError::Network(NetworkError::<TypeConfig>::from_string(
+                "deterministic process pause",
+            )));
+        }
+        if self.router.is_partitioned(self.from, self.target).await {
+            return Err(RPCError::Network(NetworkError::<TypeConfig>::from_string(
+                "deterministic partition",
+            )));
+        }
+        let target = self.router.raft(self.target).await.ok_or_else(|| {
+            RPCError::Unreachable(Unreachable::<TypeConfig>::from_string(
+                "missing target node",
+            ))
+        })?;
+        target.handle_transfer_leader(req).await.map_err(rpc_error)
+    }
+
     fn backoff(&self) -> Option<Backoff> {
         Some(Backoff::new(std::iter::repeat(Duration::from_millis(1))))
     }
@@ -910,7 +937,11 @@ fn simulation_config_has_no_random_election_window() {
         !config.enable_heartbeat,
         "automatic heartbeats must be disabled"
     );
-    assert_eq!(config.enable_pre_vote, Some(false));
+    assert_eq!(
+        config.enable_pre_vote,
+        Some(true),
+        "simulation must cover the production Pre-Vote path"
+    );
     assert_eq!(config.backoff.as_deref(), Some("1ms"));
 }
 
@@ -940,6 +971,10 @@ fn simulation_coverage_guards_are_intact() {
         concat!("failure_before_commit", "_applies_once"),
         concat!("wait_for_applied_timeout", "_fails_closed"),
         concat!("apply_batch_preserves_order_and", "_per_entry_responders"),
+        concat!("async fn transfer_leader", "("),
+        concat!("target.handle_transfer_leader", "(req)"),
+        concat!("async fn pre_vote", "("),
+        concat!("target.pre_vote", "(rpc)"),
     ] {
         assert!(source.contains(token), "simulation guard missing: {token}");
     }
@@ -1081,6 +1116,102 @@ async fn conflicting_prev_log_id_is_rejected() {
         matches!(accepted, Err(AppendError::Conflict { .. })),
         "a missing prev_log_id must produce a conflict: {accepted:?}"
     );
+
+    shutdown_all(&nodes).await;
+}
+
+/// A real Pre-Vote round must be carried by the transport. The openraft
+/// default grants every pre-vote locally, which would let a lagging node raise
+/// its term and disrupt a healthy group. Target a follower so the leader lease
+/// does not mask the log-freshness check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lagging_pre_vote_is_refused_by_the_target() {
+    let (router, nodes) = build_cluster().await;
+    initialize_cluster(&nodes).await;
+
+    assert_eq!(
+        sim_config().enable_pre_vote,
+        Some(true),
+        "the simulation must exercise the production Pre-Vote setting"
+    );
+    let before = metrics(&nodes[1].raft);
+
+    let lagging = VoteRequest::new(Vote::new(before.current_term + 1, 2), None);
+    let mut network = SimNetwork::with_fault(2, 1, router.clone(), LinkFault::default());
+    let response = network
+        .pre_vote(lagging, rpc_option())
+        .await
+        .expect("PreVote RPC must reach the target");
+    assert!(
+        !response.vote_granted,
+        "a candidate with no log must not receive a pre-vote grant: {response:?}"
+    );
+    assert_eq!(
+        metrics(&nodes[1].raft).current_term,
+        before.current_term,
+        "Pre-Vote must not raise the target's term"
+    );
+
+    // A healthy follower also refuses every pre-vote while the leader's vote
+    // lease is live. Expire it explicitly so the positive control isolates the
+    // log-freshness decision instead of the lease guard.
+    tokio::time::sleep(leader_lease_step()).await;
+
+    let up_to_date = VoteRequest::new(
+        Vote::new(before.current_term + 1, 2),
+        Some(LogId::new(
+            CommittedLeaderId {
+                term: before.current_term,
+                node_id: 1,
+            },
+            before.last_log_index.unwrap_or(0),
+        )),
+    );
+    let response = network
+        .pre_vote(up_to_date, rpc_option())
+        .await
+        .expect("PreVote RPC must reach the target");
+    assert!(
+        response.vote_granted,
+        "an up-to-date candidate must receive a pre-vote grant: {response:?}"
+    );
+    assert_eq!(
+        metrics(&nodes[1].raft).current_term,
+        before.current_term,
+        "Pre-Vote must still leave the target's term untouched"
+    );
+
+    shutdown_all(&nodes).await;
+}
+
+/// Native leadership transfer must reach the successor. With openraft's
+/// default `transfer_leader()` every target is reported unreachable and the
+/// group merely waits out an election timeout, so this test would fail if the
+/// transport stopped forwarding the RPC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_transfer_leader_moves_leadership_to_the_target() {
+    let (_router, nodes) = build_cluster().await;
+    initialize_cluster(&nodes).await;
+
+    assert_eq!(
+        metrics(&nodes[0].raft).current_leader,
+        Some(1),
+        "node 1 must be the initial leader"
+    );
+    nodes[0]
+        .raft
+        .trigger()
+        .transfer_leader(2)
+        .await
+        .expect("transfer request must be queued");
+
+    for node in &nodes {
+        node.raft
+            .wait(Some(timeout()))
+            .current_leader(2, "leadership moved to the designated successor")
+            .await
+            .expect("all nodes must observe the new leader");
+    }
 
     shutdown_all(&nodes).await;
 }

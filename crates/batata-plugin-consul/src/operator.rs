@@ -765,12 +765,11 @@ pub async fn get_raft_configuration(
 /// is specified, leadership is transferred to that node; otherwise, the
 /// leader picks the most suitable follower.
 ///
-/// Implementation: Since openraft 0.9 does not have a native
-/// `transfer_leader()` API, we implement leader transfer by:
-/// 1. The leader sends a `TriggerElection` gRPC request to the target follower
-/// 2. The target follower calls `raft.trigger().elect()` to start a new election
-/// 3. The leader waits for the leader to change (with timeout)
-/// 4. Returns success if the leader changed
+/// openraft 0.10 provides a native handover through `Trigger::transfer_leader()`:
+/// the serving leader authorizes the successor to campaign under its lease, so
+/// the transfer does not introduce a leaderless window. Requests received on a
+/// follower are forwarded to the leader. A leaderless group falls back to the
+/// bounded recovery election helper.
 pub async fn transfer_leader(
     req: HttpRequest,
     acl_service: web::Data<AclService>,
@@ -838,36 +837,61 @@ pub async fn transfer_leader(
         ));
     };
 
-    // openraft 0.9 has no native `transfer_leader()`. The old approximation
-    // called `trigger().elect()` on a follower while the current leader's lease
-    // was still active: every voter rejects that vote (leader lease), the old
-    // leader steps down, and the group stays leaderless for the remaining lease
-    // plus the 5s wait and the recovery election. During that window every
-    // replicated KV / session / partition write fails with
-    // "Write failed: has to forward request to: None, None".
-    //
-    // A leader transfer is an operational convenience; availability is not.
-    // With a serving leader we do NOT disrupt the group — we return an explicit
-    // "not transferred" result (Consul SDKs only require a 2xx from this
-    // endpoint). An election is triggered only when the group is already
-    // leaderless, where it restores service instead of breaking it.
-    if !may_trigger_transfer_election(current_leader.is_some()) {
-        tracing::info!(
-            target = %target_addr,
-            "Leader transfer skipped: active leader lease; refusing to disrupt the Raft group"
-        );
-        return HttpResponse::Ok().json(TransferLeaderResponse {
-            success: false,
-            warning: Some(format!(
-                "Leader transfer to {} skipped: a leader is serving and openraft 0.9 \
-                 cannot transfer leadership without breaking its leader lease; \
-                 forcing an election here would leave the cluster without a leader",
+    // Native handover while a leader is serving. The old openraft 0.9
+    // approximation called `trigger().elect()` on a follower under an active
+    // lease: the vote was rejected, the old leader stepped down, and every
+    // replicated write failed until a new election completed.
+    if let Some(old_leader) = current_leader {
+        let Some(target_id) = resolve_transfer_target_id(&raft_node, &target_addr) else {
+            return HttpResponse::InternalServerError().consul_error(ConsulError::new(format!(
+                "Leadership transfer target {} is not a known Raft voter",
                 target_addr
-            )),
-        });
+            )));
+        };
+        if let Err(e) = raft_node.request_transfer_leader(target_id).await {
+            tracing::error!(target = %target_addr, error = %e, "Native leader transfer failed");
+            return HttpResponse::Ok().json(TransferLeaderResponse {
+                success: false,
+                warning: Some(e),
+            });
+        }
+
+        // `trigger().transfer_leader()` only queues the handover. Observe the
+        // result in metrics with a bounded wait rather than assuming success.
+        let timeout =
+            std::time::Duration::from_millis(raft_node.raft().config().election_timeout_max * 2);
+        let moved = raft_node
+            .raft()
+            .wait(Some(timeout))
+            .metrics(
+                |m| m.current_leader.is_some() && m.current_leader != Some(old_leader),
+                "leadership moved",
+            )
+            .await;
+        return match moved {
+            Ok(m) if m.current_leader == Some(target_id) => {
+                tracing::info!(target_id, "Leadership transferred");
+                HttpResponse::Ok().json(TransferLeaderResponse {
+                    success: true,
+                    warning: None,
+                })
+            }
+            Ok(m) => HttpResponse::Ok().json(TransferLeaderResponse {
+                success: false,
+                warning: Some(format!(
+                    "Leadership moved to {:?} instead of {}",
+                    m.current_leader, target_id
+                )),
+            }),
+            Err(e) => HttpResponse::Ok().json(TransferLeaderResponse {
+                success: false,
+                warning: Some(format!("Leadership transfer not observed: {e}")),
+            }),
+        };
     }
 
-    // Already leaderless: restore a leader rather than attempting a transfer.
+    // Already leaderless: no leader can authorize a transfer, so restore
+    // service with the bounded recovery election instead.
     ensure_leader_elected(&raft_node, &members).await;
     let restored = raft_node.leader_id().is_some();
     HttpResponse::Ok().json(TransferLeaderResponse {
@@ -878,6 +902,35 @@ pub async fn transfer_leader(
             Some("Could not restore a Raft leader after the transfer request".to_string())
         },
     })
+}
+
+/// Resolve a Consul member address (or a raw node id) to a Raft voter id.
+/// Consul reports the HTTP address; Raft uses the same host with a port 1000
+/// lower, which is how `ensure_leader_elected` already maps the two.
+fn resolve_transfer_target_id(
+    raft_node: &batata_consistency::RaftNode,
+    target: &str,
+) -> Option<u64> {
+    if let Ok(id) = target.parse::<u64>() {
+        return Some(id);
+    }
+    let metrics = raft_node.metrics();
+    let membership = metrics.membership_config.membership();
+    membership.voter_ids().find(|id| {
+        membership
+            .get_node(id)
+            .is_some_and(|node| raft_addr_matches_target(&node.addr, target))
+    })
+}
+
+fn raft_addr_matches_target(raft_addr: &str, target: &str) -> bool {
+    raft_addr == target || http_addr_from_raft_addr(raft_addr).as_deref() == Some(target)
+}
+
+fn http_addr_from_raft_addr(addr: &str) -> Option<String> {
+    let (host, port) = addr.rsplit_once(':')?;
+    let port: u16 = port.parse().ok()?;
+    Some(format!("{}:{}", host, port.checked_add(1000)?))
 }
 
 /// Restore a leader when the Raft group is already leaderless.
@@ -933,15 +986,6 @@ async fn ensure_leader_elected(
             return;
         }
     }
-}
-
-/// Whether a leader-transfer request may trigger an election.
-///
-/// openraft 0.9 rejects a vote while the serving leader's lease is active, so
-/// forcing an election with a leader present only drops the group into a
-/// leaderless window. Returning `false` here is the availability guard.
-fn may_trigger_transfer_election(has_leader: bool) -> bool {
-    !has_leader
 }
 
 /// Pick the best follower node for leader transfer.
@@ -1275,11 +1319,26 @@ pub async fn get_operator_utilization(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn transfer_election_guard_never_disrupts_a_serving_leader() {
-        // A serving leader must never be displaced by a forced election.
-        assert!(!super::may_trigger_transfer_election(true));
-        // Recovery elections are only allowed when the group is leaderless.
-        assert!(super::may_trigger_transfer_election(false));
+    fn transfer_target_matches_raft_or_http_address() {
+        // Consul sends the HTTP address; openraft membership stores the Raft
+        // address with a port 1000 lower. Both must resolve to the same voter.
+        assert!(super::raft_addr_matches_target(
+            "127.0.0.1:7848",
+            "127.0.0.1:8848"
+        ));
+        assert!(super::raft_addr_matches_target(
+            "127.0.0.1:7848",
+            "127.0.0.1:7848"
+        ));
+        assert!(!super::raft_addr_matches_target(
+            "127.0.0.1:7848",
+            "127.0.0.1:8849"
+        ));
+        assert_eq!(
+            super::http_addr_from_raft_addr("bad-address"),
+            None,
+            "a malformed address must not resolve to a transfer target"
+        );
     }
 
     use super::*;

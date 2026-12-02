@@ -10,8 +10,8 @@
 //! current snapshot and a caller-supplied millisecond clock, so every
 //! transition is unit-testable. Emission is a thin separate layer.
 
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use metrics::{counter, gauge, histogram};
 use tracing::{info, warn};
@@ -41,6 +41,91 @@ pub const BATATA_RAFT_TERM: &str = "batata_raft_term";
 ///
 /// Prefixed counterpart of the dead unprefixed `raft_leader_id` family.
 pub const BATATA_RAFT_LEADER_ID: &str = "batata_raft_leader_id";
+
+/// How long a transfer-authorized vote stays eligible to explain one election
+/// on the target node. Long enough for the leader-transfer RPC and the target's
+/// campaign, short enough that a later unrelated election is still a blocker.
+pub const TRANSFER_ELECTION_WINDOW: Duration = Duration::from_secs(5);
+
+/// Bootstrap settling window. During the first few seconds after telemetry
+/// starts, a node can briefly observe a leader from the initial election and
+/// then campaign again before heartbeat/term state converges. That is still a
+/// cold-start election, not a disruption of an established leader. After this
+/// window every post-leader election is a blocker unless an authorized
+/// leadership transfer explains it.
+pub const STARTUP_ELECTION_GRACE_MS: u64 = 5_000;
+
+/// One clock for the health watcher and the transfer registration.
+///
+/// `RaftHealthTracker::observe` stays pure and takes `now_ms` from the caller;
+/// sharing this epoch means a vote handler can stamp a deadline in the same
+/// units the watcher uses without introducing wall-clock time into the tracker.
+static TELEMETRY_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// Monotonic milliseconds since the first telemetry observation in this process.
+pub fn monotonic_ms() -> u64 {
+    TELEMETRY_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExpectedTransferElection {
+    node_id: u64,
+    term: u64,
+    expires_at_ms: u64,
+}
+
+static EXPECTED_TRANSFER_ELECTIONS: Mutex<Vec<ExpectedTransferElection>> = Mutex::new(Vec::new());
+
+fn expected_transfers() -> std::sync::MutexGuard<'static, Vec<ExpectedTransferElection>> {
+    EXPECTED_TRANSFER_ELECTIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Register an election authorized by a leadership-transfer vote.
+///
+/// openraft resets the leader lease on every receiver of the transfer RPC, not
+/// only the designated successor. The successor campaigns in the term after
+/// the authorizing leader's term; a receiver whose lease was reset can need one
+/// more term before the new leader's heartbeat arrives. Both terms are
+/// registered, but only for this short window and only on nodes that actually
+/// received the RPC. A delayed marker from an older leader cannot suppress a
+/// later unrelated election.
+pub fn expect_transfer_election(node_id: u64, term: u64, valid_for: Duration) {
+    let now_ms = monotonic_ms();
+    let mut pending = expected_transfers();
+    pending.retain(|entry| {
+        entry.expires_at_ms > now_ms && !(entry.node_id == node_id && entry.term == term)
+    });
+    pending.push(ExpectedTransferElection {
+        node_id,
+        term,
+        expires_at_ms: now_ms.saturating_add(valid_for.as_millis() as u64),
+    });
+}
+
+/// Pending transfer term for this node, if a marker matches the observed term.
+///
+/// The observed term is passed in so the successor's campaign and the bounded
+/// convergence follow-up are matched independently; an unrelated election in a
+/// different term stays a health anomaly.
+pub fn pending_transfer_term(node_id: u64, now_ms: u64, observed_term: u64) -> Option<u64> {
+    let mut pending = expected_transfers();
+    pending.retain(|entry| entry.expires_at_ms > now_ms);
+    pending
+        .iter()
+        .find(|entry| entry.node_id == node_id && entry.term == observed_term)
+        .map(|entry| entry.term)
+}
+
+/// Consume one marker after its election has been observed. A second election
+/// from the same transfer then stays an anomaly.
+pub fn clear_transfer_election(node_id: u64, term: u64) {
+    expected_transfers().retain(|entry| !(entry.node_id == node_id && entry.term == term));
+}
 
 /// Latest process resource reading, in the units used by structured logs.
 ///
@@ -301,14 +386,17 @@ impl From<&RaftMetrics> for RaftHealthSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RaftHealthEvent {
     /// Node entered Candidate. `steady_state` is true when a leader had
-    /// already been observed, i.e. this is a spurious election.
+    /// already been observed; `intentional_transfer` distinguishes an
+    /// authorized handover from a spurious election.
     ElectionStarted {
         /// Term in which the election started.
         term: u64,
         /// Role the node left to become a candidate.
         from_role: RaftRole,
-        /// Whether a leader had already been observed (spurious election).
+        /// Whether a leader had already been observed.
         steady_state: bool,
+        /// Whether this campaign was authorized by a leadership transfer vote.
+        intentional_transfer: bool,
     },
     /// Node left Candidate. `elapsed_ms` is the observed election duration.
     ElectionSettled {
@@ -345,19 +433,39 @@ pub enum RaftHealthEvent {
 pub struct RaftHealthTracker {
     last: Option<RaftHealthSnapshot>,
     election_since_ms: Option<u64>,
+    first_observation_ms: Option<u64>,
     seen_leader: bool,
-    /// Elections that happened after at least one leader had been observed.
+    /// Unexpected elections after at least one leader had been observed.
+    /// Authorized leadership-transfer campaigns are not included: they are
+    /// expected protocol behavior, not a health anomaly.
     pub steady_state_elections: u64,
+    /// Elections caused by an authorized leadership transfer.
+    pub intentional_transfer_elections: u64,
     /// All elections, including the cold-start one.
     pub elections: u64,
 }
 
 impl RaftHealthTracker {
+    /// Consume one snapshot with no expected leadership transfer.
+    pub fn observe(&mut self, snapshot: RaftHealthSnapshot, now_ms: u64) -> Vec<RaftHealthEvent> {
+        self.observe_with_expected(snapshot, now_ms, None)
+    }
+
     /// Consume one snapshot and return the transitions it caused.
     ///
-    /// `now_ms` is a caller-supplied monotonic millisecond clock; keeping it
-    /// out of the tracker makes election-duration assertions deterministic.
-    pub fn observe(&mut self, snapshot: RaftHealthSnapshot, now_ms: u64) -> Vec<RaftHealthEvent> {
+    /// `now_ms` and `expected_transfer_term` are caller-supplied: keeping time
+    /// and transfer authorization out of the tracker makes both the normal and
+    /// handover paths deterministic to unit-test. Only an election in exactly
+    /// the authorized term is treated as intentional.
+    pub fn observe_with_expected(
+        &mut self,
+        snapshot: RaftHealthSnapshot,
+        now_ms: u64,
+        expected_transfer_term: Option<u64>,
+    ) -> Vec<RaftHealthEvent> {
+        let first_observation = *self.first_observation_ms.get_or_insert(now_ms);
+        let in_startup_grace =
+            now_ms.saturating_sub(first_observation) <= STARTUP_ELECTION_GRACE_MS;
         let mut events = Vec::new();
         match self.last {
             Some(previous) => {
@@ -376,8 +484,11 @@ impl RaftHealthTracker {
                 }
                 if previous.role != RaftRole::Candidate && snapshot.role == RaftRole::Candidate {
                     self.elections += 1;
-                    let steady_state = self.seen_leader;
-                    if steady_state {
+                    let steady_state = self.seen_leader && !in_startup_grace;
+                    let intentional_transfer = expected_transfer_term == Some(snapshot.term);
+                    if intentional_transfer {
+                        self.intentional_transfer_elections += 1;
+                    } else if steady_state {
                         self.steady_state_elections += 1;
                     }
                     self.election_since_ms = Some(now_ms);
@@ -385,6 +496,7 @@ impl RaftHealthTracker {
                         term: snapshot.term,
                         from_role: previous.role,
                         steady_state,
+                        intentional_transfer,
                     });
                 }
                 if previous.role == RaftRole::Candidate && snapshot.role != RaftRole::Candidate {
@@ -400,12 +512,17 @@ impl RaftHealthTracker {
             None => {
                 // The node may already be campaigning when telemetry starts.
                 if snapshot.role == RaftRole::Candidate {
+                    let intentional_transfer = expected_transfer_term == Some(snapshot.term);
                     self.elections = 1;
+                    if intentional_transfer {
+                        self.intentional_transfer_elections += 1;
+                    }
                     self.election_since_ms = Some(now_ms);
                     events.push(RaftHealthEvent::ElectionStarted {
                         term: snapshot.term,
                         from_role: RaftRole::Learner,
                         steady_state: false,
+                        intentional_transfer,
                     });
                 }
             }
@@ -420,7 +537,11 @@ impl RaftHealthTracker {
 /// (`consul.raft.state.*`, `consul.raft.last_index`, `consul.server.isLeader`)
 /// with a `batata_` prefix so they cannot collide with the console's own
 /// metric stack.
-pub fn record_health(snapshot: &RaftHealthSnapshot, steady_state_elections: u64) {
+pub fn record_health(
+    snapshot: &RaftHealthSnapshot,
+    steady_state_elections: u64,
+    intentional_transfer_elections: u64,
+) {
     gauge!(BATATA_RAFT_TERM).set(snapshot.term as f64);
     gauge!("batata_raft_role").set(snapshot.role.code());
     gauge!(BATATA_RAFT_LEADER_ID).set(snapshot.leader_id.map(|id| id as f64).unwrap_or(-1.0));
@@ -431,6 +552,7 @@ pub fn record_health(snapshot: &RaftHealthSnapshot, steady_state_elections: u64)
     gauge!("batata_raft_cluster_committed_index").set(snapshot.cluster_committed_index as f64);
     gauge!("batata_raft_commit_lag").set(snapshot.commit_lag() as f64);
     gauge!("batata_raft_steady_state_elections").set(steady_state_elections as f64);
+    gauge!("batata_raft_intentional_transfer_elections").set(intentional_transfer_elections as f64);
 
     // Publish the latest resource sample alongside the Raft gauges so one
     // scrape contains both sides of the correlation. This reuses the server's
@@ -452,9 +574,20 @@ pub fn emit_event(node_id: u64, event: &RaftHealthEvent) {
             term,
             from_role,
             steady_state,
+            intentional_transfer,
         } => {
             counter!("batata_raft_elections_total").increment(1);
-            if *steady_state {
+            if *intentional_transfer {
+                counter!("batata_raft_intentional_transfer_elections_total").increment(1);
+                info!(
+                    target: HEALTH_LOG_TARGET,
+                    raft_event = "intentional_transfer_election",
+                    node_id = node_id,
+                    term = *term,
+                    from_role = from_role.as_str(),
+                    "Leadership-transfer election authorized by the serving leader"
+                );
+            } else if *steady_state {
                 counter!("batata_raft_steady_state_elections_total").increment(1);
                 let context = AnomalyContext::for_event("steady_state_election");
                 record_anomaly_context(&context);
@@ -700,7 +833,7 @@ mod tests {
     fn election_after_a_known_leader_is_flagged() {
         let mut tracker = RaftHealthTracker::default();
         tracker.observe(snap(1, RaftRole::Follower, Some(1)), 0);
-        let events = tracker.observe(snap(2, RaftRole::Candidate, None), 500);
+        let events = tracker.observe(snap(2, RaftRole::Candidate, None), 6_000);
         assert!(events.iter().any(|e| matches!(
             e,
             RaftHealthEvent::ElectionStarted {
@@ -710,9 +843,110 @@ mod tests {
         )));
         assert_eq!(tracker.steady_state_elections, 1);
         // A second election in the same run must also be counted.
-        tracker.observe(snap(2, RaftRole::Follower, Some(2)), 900);
-        tracker.observe(snap(3, RaftRole::Candidate, None), 1000);
+        tracker.observe(snap(2, RaftRole::Follower, Some(2)), 6_400);
+        tracker.observe(snap(3, RaftRole::Candidate, None), 6_500);
         assert_eq!(tracker.steady_state_elections, 2);
+    }
+
+    /// A brief leader observation during cluster bootstrap is not an
+    /// established leader. Elections inside the settling window stay cold
+    /// start; the same election after the window remains a blocker.
+    #[test]
+    fn startup_election_inside_the_grace_window_is_not_a_blocker() {
+        let mut tracker = RaftHealthTracker::default();
+        tracker.observe(snap(1, RaftRole::Follower, Some(1)), 0);
+        let events = tracker.observe(snap(2, RaftRole::Candidate, None), 3_400);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RaftHealthEvent::ElectionStarted {
+                term: 2,
+                steady_state: false,
+                intentional_transfer: false,
+                ..
+            }
+        )));
+        assert_eq!(tracker.elections, 1);
+        assert_eq!(tracker.steady_state_elections, 0);
+    }
+
+    /// A handover is a real election, but it is authorized by the serving
+    /// leader. It must be visible and counted separately, never as the
+    /// `steady_state_election` WARN that blocks the regression gate.
+    #[test]
+    fn authorized_transfer_election_is_not_a_health_anomaly() {
+        let mut tracker = RaftHealthTracker::default();
+        tracker.observe(snap(1, RaftRole::Follower, Some(1)), 0);
+        let events =
+            tracker.observe_with_expected(snap(2, RaftRole::Candidate, None), 6_000, Some(2));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RaftHealthEvent::ElectionStarted {
+                term: 2,
+                steady_state: true,
+                intentional_transfer: true,
+                ..
+            }
+        )));
+        assert_eq!(tracker.elections, 1);
+        assert_eq!(tracker.intentional_transfer_elections, 1);
+        assert_eq!(tracker.steady_state_elections, 0);
+    }
+
+    /// Restricting the allowance to the authorized term prevents a delayed
+    /// transfer marker from hiding the next unrelated election.
+    #[test]
+    fn election_in_a_different_term_stays_an_anomaly() {
+        let mut tracker = RaftHealthTracker::default();
+        tracker.observe(snap(1, RaftRole::Follower, Some(1)), 0);
+        let events =
+            tracker.observe_with_expected(snap(3, RaftRole::Candidate, None), 6_000, Some(2));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            RaftHealthEvent::ElectionStarted {
+                term: 3,
+                steady_state: true,
+                intentional_transfer: false,
+                ..
+            }
+        )));
+        assert_eq!(tracker.steady_state_elections, 1);
+        assert_eq!(tracker.intentional_transfer_elections, 0);
+    }
+
+    #[test]
+    fn transfer_expectation_is_scoped_by_node_and_term_and_expires() {
+        let now = monotonic_ms();
+        expect_transfer_election(9101, 42, Duration::from_millis(10));
+        assert_eq!(pending_transfer_term(9101, now, 42), Some(42));
+        assert_eq!(pending_transfer_term(9101, now, 43), None);
+        assert_eq!(pending_transfer_term(9102, now, 42), None);
+        // Calling with a future clock prunes the entry; no sleeping needed.
+        assert_eq!(pending_transfer_term(9101, now + 11, 42), None);
+        clear_transfer_election(9101, 42);
+    }
+
+    /// A transfer resets the lease on every receiver. The successor's campaign
+    /// and one convergence follow-up are both expected, but a third term is
+    /// not: that would hide a genuinely spurious election.
+    #[test]
+    fn transfer_expectation_covers_one_bounded_convergence_term() {
+        let now = monotonic_ms();
+        expect_transfer_election(9102, 42, Duration::from_millis(50));
+        expect_transfer_election(9102, 43, Duration::from_millis(50));
+        assert_eq!(pending_transfer_term(9102, now, 42), Some(42));
+        assert_eq!(pending_transfer_term(9102, now, 43), Some(43));
+        assert_eq!(pending_transfer_term(9102, now, 44), None);
+        clear_transfer_election(9102, 42);
+        clear_transfer_election(9102, 43);
+    }
+
+    #[test]
+    fn consuming_a_transfer_expectation_prevents_a_second_suppression() {
+        let now = monotonic_ms();
+        expect_transfer_election(9103, 43, Duration::from_millis(10));
+        assert_eq!(pending_transfer_term(9103, now, 43), Some(43));
+        clear_transfer_election(9103, 43);
+        assert_eq!(pending_transfer_term(9103, now, 43), None);
     }
 
     /// A node that starts in Candidate (telemetry launched mid-election) still
@@ -754,8 +988,8 @@ mod tests {
     fn repeated_candidate_samples_count_as_one_election() {
         let mut tracker = RaftHealthTracker::default();
         tracker.observe(snap(1, RaftRole::Follower, Some(1)), 0);
-        tracker.observe(snap(2, RaftRole::Candidate, None), 100);
-        let events = tracker.observe(snap(2, RaftRole::Candidate, None), 200);
+        tracker.observe(snap(2, RaftRole::Candidate, None), 6_100);
+        let events = tracker.observe(snap(2, RaftRole::Candidate, None), 6_200);
         assert!(events.is_empty(), "{events:?}");
         assert_eq!(tracker.elections, 1);
         assert_eq!(tracker.steady_state_elections, 1);
@@ -879,6 +1113,25 @@ mod tests {
             ] {
                 assert!(block.contains(field), "{event} WARN is missing `{field}`");
             }
+        }
+    }
+
+    /// The health watcher must consult the transfer marker and consume it only
+    /// after the matching election; otherwise a single vote would suppress
+    /// every later campaign in the run.
+    #[test]
+    fn health_watcher_wires_transfer_expectations() {
+        let prod = include_str!("node.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section");
+        for token in [
+            "telemetry::monotonic_ms()",
+            "telemetry::pending_transfer_term(",
+            "observe_with_expected(",
+            "telemetry::clear_transfer_election(",
+        ] {
+            assert!(prod.contains(token), "watcher lost `{token}`");
         }
     }
 

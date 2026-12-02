@@ -376,6 +376,11 @@ impl RaftConfig {
             enable_leader_restore: Some(false),
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(self.snapshot_threshold),
             max_payload_entries: self.max_payload_entries,
+            // The transport chunks a snapshot by `RPCOption::snapshot_chunk_size()`,
+            // which openraft derives from this field. Leaving it at upstream's
+            // default made the framework and the gRPC sender disagree whenever
+            // `batata.raft.snapshot_chunk_size` was overridden.
+            snapshot_max_chunk_size: self.effective_snapshot_chunk_size() as u64,
             ..Default::default()
         }
     }
@@ -478,6 +483,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(custom.effective_snapshot_chunk_size(), 256 * 1024);
+    }
+
+    /// openraft owns the `RPCOption` chunk hint, so its config must carry the
+    /// same effective value as the gRPC transport. Otherwise a custom chunk
+    /// size is silently replaced by openraft's 3 MiB default.
+    #[test]
+    fn test_openraft_config_carries_effective_snapshot_chunk_size() {
+        let config = RaftConfig {
+            snapshot_chunk_size: 256 * 1024,
+            ..Default::default()
+        };
+        let openraft = config.to_openraft_config();
+        assert_eq!(
+            openraft.snapshot_max_chunk_size,
+            config.effective_snapshot_chunk_size() as u64
+        );
+        assert_eq!(openraft.snapshot_max_chunk_size, 256 * 1024);
     }
 
     /// The message limit follows the chunk size, and always leaves headroom.

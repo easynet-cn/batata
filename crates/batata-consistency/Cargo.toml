@@ -21,6 +21,7 @@ batata-server-api = { workspace = true }
 # Raft consensus
 openraft = { workspace = true }
 rocksdb = { workspace = true }
+crc32fast = { workspace = true }
 
 # gRPC
 tonic = { workspace = true }

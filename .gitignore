@@ -36,6 +36,10 @@ target/
 Cargo.lock
 
 /data
+# Runtime spillover: the canonical data dir is the project-root `data/` beside
+# `conf/` (already ignored above), but tests launched from the server crate
+# directory create `crates/batata-server/data/consul-node-id`.
+/crates/batata-server/data/
 # Nacos Java SDK snapshots + naming cache, redirected via JM.SNAPSHOT.PATH in
 # scripts/sdk_run_lib.sh. Kept inside the workspace so the sandbox does not
 # block the SDK's cache cleanup under the user's home directory.

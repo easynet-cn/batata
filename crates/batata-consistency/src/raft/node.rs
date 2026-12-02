@@ -14,7 +14,8 @@
 //! Fixing this requires a client-supplied idempotency key on the wire (a new
 //! `RaftRequest` field plus dedup state in the state machine), which changes
 //! the protocol and the retry contract. It is intentionally a non-goal here:
-//! no dedup field is added and retry semantics are unchanged. The tests pin
+//! no dedup field is added. openraft 0.10's `LogEntryDiscarded` is the one
+//! case that is never blindly retried, because its commit status is unknown. The tests pin
 //! the current risk so a future protocol change cannot land unnoticed.
 
 use crate::bincode;
@@ -25,8 +26,9 @@ use std::time::Duration;
 
 use openraft::BasicNode;
 use openraft::async_runtime::watch::WatchReceiver;
+use openraft::error::ClientWriteError;
 use rocksdb::Options;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use super::config::RaftConfig;
 use super::hooks::{self, SharedHooks};
@@ -35,10 +37,10 @@ use super::network::BatataRaftNetworkFactory;
 use super::request::{RaftRequest, RaftResponse};
 use super::state_machine::RocksStateMachine;
 use super::telemetry::{
-    RaftHealthSnapshot, RaftHealthTracker, emit_event, record_apply_wait, record_client_write,
-    record_forward, record_health, record_leaderless_give_up,
+    RaftHealthEvent, RaftHealthSnapshot, RaftHealthTracker, emit_event, record_apply_wait,
+    record_client_write, record_forward, record_health, record_leaderless_give_up,
 };
-use super::types::{NodeId, Raft, RaftMetrics, StoredMembership};
+use super::types::{NodeId, Raft, RaftMetrics, StoredMembership, TypeConfig};
 use crate::RaftPluginHandler;
 
 /// Leader-discovery sampling budget, derived from `RaftConfig::timing()`.
@@ -100,6 +102,41 @@ fn discover_leader(
             Some(delay) => LeaderDiscovery::Wait(polls + 1, delay),
             None => LeaderDiscovery::GiveUp,
         },
+    }
+}
+
+enum LocalWriteFailure {
+    Raft(ClientWriteError<TypeConfig>),
+    /// The Raft core stopped: no leader can be found by retrying.
+    Fatal(String),
+    Message(String),
+}
+
+/// How a local `client_write` rejection may be handled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WriteRetryDecision {
+    /// The entry was never appended; forwarding is safe.
+    Forward,
+    /// The entry was appended and then discarded: it may or may not have
+    /// committed. Only the caller knows whether its request is idempotent.
+    UnknownCommit(String),
+    /// A request-level rejection; forwarding cannot change the outcome.
+    Fail(String),
+}
+
+/// Classify openraft 0.10 write errors before any retry.
+///
+/// Matching every variant keeps a future upstream addition from silently
+/// falling into the forwarding path, where an accepted-but-discarded entry
+/// could be applied twice.
+fn classify_write_error(error: &ClientWriteError<TypeConfig>) -> WriteRetryDecision {
+    match error {
+        ClientWriteError::ForwardToLeader(_) => WriteRetryDecision::Forward,
+        ClientWriteError::LogEntryDiscarded(forward) => {
+            WriteRetryDecision::UnknownCommit(forward.to_string())
+        }
+        ClientWriteError::ChangeMembershipError(e) => WriteRetryDecision::Fail(e.to_string()),
+        ClientWriteError::PreconditionFailed(e) => WriteRetryDecision::Fail(e.to_string()),
     }
 }
 
@@ -746,13 +783,21 @@ impl RaftNode {
         };
         let local_timed_out = local_write.as_ref().is_some_and(|r| r.is_err());
         record_client_write(started.elapsed(), local_timed_out);
-        let local_result: Result<_, Box<dyn std::error::Error + Send + Sync>> = match local_write {
+        let local_result: Result<_, LocalWriteFailure> = match local_write {
             Some(Ok(Ok(result))) => Ok(result),
-            Some(Ok(Err(e))) => Err(Box::new(e)),
-            Some(Err(_)) => {
-                Err(format!("local client_write timed out after {:?}", write_deadline).into())
+            Some(Ok(Err(openraft::error::RaftError::APIError(e)))) => {
+                Err(LocalWriteFailure::Raft(e))
             }
-            None => Err("local client_write suppressed by in-process forward override".into()),
+            Some(Ok(Err(openraft::error::RaftError::Fatal(e)))) => {
+                Err(LocalWriteFailure::Fatal(format!("Raft core stopped: {e}")))
+            }
+            Some(Err(_)) => Err(LocalWriteFailure::Message(format!(
+                "local client_write timed out after {:?}",
+                write_deadline
+            ))),
+            None => Err(LocalWriteFailure::Message(
+                "local client_write suppressed by in-process forward override".to_string(),
+            )),
         };
 
         match local_result {
@@ -760,7 +805,30 @@ impl RaftNode {
                 let log_index = result.log_id.index;
                 Ok((result.data, log_index))
             }
-            Err(e) => {
+            Err(failure) => {
+                let e: Box<dyn std::error::Error + Send + Sync> = match failure {
+                    LocalWriteFailure::Raft(error) => match classify_write_error(&error) {
+                        // A discarded entry may already have committed under
+                        // another leader. Forwarding it again would risk a
+                        // second apply; the caller must decide with
+                        // application-level deduplication.
+                        WriteRetryDecision::UnknownCommit(context) => {
+                            warn!(
+                                context = %context,
+                                "Refusing to retry a discarded Raft entry: commit status is unknown"
+                            );
+                            return Err(format!(
+                                "Raft write was discarded on leader change; commit status unknown; \
+                                 retry only with application-level deduplication: {context}"
+                            )
+                            .into());
+                        }
+                        WriteRetryDecision::Fail(reason) => return Err(reason.into()),
+                        WriteRetryDecision::Forward => Box::new(error),
+                    },
+                    LocalWriteFailure::Fatal(reason) => return Err(reason.into()),
+                    LocalWriteFailure::Message(message) => message.into(),
+                };
                 // Forward to leader with retry, exponential backoff, and re-discovery.
                 // Serialize the request once for all retry attempts to avoid
                 // repeated serialization of potentially large config content.
@@ -980,6 +1048,50 @@ impl RaftNode {
         }
     }
 
+    /// Ask the serving leader to hand leadership over to `to`.
+    ///
+    /// openraft 0.10's `Trigger::transfer_leader()` only works on the leader.
+    /// A request landing on a follower is forwarded to the leader's management
+    /// service instead of forcing a local election: the latter was an openraft
+    /// 0.9 workaround that broke the leader lease and left the cluster without
+    /// a leader.
+    pub async fn request_transfer_leader(&self, to: NodeId) -> Result<(), String> {
+        use batata_server_api::raft::TransferLeaderCommandRequest;
+        use batata_server_api::raft::raft_management_service_client::RaftManagementServiceClient;
+
+        if self.is_leader() {
+            return self
+                .raft
+                .trigger()
+                .transfer_leader(to)
+                .await
+                .map_err(|e| format!("Failed to transfer leadership to {to}: {e}"));
+        }
+
+        let Some(leader_addr) = self.leader_addr() else {
+            return Err("No Raft leader known for leadership transfer".to_string());
+        };
+        let endpoint = format!("http://{}", leader_addr);
+        let mut client = RaftManagementServiceClient::connect(endpoint)
+            .await
+            .map_err(|e| format!("Failed to connect to leader {}: {}", leader_addr, e))?;
+        let response = client
+            .transfer_leader_command(tonic::Request::new(TransferLeaderCommandRequest {
+                to_node_id: to,
+            }))
+            .await
+            .map_err(|e| format!("TransferLeader RPC to {} failed: {}", leader_addr, e))?
+            .into_inner();
+        if response.success {
+            Ok(())
+        } else {
+            Err(format!(
+                "Leader {} rejected transfer to {}: {}",
+                leader_addr, to, response.message
+            ))
+        }
+    }
+
     /// Wait for the leader to change from the current leader ID.
     ///
     /// Returns `Ok(())` if the leader changes within the timeout, `Err` otherwise.
@@ -1037,7 +1149,6 @@ impl RaftNode {
         let node_id = self.node_id;
         let mut metrics_rx = self.raft.metrics();
         tokio::spawn(async move {
-            let started = std::time::Instant::now();
             info!(
                 target: super::telemetry::HEALTH_LOG_TARGET,
                 raft_event = "telemetry_started",
@@ -1052,11 +1163,27 @@ impl RaftNode {
                 }
                 let current = metrics_rx.borrow_watched().clone();
                 let snapshot = RaftHealthSnapshot::from(&current);
-                let now_ms = started.elapsed().as_millis() as u64;
-                for event in tracker.observe(snapshot, now_ms) {
+                // Same clock as `expect_transfer_election()`, so a vote that
+                // authorized a handover is matched only in its own short window.
+                let now_ms = super::telemetry::monotonic_ms();
+                let expected_transfer =
+                    super::telemetry::pending_transfer_term(node_id, now_ms, snapshot.term);
+                for event in tracker.observe_with_expected(snapshot, now_ms, expected_transfer) {
+                    if let RaftHealthEvent::ElectionStarted {
+                        term,
+                        intentional_transfer: true,
+                        ..
+                    } = &event
+                    {
+                        super::telemetry::clear_transfer_election(node_id, *term);
+                    }
                     emit_event(node_id, &event);
                 }
-                record_health(&snapshot, tracker.steady_state_elections);
+                record_health(
+                    &snapshot,
+                    tracker.steady_state_elections,
+                    tracker.intentional_transfer_elections,
+                );
                 if metrics_rx.changed().await.is_err() {
                     debug!("Raft health telemetry exiting (metrics channel closed)");
                     break;
@@ -1381,6 +1508,40 @@ mod tests {
     use async_trait::async_trait;
 
     use crate::raft::write_guard::{RaftWriteGuard, new_shared_write_guard};
+
+    /// Guard: openraft 0.10's discarded-entry error must never be classified
+    /// as a safe forward, even though it carries a `ForwardToLeader` payload.
+    #[test]
+    fn discarded_entry_is_never_retried_as_a_forward() {
+        use openraft::error::ForwardToLeader;
+        let error = ClientWriteError::LogEntryDiscarded(ForwardToLeader::<TypeConfig>::empty());
+        assert!(matches!(
+            classify_write_error(&error),
+            WriteRetryDecision::UnknownCommit(_)
+        ));
+    }
+
+    #[test]
+    fn not_leader_error_is_still_forwarded() {
+        use openraft::error::ForwardToLeader;
+        let error = ClientWriteError::ForwardToLeader(ForwardToLeader::<TypeConfig>::empty());
+        assert_eq!(classify_write_error(&error), WriteRetryDecision::Forward);
+    }
+
+    #[test]
+    fn precondition_failure_is_not_masked_by_forwarding() {
+        use openraft::error::PreconditionFailed;
+        let error = ClientWriteError::PreconditionFailed(
+            PreconditionFailed::<TypeConfig>::LastLogIdMismatch {
+                expected: None,
+                actual: None,
+            },
+        );
+        assert!(matches!(
+            classify_write_error(&error),
+            WriteRetryDecision::Fail(_)
+        ));
+    }
 
     #[derive(Default)]
     struct RecordingGuard {

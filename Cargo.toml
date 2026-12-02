@@ -95,6 +95,7 @@ bcrypt = "0.19"
 # Consensus
 openraft = { version = "0.10", features = ["serde"] }
 rocksdb = "0.25"
+crc32fast = "1"
 
 # Caching
 moka = { version = "0.12", features = ["future", "sync"] }

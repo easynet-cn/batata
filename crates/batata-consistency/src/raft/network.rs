@@ -9,16 +9,19 @@ use std::time::Duration;
 use openraft::errors::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{RPCOption, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, AppendResult, SnapshotResponse, VoteRequest,
-    VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, TransferLeaderError,
+    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::{BasicNode, OptionalSend};
 use tonic::transport::{Channel, Endpoint};
 use tracing::{debug, error, warn};
 
 use batata_server_api::raft::{
-    AppendEntriesRequest as ProtoAppendEntriesRequest, Entry as ProtoEntry, LogId as ProtoLogId,
-    Vote as ProtoVote, VoteRequest as ProtoVoteRequest, raft_service_client::RaftServiceClient,
+    AppendEntriesRequest as ProtoAppendEntriesRequest,
+    AppendEntriesResponse as ProtoAppendEntriesResponse, Entry as ProtoEntry, LogId as ProtoLogId,
+    TransferLeaderError as ProtoTransferLeaderError,
+    TransferLeaderRequest as ProtoTransferLeaderRequest, Vote as ProtoVote,
+    VoteRequest as ProtoVoteRequest, raft_service_client::RaftServiceClient,
 };
 
 use super::types::{CommittedLeaderId, Entry, LogId, NodeId, Snapshot, TypeConfig, Vote};
@@ -125,6 +128,20 @@ impl openraft::network::RaftNetworkFactory<TypeConfig> for BatataRaftNetworkFact
 
     async fn new_client(&mut self, _target: NodeId, node: &BasicNode) -> Self::Network {
         RaftNetworkConnection::with_config(node.addr.clone(), self.network_config.clone())
+    }
+
+    // These overrides make the V2 role separation explicit. Every call builds
+    // a fresh connection handle with its own lazily-created tonic channel; no
+    // client is shared with replication. HTTP/2 multiplexes streams, but a
+    // stalled snapshot or heartbeat still cannot occupy a separate HTTP/1
+    // connection here. Keeping the hooks overridden also makes a future move
+    // to a shared channel pool a deliberate change instead of a silent one.
+    async fn new_heartbeat_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
+        self.new_client(target, node).await
+    }
+
+    async fn new_snapshot_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
+        self.new_client(target, node).await
     }
 }
 
@@ -341,27 +358,74 @@ fn serialize_entry_payload<T: serde::Serialize>(
         })
 }
 
-/// Convert the 0.9-shaped wire reply into the 0.10 `AppendResult`.
+/// Convert the wire reply into the native openraft `AppendResult`.
 ///
-/// `AppendEntriesResponse::into_append_result()` unwraps `prev_log_id` for a
-/// `Conflict`. A request replicating from the very beginning of the log has no
-/// `prev_log_id`, so a conflict reply in that position (only reachable from a
-/// malformed or mixed-version peer) must be reported as a transport failure
-/// instead of panicking the replication task. A homogeneous 0.10 follower
-/// cannot produce this combination: openraft's `ensure_log_consecutive()`
-/// accepts any request whose `prev_log_id` is `None`.
+/// openraft 0.10.2 removed the v1 `AppendEntriesResponse` enum from the core
+/// crate; a `RaftNetworkV2` transport uses `AppendResult`/`AppendError`
+/// directly, so no legacy compatibility crate is needed.
+///
+/// A conflict must name the request's `prev_log_id`. Replicating from the very
+/// beginning of the log has no `prev_log_id`, so a conflict reply in that
+/// position (only reachable from a malformed or mixed-version peer) is a
+/// transport failure instead of a fabricated conflict.
 fn append_result_from_wire(
-    wire_response: AppendEntriesResponse<TypeConfig>,
+    response: ProtoAppendEntriesResponse,
     prev_log_id: Option<LogId>,
     last_log_id: Option<LogId>,
 ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
-    if matches!(wire_response, AppendEntriesResponse::Conflict) && prev_log_id.is_none() {
+    if response.success {
+        // A peer may name the log it actually matched; otherwise the old
+        // `Success` variant meant the whole batch was acknowledged.
+        let matched =
+            RaftNetworkConnection::from_proto_log_id(response.match_log_id).or(last_log_id);
+        return Ok(Ok(matched));
+    }
+
+    if let Some(vote) = RaftNetworkConnection::from_proto_vote(response.higher_vote) {
+        return Ok(Err(AppendError::HigherVote(vote)));
+    }
+
+    let Some(prev) = prev_log_id else {
         warn!("Rejecting conflict reply without prev_log_id: inconsistent peer response");
         return Err(RPCError::Unreachable(Unreachable::new(
             &std::io::Error::other("conflict reply without prev_log_id"),
         )));
+    };
+
+    // The wire carries no conflict hint; the request's prev_log_id is the
+    // rejected probe, matching the old `into_append_result()` behavior.
+    Ok(Err(AppendError::Conflict {
+        log_id: prev,
+        hint: None,
+    }))
+}
+
+/// Decode a non-fatal transfer rejection into openraft's native error.
+///
+/// An unknown kind or a missing vote is a malformed peer reply: callers turn
+/// that into a transport error instead of silently accepting the transfer.
+fn transfer_error_from_wire(
+    error: ProtoTransferLeaderError,
+) -> Result<TransferLeaderError<TypeConfig>, String> {
+    match error.kind {
+        1 => {
+            let expected = RaftNetworkConnection::from_proto_vote(error.expected_vote)
+                .ok_or("VoteChanged reply is missing expected vote")?;
+            let actual = RaftNetworkConnection::from_proto_vote(error.actual_vote)
+                .ok_or("VoteChanged reply is missing actual vote")?;
+            Ok(TransferLeaderError::VoteChanged { expected, actual })
+        }
+        2 => Ok(TransferLeaderError::LogNotFlushed {
+            expected: RaftNetworkConnection::from_proto_log_id(error.expected_log_id),
+            actual: RaftNetworkConnection::from_proto_log_id(error.actual_log_id),
+        }),
+        other => Err(format!("unknown TransferLeaderError kind {other}")),
     }
-    Ok(wire_response.into_append_result(prev_log_id, last_log_id))
+}
+
+/// Map local snapshot cancellation to openraft's dedicated terminal error.
+fn snapshot_cancelled(closed: ReplicationClosed) -> StreamingError<TypeConfig> {
+    StreamingError::Closed(closed)
 }
 
 /// Derive the transport deadline for one request-response Raft RPC.
@@ -392,6 +456,20 @@ fn rpc_deadline(option: &RPCOption, fallback: Duration) -> Duration {
         .min(hard)
 }
 
+/// Resolve the snapshot chunk size for one transfer.
+///
+/// openraft passes its configured size through `RPCOption`. The transport
+/// still clamps it to half the gRPC message limit so metadata and framing can
+/// never push a chunk over the wire cap, even if an upstream default changes.
+fn snapshot_chunk_size(recommended: Option<usize>, fallback: usize, wire_limit: usize) -> usize {
+    let cap = (wire_limit / 2).max(1);
+    recommended
+        .filter(|size| *size > 0)
+        .unwrap_or(fallback)
+        .min(cap)
+        .max(1)
+}
+
 impl RaftNetworkConnection {
     /// Effective per-RPC deadline. The configured `rpc_timeout` is only a
     /// fallback/ceiling; the authority for an individual RPC is `RPCOption`.
@@ -400,6 +478,11 @@ impl RaftNetworkConnection {
     }
 }
 
+// `RaftNetworkV2::stream_append()` is intentionally left at openraft's
+// sequential adapter. The unary `append_entries()` below carries the full
+// `AppendResult` semantics, and pipelining is a throughput optimization that
+// needs its own bidi transport, FIFO correlation and cancellation tests. See
+// docs/deployment.md for the explicit non-goal rationale.
 impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
     type SnapshotData = super::snapshot_file::SnapshotFile;
 
@@ -454,20 +537,8 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
             })?
             .into_inner();
 
-        // Keep the 0.9-shaped wire enum, then convert to the AppendResult the
-        // openraft 0.10 leader handles.
-        let wire_response = if response.success {
-            AppendEntriesResponse::Success
-        } else if let Some(vote_proto) = response.higher_vote {
-            // Follower has seen a higher vote — leader must step down
-            let vote = Self::from_proto_vote(Some(vote_proto))
-                .unwrap_or_else(|| Vote::new(response.term, 0));
-            AppendEntriesResponse::HigherVote(vote)
-        } else {
-            // Conflict or unknown failure: probing again is the safe fallback.
-            AppendEntriesResponse::Conflict
-        };
-        append_result_from_wire(wire_response, prev_log_id, last_log_id)
+        // Translate the unchanged wire format into the native `AppendResult`.
+        append_result_from_wire(response, prev_log_id, last_log_id)
     }
 
     async fn full_snapshot(
@@ -475,14 +546,20 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
         vote: Vote,
         snapshot: Snapshot,
         cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
         use futures::stream;
         use tokio::io::{AsyncReadExt, BufReader};
         use tokio::select;
 
         // Read it up front: `client` below holds a mutable borrow of `self`.
-        let chunk_size = self.network_config.snapshot_chunk_size.max(1);
+        // The framework's hint is authoritative; the local value is only the
+        // fallback for callers that do not supply one.
+        let chunk_size = snapshot_chunk_size(
+            option.snapshot_chunk_size(),
+            self.network_config.snapshot_chunk_size,
+            self.network_config.max_message_size,
+        );
 
         // The membership must ride along: the receiving side calls
         // `save_membership(meta.last_membership)` after installing, so a
@@ -510,8 +587,14 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
         // each chunk out of it).
         let body = BufReader::with_capacity(chunk_size, snapshot.snapshot);
         let requests = stream::unfold(
-            (body, vec![0u8; chunk_size], 0u64, true),
-            move |(mut body, mut buf, mut offset, mut first)| {
+            (
+                body,
+                vec![0u8; chunk_size],
+                0u64,
+                true,
+                crc32fast::Hasher::new(),
+            ),
+            move |(mut body, mut buf, mut offset, mut first, mut hasher)| {
                 let meta = meta.clone();
                 async move {
                     if total_bytes == 0 {
@@ -526,8 +609,10 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
                                     data: Vec::new(),
                                     done: true,
                                     vote: Some(vote_proto),
+                                    body_size: Some(0),
+                                    crc32: Some(hasher.clone().finalize() as u64),
                                 },
-                                (body, buf, offset, first),
+                                (body, buf, offset, first, hasher),
                             ));
                         }
                         return None;
@@ -548,6 +633,7 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
                         return None;
                     }
 
+                    hasher.update(&buf[..filled]);
                     let done = offset + filled as u64 >= total_bytes;
                     let request = batata_server_api::raft::InstallSnapshotRequest {
                         term,
@@ -557,11 +643,15 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
                         data: buf[..filled].to_vec(),
                         done,
                         vote: Some(vote_proto),
+                        // Size is declared on every chunk; the checksum is only
+                        // known on the final one and is carried there.
+                        body_size: Some(total_bytes),
+                        crc32: done.then(|| hasher.clone().finalize() as u64),
                     };
                     first = false;
                     offset += filled as u64;
 
-                    Some((request, (body, buf, offset, first)))
+                    Some((request, (body, buf, offset, first, hasher)))
                 }
             },
         );
@@ -577,11 +667,13 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
                     }
                 }
             }
-            _ = cancel => {
+            closed = cancel => {
+                // Cancellation is a local, expected outcome: openraft uses it
+                // to stop a stale replication attempt. Reporting Unreachable
+                // instead triggers backoff and health-check noise against a
+                // peer that may be perfectly healthy.
                 warn!("Snapshot transfer cancelled");
-                return Err(StreamingError::Unreachable(Unreachable::new(
-                    &std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")
-                )));
+                return Err(snapshot_cancelled(closed));
             }
         };
 
@@ -600,6 +692,56 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
         })
     }
 
+    async fn pre_vote(
+        &mut self,
+        req: VoteRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let timeout = self.effective_timeout(&option);
+        let client = self
+            .ensure_client()
+            .await
+            .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
+
+        // Pre-Vote probes the peer's state; the openraft default grants it
+        // locally. Never forward an authorizing leader vote on this RPC.
+        let proto_req = ProtoVoteRequest {
+            term: req.vote.leader_id().term,
+            candidate_id: req.vote.leader_id().node_id,
+            last_log_id: Self::to_proto_log_id(req.last_log_id),
+            vote: Some(Self::to_proto_vote(&req.vote)),
+            leadership_transfer_from: None,
+        };
+
+        let response = tokio::time::timeout(timeout, client.pre_vote(proto_req))
+            .await
+            .map_err(|_| {
+                warn!("PreVote RPC timed out after {:?}", timeout);
+                RPCError::Unreachable(Unreachable::new(&std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "PreVote RPC timed out",
+                )))
+            })?
+            .map_err(|e| {
+                error!("PreVote RPC failed: {}", e);
+                RPCError::Unreachable(Unreachable::new(&e))
+            })?
+            .into_inner();
+
+        Ok(VoteResponse {
+            // A missing vote from the peer is a protocol error; using our own
+            // would let a peer that never responded grant a pre-vote.
+            vote: Self::from_proto_vote(response.vote).ok_or_else(|| {
+                RPCError::Unreachable(Unreachable::new(&std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "PreVote response is missing vote",
+                )))
+            })?,
+            vote_granted: response.vote_granted,
+            last_log_id: Self::from_proto_log_id(response.last_log_id),
+        })
+    }
+
     async fn vote(
         &mut self,
         req: VoteRequest<TypeConfig>,
@@ -611,11 +753,18 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
             .await
             .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
 
+        // `leadership_transfer_from` authorizes the successor to campaign
+        // under the serving leader's lease. Dropping it makes 0.10's native
+        // transfer indistinguishable from a disruptive ordinary election.
         let proto_req = ProtoVoteRequest {
             term: req.vote.leader_id().term,
             candidate_id: req.vote.leader_id().node_id,
             last_log_id: Self::to_proto_log_id(req.last_log_id),
             vote: Some(Self::to_proto_vote(&req.vote)),
+            leadership_transfer_from: req
+                .leadership_transfer_from
+                .as_ref()
+                .map(Self::to_proto_vote),
         };
 
         let response = tokio::time::timeout(timeout, client.vote(proto_req))
@@ -638,6 +787,57 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
             vote_granted: response.vote_granted,
             last_log_id: Self::from_proto_log_id(response.last_log_id),
         })
+    }
+
+    async fn transfer_leader(
+        &mut self,
+        req: TransferLeaderRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let timeout = self.effective_timeout(&option);
+        let client = self
+            .ensure_client()
+            .await
+            .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
+
+        let proto_req = ProtoTransferLeaderRequest {
+            from_leader: Some(Self::to_proto_vote(req.from_leader())),
+            to_node_id: *req.to_node_id(),
+            last_log_id: Self::to_proto_log_id(req.last_log_id().cloned()),
+        };
+
+        let response = tokio::time::timeout(timeout, client.transfer_leader(proto_req))
+            .await
+            .map_err(|_| {
+                warn!("TransferLeader RPC timed out after {:?}", timeout);
+                RPCError::Unreachable(Unreachable::new(&std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "TransferLeader RPC timed out",
+                )))
+            })?
+            .map_err(|e| {
+                error!("TransferLeader RPC failed: {}", e);
+                RPCError::Unreachable(Unreachable::new(&e))
+            })?
+            .into_inner();
+
+        if response.accepted {
+            return Ok(Ok(()));
+        }
+
+        let rejection = response.error.ok_or_else(|| {
+            RPCError::Unreachable(Unreachable::new(&std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "TransferLeader reply rejected without an error",
+            )))
+        })?;
+        let rejection = transfer_error_from_wire(rejection).map_err(|e| {
+            RPCError::Unreachable(Unreachable::new(&std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                e,
+            )))
+        })?;
+        Ok(Err(rejection))
     }
 }
 
@@ -725,11 +925,34 @@ mod tests {
         LogId::new(CommittedLeaderId { term, node_id: 1 }, index)
     }
 
-    /// Guard test: `into_append_result()` unwraps `prev_log_id` for a conflict.
-    /// Removing the guard in `append_result_from_wire()` must make this panic.
+    fn proto_log_id(log_id: LogId) -> ProtoLogId {
+        ProtoLogId {
+            term: log_id.leader_id.term,
+            index: log_id.index,
+            leader_id: log_id.leader_id.node_id,
+        }
+    }
+
+    fn proto_ack(
+        success: bool,
+        match_log_id: Option<ProtoLogId>,
+        higher_vote: Option<ProtoVote>,
+    ) -> ProtoAppendEntriesResponse {
+        ProtoAppendEntriesResponse {
+            term: 0,
+            success,
+            match_log_id,
+            conflict: None,
+            higher_vote,
+        }
+    }
+
+    /// Guard test: a conflict without `prev_log_id` cannot be represented as
+    /// an `AppendError::Conflict`. Removing the guard in
+    /// `append_result_from_wire()` must make this return a fabricated conflict.
     #[test]
     fn conflict_without_prev_log_id_is_a_transport_error() {
-        let err = append_result_from_wire(AppendEntriesResponse::Conflict, None, None).unwrap_err();
+        let err = append_result_from_wire(proto_ack(false, None, None), None, None).unwrap_err();
         assert!(
             matches!(err, RPCError::Unreachable(_)),
             "expected a retriable transport error, got {err:?}"
@@ -739,14 +962,11 @@ mod tests {
     #[test]
     fn conflict_with_prev_log_id_returns_the_conflict() {
         let prev = log_id(2, 7);
-        let result = append_result_from_wire(
-            AppendEntriesResponse::Conflict,
-            Some(prev),
-            Some(log_id(2, 9)),
-        )
-        .unwrap();
+        let result =
+            append_result_from_wire(proto_ack(false, None, None), Some(prev), Some(log_id(2, 9)))
+                .unwrap();
         match result {
-            Err(openraft::raft::AppendError::Conflict { log_id, hint }) => {
+            Err(AppendError::Conflict { log_id, hint }) => {
                 assert_eq!(log_id, prev);
                 assert!(hint.is_none(), "the wire carries no conflict hint");
             }
@@ -757,12 +977,9 @@ mod tests {
     #[test]
     fn success_acknowledges_the_last_log_id() {
         let last = log_id(2, 9);
-        let result = append_result_from_wire(
-            AppendEntriesResponse::Success,
-            Some(log_id(2, 7)),
-            Some(last),
-        )
-        .unwrap();
+        let result =
+            append_result_from_wire(proto_ack(true, None, None), Some(log_id(2, 7)), Some(last))
+                .unwrap();
         assert_eq!(result.unwrap(), Some(last));
     }
 
@@ -770,7 +987,7 @@ mod tests {
     fn partial_success_acknowledges_the_matching_log_id() {
         let matched = log_id(2, 8);
         let result = append_result_from_wire(
-            AppendEntriesResponse::PartialSuccess(Some(matched)),
+            proto_ack(true, Some(proto_log_id(matched)), None),
             Some(log_id(2, 7)),
             Some(log_id(2, 9)),
         )
@@ -781,12 +998,148 @@ mod tests {
     #[test]
     fn higher_vote_is_preserved() {
         let vote = Vote::new(3, 42);
-        let result =
-            append_result_from_wire(AppendEntriesResponse::HigherVote(vote), None, None).unwrap();
+        let result = append_result_from_wire(
+            proto_ack(
+                false,
+                None,
+                Some(RaftNetworkConnection::to_proto_vote(&vote)),
+            ),
+            None,
+            None,
+        )
+        .unwrap();
         match result {
-            Err(openraft::raft::AppendError::HigherVote(v)) => assert_eq!(v, vote),
+            Err(AppendError::HigherVote(v)) => assert_eq!(v, vote),
             other => panic!("expected HigherVote, got {other:?}"),
         }
+    }
+
+    /// Source guard: openraft supplies local defaults for both methods. If an
+    /// edit removes either override, the cluster silently degrades (every
+    /// pre-vote granted, every transfer target unreachable) while compiling.
+    #[test]
+    fn v2_pre_vote_and_transfer_leader_are_forwarded_not_defaulted() {
+        let src = include_str!("network.rs");
+        assert!(
+            src.contains("async fn pre_vote("),
+            "RaftNetworkV2::pre_vote must be overridden"
+        );
+        assert!(
+            src.contains("async fn transfer_leader("),
+            "RaftNetworkV2::transfer_leader must be overridden"
+        );
+        assert!(
+            src.contains("client.pre_vote(proto_req)"),
+            "pre_vote must reach the remote Raft instance"
+        );
+        assert!(
+            src.contains("client.transfer_leader(proto_req)"),
+            "transfer_leader must reach the remote Raft instance"
+        );
+    }
+
+    /// The sender updates one hasher across chunks and finalizes only on the
+    /// last one; this property is what makes the receiver's checksum check
+    /// meaningful without buffering the whole snapshot in memory.
+    #[test]
+    fn snapshot_crc_is_incremental_across_chunks() {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(b"hello");
+        hasher.update(b" world");
+        assert_eq!(hasher.finalize(), crc32fast::hash(b"hello world"));
+    }
+
+    /// Guard: the sender must declare size and checksum. Without either, the
+    /// receiving side cannot distinguish a truncated stream from a valid one.
+    #[test]
+    fn snapshot_sender_declares_size_and_checksum() {
+        let src = include_str!("network.rs");
+        assert!(
+            src.contains("body_size: Some(total_bytes)"),
+            "each snapshot chunk must declare the total body size"
+        );
+        assert!(
+            src.contains("crc32: done.then"),
+            "the final snapshot chunk must carry the checksum"
+        );
+    }
+
+    #[test]
+    fn cancelled_snapshot_is_not_reported_as_unreachable() {
+        let error = snapshot_cancelled(ReplicationClosed::new("cancelled"));
+        assert!(
+            matches!(error, StreamingError::Closed(_)),
+            "cancellation is terminal, not a transport failure: {error:?}"
+        );
+        assert!(!matches!(error, StreamingError::Unreachable(_)));
+    }
+
+    /// Guard: the select branch must consume the `ReplicationClosed` future's
+    /// output. Dropping it and returning `Unreachable` compiles cleanly but
+    /// makes every cancelled transfer look like a broken peer.
+    #[test]
+    fn snapshot_cancel_branch_uses_the_dedicated_error() {
+        let src = include_str!("network.rs");
+        assert!(
+            src.contains("closed = cancel =>"),
+            "cancellation must capture the ReplicationClosed value"
+        );
+        assert!(
+            src.contains("Err(snapshot_cancelled(closed))"),
+            "cancellation must map to StreamingError::Closed"
+        );
+    }
+
+    #[test]
+    fn transfer_rejection_vote_changed_round_trips() {
+        let error = TransferLeaderError::VoteChanged {
+            expected: Vote::new_committed(3, 1),
+            actual: Vote::new(4, 2),
+        };
+        let wire = crate::raft::grpc_service::transfer_error_to_proto(error.clone());
+        assert_eq!(wire.kind, 1);
+        let decoded = transfer_error_from_wire(wire).unwrap();
+        assert_eq!(decoded, error);
+    }
+
+    #[test]
+    fn transfer_rejection_log_not_flushed_round_trips() {
+        let error = TransferLeaderError::LogNotFlushed {
+            expected: Some(log_id(3, 12)),
+            actual: None,
+        };
+        let wire = crate::raft::grpc_service::transfer_error_to_proto(error.clone());
+        assert_eq!(wire.kind, 2);
+        let decoded = transfer_error_from_wire(wire).unwrap();
+        assert_eq!(decoded, error);
+    }
+
+    /// Guard: an unknown rejection kind must not be treated as an accepted
+    /// transfer just because the peer answered successfully.
+    #[test]
+    fn transfer_rejection_rejects_unknown_kind() {
+        let wire = ProtoTransferLeaderError {
+            kind: 99,
+            expected_vote: None,
+            actual_vote: None,
+            expected_log_id: None,
+            actual_log_id: None,
+        };
+        assert!(transfer_error_from_wire(wire).is_err());
+    }
+
+    /// Guard: a VoteChanged rejection without votes cannot be reconstructed
+    /// and must become a transport error rather than a fabricated vote.
+    #[test]
+    fn transfer_rejection_requires_both_votes() {
+        let wire = ProtoTransferLeaderError {
+            kind: 1,
+            expected_vote: Some(RaftNetworkConnection::to_proto_vote(&Vote::new(3, 1))),
+            actual_vote: None,
+            expected_log_id: None,
+            actual_log_id: None,
+        };
+        assert!(transfer_error_from_wire(wire).is_err());
     }
 
     /// openraft 0.10.1 requires the transport to enforce `soft_ttl()`. Using
@@ -836,5 +1189,78 @@ mod tests {
             );
             assert!(deadline <= hard, "hard={hard:?}, deadline={deadline:?}");
         }
+    }
+
+    #[test]
+    fn snapshot_chunk_prefers_the_framework_hint() {
+        assert_eq!(snapshot_chunk_size(Some(4096), 8192, 1024 * 1024), 4096);
+    }
+
+    #[test]
+    fn snapshot_chunk_falls_back_without_a_hint() {
+        assert_eq!(snapshot_chunk_size(None, 8192, 1024 * 1024), 8192);
+    }
+
+    /// A hint from upstream or a bad fallback must still fit the wire. The
+    /// message limit reserves half its capacity for framing and metadata.
+    #[test]
+    fn snapshot_chunk_is_bounded_by_the_wire_limit() {
+        assert_eq!(snapshot_chunk_size(Some(100), 50, 64), 32);
+        assert_eq!(snapshot_chunk_size(None, 100, 1), 1);
+        assert_eq!(snapshot_chunk_size(Some(0), 16, 64), 16);
+    }
+
+    /// Guard: the sender must read openraft's per-transfer hint instead of
+    /// silently using its own configuration forever.
+    #[test]
+    fn full_snapshot_reads_the_rpc_option_chunk_size() {
+        let src = include_str!("network.rs");
+        assert!(
+            src.contains("option.snapshot_chunk_size()"),
+            "full_snapshot must consume RPCOption's snapshot chunk hint"
+        );
+    }
+
+    /// The V2 factory hooks must keep returning independent handles. Sharing
+    /// one channel between heartbeat, replication and snapshot would reintroduce
+    /// the head-of-line blocking that the dedicated hooks exist to avoid.
+    #[tokio::test]
+    async fn factory_creates_independent_clients_for_each_role() {
+        use openraft::network::RaftNetworkFactory;
+
+        let mut factory = BatataRaftNetworkFactory::new();
+        let node = BasicNode {
+            addr: "127.0.0.1:7848".to_string(),
+        };
+        let replication = factory.new_client(1, &node).await;
+        let heartbeat = factory.new_heartbeat_client(1, &node).await;
+        let snapshot = factory.new_snapshot_client(1, &node).await;
+
+        for connection in [&replication, &heartbeat, &snapshot] {
+            assert_eq!(connection.addr, node.addr);
+            assert!(
+                connection.client.is_none(),
+                "a fresh role client must not reuse a channel"
+            );
+            assert!(
+                connection.snapshot_client.is_none(),
+                "a fresh role client must not reuse a snapshot channel"
+            );
+        }
+    }
+
+    /// Guard: make role separation explicit so a later shared-pool change has
+    /// to edit these overrides rather than happening silently via the default.
+    #[test]
+    fn v2_factory_overrides_dedicated_clients() {
+        let src = include_str!("network.rs");
+        assert!(
+            src.contains("async fn new_heartbeat_client("),
+            "heartbeat client creation must be explicit"
+        );
+        assert!(
+            src.contains("async fn new_snapshot_client("),
+            "snapshot client creation must be explicit"
+        );
     }
 }

@@ -97,6 +97,11 @@ message VoteRequest {
     LogId last_log_id = 3;
     // Candidate's vote
     Vote vote = 4;
+    // Vote of the leader authorizing a leadership transfer. openraft 0.10
+    // replaced the old boolean flag with the leader's vote so a delayed
+    // transfer cannot elect a successor under a newer leader's lease.
+    // Pre-Vote ignores this field.
+    Vote leadership_transfer_from = 5;
 }
 
 // RequestVote RPC response
@@ -109,6 +114,33 @@ message VoteResponse {
     Vote vote = 3;
     // The last log id of this node
     LogId last_log_id = 4;
+}
+
+// Leadership transfer RPC request (openraft 0.10 TransferLeaderRequest)
+message TransferLeaderRequest {
+    // Vote of the leader transferring leadership
+    Vote from_leader = 1;
+    // Assigned next leader
+    uint64 to_node_id = 2;
+    // Last log id the successor must have flushed
+    LogId last_log_id = 3;
+}
+
+// Non-fatal rejection from the designated successor.
+message TransferLeaderError {
+    // 1 = VoteChanged, 2 = LogNotFlushed
+    uint32 kind = 1;
+    Vote expected_vote = 2;
+    Vote actual_vote = 3;
+    LogId expected_log_id = 4;
+    LogId actual_log_id = 5;
+}
+
+// Leadership transfer RPC response
+message TransferLeaderResponse {
+    bool accepted = 1;
+    // Present only when accepted is false
+    TransferLeaderError error = 2;
 }
 
 // InstallSnapshot RPC request
@@ -127,6 +159,12 @@ message InstallSnapshotRequest {
     bool done = 6;
     // Leader's vote
     Vote vote = 7;
+    // Declared size of the whole snapshot body and the CRC32 over its bytes.
+    // The checksum is sent on the final chunk, when the sender has seen all
+    // bytes. Presence is explicit: a missing declaration is a protocol error,
+    // while an empty snapshot legitimately declares size 0 / checksum 0.
+    optional uint64 body_size = 8;
+    optional uint64 crc32 = 9;
 }
 
 // InstallSnapshot RPC response
@@ -137,13 +175,26 @@ message InstallSnapshotResponse {
     Vote vote = 2;
 }
 
-// Raft service for inter-node communication
+// Raft service for inter-node communication.
+//
+// Lockstep protocol: PreVote, TransferLeader, Vote.leadership_transfer_from and
+// the snapshot integrity fields are required 0.10 V2 behavior. A peer that
+// does not implement them must fail; there is no runtime fallback to silent
+// defaults that would disable term protection or accept a truncated snapshot.
 service RaftService {
     // Append entries (log replication and heartbeat)
     rpc AppendEntries(AppendEntriesRequest) returns (AppendEntriesResponse);
 
     // Request vote (leader election)
     rpc Vote(VoteRequest) returns (VoteResponse);
+
+    // Pre-Vote: probe quorum support without raising the candidate's term.
+    // openraft's default network implementation grants every pre-vote, which
+    // silently disables the term protection this phase exists to provide.
+    rpc PreVote(VoteRequest) returns (VoteResponse);
+
+    // Deliver a native leadership-transfer request to the successor.
+    rpc TransferLeader(TransferLeaderRequest) returns (TransferLeaderResponse);
 
     // Install snapshot (state transfer)
     rpc InstallSnapshot(stream InstallSnapshotRequest) returns (InstallSnapshotResponse);
@@ -183,8 +234,12 @@ service RaftManagementService {
     // Get cluster metrics
     rpc GetMetrics(GetMetricsRequest) returns (GetMetricsResponse);
 
-    // Trigger leader election (for leader transfer)
+    // Trigger leader election (leaderless recovery only)
     rpc TriggerElection(TriggerElectionRequest) returns (TriggerElectionResponse);
+
+    // Ask the serving leader to hand over leadership. Followers forward to
+    // the leader; this is the openraft 0.10 Trigger::transfer_leader() path.
+    rpc TransferLeaderCommand(TransferLeaderCommandRequest) returns (TransferLeaderCommandResponse);
 }
 
 message AddLearnerRequest {
@@ -226,6 +281,16 @@ message TriggerElectionRequest {
 }
 
 message TriggerElectionResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+message TransferLeaderCommandRequest {
+    // Node id of the assigned successor
+    uint64 to_node_id = 1;
+}
+
+message TransferLeaderCommandResponse {
     bool success = 1;
     string message = 2;
 }
