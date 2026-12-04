@@ -267,7 +267,7 @@ fn vote_request_from_proto(
 /// resets the lease on the other voters, so a receiver can need one convergence
 /// term before the new leader's heartbeat arrives. Anything later is a real
 /// steady-state election and must still block the health gate.
-fn transfer_election_terms(from_leader: &Vote) -> (u64, u64) {
+pub(super) fn transfer_election_terms(from_leader: &Vote) -> (u64, u64) {
     let successor = from_leader.leader_id().term.saturating_add(1);
     (successor, successor.saturating_add(1))
 }

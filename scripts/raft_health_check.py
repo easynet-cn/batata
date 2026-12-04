@@ -157,6 +157,13 @@ def self_test() -> int:
             0,
         ),
         (
+            # Only raft_event is classified here; node_id is irrelevant.
+            "election diagnostic context is not a Raft anomaly",
+            clean_matrix + "WARN raft_event=election_diagnostics\n",
+            clean_nodes,
+            0,
+        ),
+        (
             "standalone-only run needs no telemetry",
             standalone_matrix,
             "no telemetry here\n",

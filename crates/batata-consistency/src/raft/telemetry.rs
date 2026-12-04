@@ -121,6 +121,22 @@ pub fn pending_transfer_term(node_id: u64, now_ms: u64, observed_term: u64) -> O
         .map(|entry| entry.term)
 }
 
+/// All live transfer terms registered for this node, for diagnostic logs only.
+///
+/// The health gate still matches one term at a time through
+/// [`pending_transfer_term`]; exposing the full pending set makes a
+/// misclassified campaign explainable without weakening that match.
+pub fn pending_transfer_terms(node_id: u64) -> Vec<u64> {
+    let mut pending = expected_transfers();
+    let now_ms = monotonic_ms();
+    pending.retain(|entry| entry.expires_at_ms > now_ms);
+    pending
+        .iter()
+        .filter(|entry| entry.node_id == node_id)
+        .map(|entry| entry.term)
+        .collect()
+}
+
 /// Consume one marker after its election has been observed. A second election
 /// from the same transfer then stays an anomaly.
 pub fn clear_transfer_election(node_id: u64, term: u64) {
@@ -923,6 +939,20 @@ mod tests {
         // Calling with a future clock prunes the entry; no sleeping needed.
         assert_eq!(pending_transfer_term(9101, now + 11, 42), None);
         clear_transfer_election(9101, 42);
+    }
+
+    #[test]
+    fn pending_transfer_terms_lists_only_live_terms_for_node() {
+        expect_transfer_election(9104, 44, Duration::from_millis(10));
+        expect_transfer_election(9104, 45, Duration::from_millis(10));
+        expect_transfer_election(9105, 46, Duration::from_millis(10));
+        let mut terms = pending_transfer_terms(9104);
+        terms.sort_unstable();
+        assert_eq!(terms, vec![44, 45]);
+        assert!(pending_transfer_terms(9106).is_empty());
+        clear_transfer_election(9104, 44);
+        clear_transfer_election(9104, 45);
+        clear_transfer_election(9105, 46);
     }
 
     /// A transfer resets the lease on every receiver. The successor's campaign

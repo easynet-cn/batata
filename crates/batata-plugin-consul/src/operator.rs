@@ -989,16 +989,37 @@ async fn ensure_leader_elected(
 }
 
 /// Pick the best follower node for leader transfer.
-/// Prefers the first healthy voter that is not the current leader.
+/// Prefers the first healthy voter that is neither the receiving node nor the
+/// current leader. The old implementation only excluded `local_addr`, so a
+/// transfer request landing on a follower could choose the serving leader
+/// itself; openraft then waited for a handover that never happened and the
+/// old leader re-campaigned after its transfer timeout.
 fn pick_transfer_target(
     members: &[batata_common::ExtendedMemberInfo],
     raft_node: &batata_consistency::RaftNode,
 ) -> Option<String> {
+    let metrics = raft_node.metrics();
+    let membership = metrics.membership_config.membership();
+    let leader_addr = raft_node
+        .leader_id()
+        .and_then(|id| membership.get_node(&id))
+        .map(|node| node.addr.clone());
+    select_transfer_target(members, raft_node.addr(), leader_addr.as_deref())
+}
+
+fn select_transfer_target(
+    members: &[batata_common::ExtendedMemberInfo],
+    local_addr: &str,
+    leader_addr: Option<&str>,
+) -> Option<String> {
     use batata_common::MemberState;
-    let local_addr = raft_node.addr();
     members
         .iter()
-        .find(|m| m.address != local_addr && m.state == MemberState::Up)
+        .find(|m| {
+            m.state == MemberState::Up
+                && m.address != local_addr
+                && !leader_addr.is_some_and(|addr| raft_addr_matches_target(addr, &m.address))
+        })
         .map(|m| m.address.clone())
 }
 
@@ -1338,6 +1359,39 @@ mod tests {
             super::http_addr_from_raft_addr("bad-address"),
             None,
             "a malformed address must not resolve to a transfer target"
+        );
+    }
+
+    #[test]
+    fn transfer_target_never_selects_the_serving_leader() {
+        let member = |address: &str| ExtendedMemberInfo {
+            ip: "127.0.0.1".to_string(),
+            port: 8848,
+            address: address.to_string(),
+            state: MemberState::Up,
+            extend_info: Default::default(),
+        };
+        let members = vec![
+            member("127.0.0.1:8848"), // serving leader (raft addr 7848)
+            member("127.0.0.1:8858"),
+            member("127.0.0.1:8868"),
+        ];
+
+        // Request landed on a follower: the old code picked node1 (the leader)
+        // and openraft waited four seconds for a handover that never started.
+        assert_eq!(
+            super::select_transfer_target(&members, "127.0.0.1:8858", Some("127.0.0.1:7848")),
+            Some("127.0.0.1:8868".to_string())
+        );
+        // Request landed on the leader: still skip it and pick a follower.
+        assert_eq!(
+            super::select_transfer_target(&members, "127.0.0.1:8848", Some("127.0.0.1:7848")),
+            Some("127.0.0.1:8858".to_string())
+        );
+        // No leader known: only the receiving node is excluded.
+        assert_eq!(
+            super::select_transfer_target(&members, "127.0.0.1:8848", None),
+            Some("127.0.0.1:8858".to_string())
         );
     }
 

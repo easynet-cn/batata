@@ -37,8 +37,9 @@ use super::network::BatataRaftNetworkFactory;
 use super::request::{RaftRequest, RaftResponse};
 use super::state_machine::RocksStateMachine;
 use super::telemetry::{
-    RaftHealthEvent, RaftHealthSnapshot, RaftHealthTracker, emit_event, record_apply_wait,
-    record_client_write, record_forward, record_health, record_leaderless_give_up,
+    RaftHealthEvent, RaftHealthSnapshot, RaftHealthTracker, emit_event, pending_transfer_terms,
+    record_apply_wait, record_client_write, record_forward, record_health,
+    record_leaderless_give_up,
 };
 use super::types::{NodeId, Raft, RaftMetrics, StoredMembership, TypeConfig};
 use crate::RaftPluginHandler;
@@ -103,6 +104,20 @@ fn discover_leader(
             None => LeaderDiscovery::GiveUp,
         },
     }
+}
+
+/// Terms a leader-local transfer may legitimately elect in.
+///
+/// The successor campaigns in `current_term + 1`; openraft also resets the
+/// other voters' leases, so one bounded convergence term is permitted. This
+/// shares the exact derivation used by the network transfer RPC.
+fn transfer_expectation_terms(metrics: &RaftMetrics) -> Vec<u64> {
+    let Some(leader_id) = metrics.current_leader else {
+        return Vec::new();
+    };
+    let from_leader = openraft::Vote::new(metrics.current_term, leader_id);
+    let (successor, convergence) = super::grpc_service::transfer_election_terms(&from_leader);
+    vec![successor, convergence]
 }
 
 enum LocalWriteFailure {
@@ -1060,12 +1075,23 @@ impl RaftNode {
         use batata_server_api::raft::raft_management_service_client::RaftManagementServiceClient;
 
         if self.is_leader() {
-            return self
-                .raft
-                .trigger()
-                .transfer_leader(to)
-                .await
-                .map_err(|e| format!("Failed to transfer leadership to {to}: {e}"));
+            // The leader-local path used to skip the transfer marker that the
+            // network RPC path registers. A handover that times out makes
+            // openraft step the old leader down and re-campaign; without the
+            // marker that legitimate convergence election is misclassified as
+            // a steady-state health anomaly.
+            let metrics = self.metrics();
+            let result = self.raft.trigger().transfer_leader(to).await;
+            if result.is_ok() {
+                for term in transfer_expectation_terms(&metrics) {
+                    super::telemetry::expect_transfer_election(
+                        self.node_id(),
+                        term,
+                        super::telemetry::TRANSFER_ELECTION_WINDOW,
+                    );
+                }
+            }
+            return result.map_err(|e| format!("Failed to transfer leadership to {to}: {e}"));
         }
 
         let Some(leader_addr) = self.leader_addr() else {
@@ -1156,6 +1182,10 @@ impl RaftNode {
                 "Raft health telemetry started (metrics watch)"
             );
             let mut tracker = RaftHealthTracker::default();
+            let mut previous_snapshot: Option<RaftHealthSnapshot> = None;
+            let mut first_observation_ms: Option<u64> = None;
+            let mut seen_leader = false;
+            let mut last_leader_change_ms: Option<u64> = None;
             loop {
                 if weak.upgrade().is_none() {
                     debug!("Raft health telemetry exiting (RaftNode dropped)");
@@ -1166,24 +1196,67 @@ impl RaftNode {
                 // Same clock as `expect_transfer_election()`, so a vote that
                 // authorized a handover is matched only in its own short window.
                 let now_ms = super::telemetry::monotonic_ms();
+                let first_ms = *first_observation_ms.get_or_insert(now_ms);
                 let expected_transfer =
                     super::telemetry::pending_transfer_term(node_id, now_ms, snapshot.term);
-                for event in tracker.observe_with_expected(snapshot, now_ms, expected_transfer) {
+                let events = tracker.observe_with_expected(snapshot, now_ms, expected_transfer);
+                let steady_state_anomaly = events.iter().any(|event| {
+                    matches!(
+                        event,
+                        RaftHealthEvent::ElectionStarted {
+                            steady_state: true,
+                            intentional_transfer: false,
+                            ..
+                        }
+                    )
+                });
+                for event in &events {
                     if let RaftHealthEvent::ElectionStarted {
                         term,
                         intentional_transfer: true,
                         ..
-                    } = &event
+                    } = event
                     {
                         super::telemetry::clear_transfer_election(node_id, *term);
                     }
-                    emit_event(node_id, &event);
+                    emit_event(node_id, event);
                 }
+                if steady_state_anomaly {
+                    // This is captured at WARN so `scan_logs()` preserves it in
+                    // matrix.log, where the health gate already records the
+                    // anomaly. `election_diagnostics` is deliberately not one
+                    // of the four anomaly event names.
+                    warn!(
+                        target: super::telemetry::HEALTH_LOG_TARGET,
+                        raft_event = "election_diagnostics",
+                        node_id = node_id,
+                        term_before = previous_snapshot.map(|s| s.term).unwrap_or(0),
+                        term_after = snapshot.term,
+                        role_before = previous_snapshot
+                            .map(|s| s.role.as_str())
+                            .unwrap_or("unknown"),
+                        role_after = snapshot.role.as_str(),
+                        leader_id_before = ?previous_snapshot.and_then(|s| s.leader_id),
+                        leader_id_after = ?snapshot.leader_id,
+                        seen_leader_before = seen_leader,
+                        since_first_observation_ms = now_ms.saturating_sub(first_ms),
+                        since_last_leader_change_ms = ?last_leader_change_ms
+                            .map(|ms| now_ms.saturating_sub(ms)),
+                        expected_transfer_term = ?expected_transfer,
+                        pending_transfer_terms = ?pending_transfer_terms(node_id),
+                        "steady-state election diagnostic context"
+                    );
+                }
+                if previous_snapshot.and_then(|s| s.leader_id) != snapshot.leader_id {
+                    last_leader_change_ms = Some(now_ms);
+                }
+                seen_leader |= snapshot.leader_id.is_some();
                 record_health(
                     &snapshot,
                     tracker.steady_state_elections,
                     tracker.intentional_transfer_elections,
                 );
+                previous_snapshot = Some(snapshot);
                 if metrics_rx.changed().await.is_err() {
                     debug!("Raft health telemetry exiting (metrics channel closed)");
                     break;
@@ -1508,6 +1581,16 @@ mod tests {
     use async_trait::async_trait;
 
     use crate::raft::write_guard::{RaftWriteGuard, new_shared_write_guard};
+
+    #[test]
+    fn leader_local_transfer_expectation_covers_convergence_terms() {
+        let mut metrics = RaftMetrics::new_initial(1u64);
+        metrics.current_term = 351;
+        metrics.current_leader = Some(1);
+        assert_eq!(transfer_expectation_terms(&metrics), vec![352, 353]);
+        metrics.current_leader = None;
+        assert!(transfer_expectation_terms(&metrics).is_empty());
+    }
 
     /// Guard: openraft 0.10's discarded-entry error must never be classified
     /// as a safe forward, even though it carries a `ForwardToLeader` payload.
