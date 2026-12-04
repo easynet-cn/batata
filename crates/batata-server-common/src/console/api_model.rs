@@ -181,6 +181,9 @@ pub struct ConfigHistoryDetailInfo {
     pub gray_name: String,
     /// Extended information about the change.
     pub ext_info: String,
+    /// Optional publish operation message (Nacos 3.3.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_message: Option<String>,
 }
 
 impl From<batata_persistence::ConfigHistoryStorageData> for ConfigHistoryDetailInfo {
@@ -209,7 +212,13 @@ impl From<batata_persistence::ConfigHistoryStorageData> for ConfigHistoryDetailI
             content: value.content,
             encrypted_data_key: value.encrypted_data_key,
             gray_name: value.gray_name,
-            ext_info: value.ext_info,
+            ext_info: value.ext_info.clone(),
+            change_message: serde_json::from_str::<serde_json::Value>(&value.ext_info)
+                .ok()
+                .and_then(|json| {
+                    json.get("change_message")
+                        .and_then(|message| message.as_str().map(str::to_string))
+                }),
         }
     }
 }

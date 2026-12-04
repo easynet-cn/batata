@@ -642,6 +642,38 @@ async fn test_config_publish() {
 }
 
 #[tokio::test]
+async fn test_config_publish_with_change_message() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v3/admin/cs/config"))
+        .and(body_string_contains("changeMessage=fix"))
+        .respond_with(api_ok(&true))
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server).await;
+    let result = client
+        .config_publish_with_change_message(
+            "app.yml",
+            "DEFAULT_GROUP",
+            "",
+            "key: value",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "yaml",
+            "",
+            "",
+            Some("fix auth"),
+        )
+        .await
+        .unwrap();
+    assert!(result);
+}
+
+#[tokio::test]
 async fn test_config_update_metadata() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))

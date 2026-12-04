@@ -107,6 +107,8 @@ impl McpServerRegistry {
             description: registration.description,
             namespace: registration.namespace.clone(),
             version: registration.version,
+            status: Some("active".to_string()),
+            front_protocol: Some(registration.server_type.as_front_protocol().to_string()),
             endpoint: registration.endpoint,
             server_type: registration.server_type,
             transport: registration.transport,

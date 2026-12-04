@@ -17,6 +17,9 @@ pub struct NamingEvent {
     pub instances: Vec<Instance>,
     /// Diff between old and new instances (None on first subscription)
     pub diff: Option<InstancesDiff>,
+    /// Whether the event was produced by a server push rather than an initial
+    /// subscription snapshot. Mirrors Nacos 3.3.1 `NamingEvent.isFromPush()`.
+    pub from_push: bool,
 }
 
 /// Trait for receiving naming service change events.
@@ -86,6 +89,7 @@ mod tests {
 
         let listener = FnEventListener::new(move |event: NamingEvent| {
             assert_eq!(event.service_name, "my-service");
+            assert!(event.from_push, "server pushes must be marked as such");
             called_clone.store(true, Ordering::SeqCst);
         });
 
@@ -95,6 +99,7 @@ mod tests {
             clusters: String::new(),
             instances: vec![],
             diff: None,
+            from_push: true,
         });
 
         assert!(called.load(Ordering::SeqCst));

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use dashmap::DashMap;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::http::BatataHttpClient;
@@ -92,6 +92,57 @@ pub struct McpToolSpec {
     pub input_schema: serde_json::Value,
 }
 
+/// A2A 1.0 scope list wrapper (`StringList` upstream).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StringList {
+    /// Ordered scope strings.
+    #[serde(default)]
+    pub list: Vec<String>,
+}
+
+/// A2A 1.0 security requirement. Legacy flat maps are accepted on input and
+/// converted to the canonical `schemes` shape.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityRequirement {
+    /// Scheme name to required scopes.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub schemes: HashMap<String, StringList>,
+}
+
+impl SecurityRequirement {
+    fn from_legacy(legacy: &HashMap<String, Vec<String>>) -> Self {
+        Self {
+            schemes: legacy
+                .iter()
+                .map(|(scheme, list)| (scheme.clone(), StringList { list: list.clone() }))
+                .collect(),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SecurityRequirement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Standard {
+                schemes: HashMap<String, StringList>,
+            },
+            Legacy(HashMap<String, Vec<String>>),
+        }
+
+        match Wire::deserialize(deserializer)? {
+            Wire::Standard { schemes } => Ok(Self { schemes }),
+            Wire::Legacy(legacy) => Ok(Self::from_legacy(&legacy)),
+        }
+    }
+}
+
 /// Agent Card information (A2A)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -123,16 +174,12 @@ pub struct AgentCardInfo {
     /// object, so its contents are kept as JSON values.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub security_schemes: HashMap<String, serde_json::Value>,
-    /// Legacy A2A 0.2 security requirements (kept for older cards).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub security: Vec<HashMap<String, Vec<String>>>,
-    /// GA A2A 0.3 / Nacos 3.3.0 `securityRequirements` shape: each entry maps
-    /// a scheme name to its required scopes. The post-GA develop branch wraps
-    /// this in `SecurityRequirement { schemes: {..: StringList { list } } }`,
-    /// which is a different wire contract and is deliberately not modelled
-    /// here while the declared alignment target is 3.3.0 GA.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub security_requirements: Vec<HashMap<String, Vec<String>>>,
+    /// Deprecated A2A 0.2 flat security requirements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<Vec<HashMap<String, Vec<String>>>>,
+    /// Canonical A2A 1.0 / Nacos 3.3.1 `SecurityRequirement` shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_requirements: Option<Vec<SecurityRequirement>>,
 }
 
 /// Agent capabilities
@@ -164,6 +211,15 @@ pub struct AgentSkill {
     #[serde(default)]
     /// Skill tags.
     pub tags: Vec<String>,
+    #[serde(default)]
+    /// Accepted input modes (`inputModes` upstream).
+    pub input_modes: Vec<String>,
+    #[serde(default)]
+    /// Produced output modes (`outputModes` upstream).
+    pub output_modes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// A2A 1.0 per-skill security requirements.
+    pub security_requirements: Option<Vec<SecurityRequirement>>,
 }
 
 /// MCP Server change event
@@ -478,6 +534,15 @@ pub struct ClientAgentCard {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Preferred transport.
     pub preferred_transport: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    /// Named A2A security schemes.
+    pub security_schemes: HashMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Deprecated A2A 0.2 flat security requirements.
+    pub security: Option<Vec<HashMap<String, Vec<String>>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Canonical A2A 1.0 security requirements.
+    pub security_requirements: Option<Vec<SecurityRequirement>>,
 }
 
 /// Capabilities sub-object for `ClientAgentCard`.
@@ -509,6 +574,15 @@ pub struct ClientAgentSkill {
     #[serde(default)]
     /// Skill tags.
     pub tags: Vec<String>,
+    #[serde(default)]
+    /// Accepted input modes (`inputModes` upstream).
+    pub input_modes: Vec<String>,
+    #[serde(default)]
+    /// Produced output modes (`outputModes` upstream).
+    pub output_modes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// A2A 1.0 per-skill security requirements.
+    pub security_requirements: Option<Vec<SecurityRequirement>>,
 }
 
 impl From<AgentCardInfo> for ClientAgentCard {
@@ -546,12 +620,18 @@ impl From<AgentCardInfo> for ClientAgentCard {
                     name: s.name,
                     description: s.description,
                     tags: s.tags,
+                    input_modes: s.input_modes,
+                    output_modes: s.output_modes,
+                    security_requirements: s.security_requirements,
                 })
                 .collect(),
             default_input_modes: vec!["application/json".to_string()],
             default_output_modes: vec!["application/json".to_string()],
             metadata: info.metadata,
             preferred_transport: None,
+            security_schemes: info.security_schemes,
+            security: info.security,
+            security_requirements: info.security_requirements,
         }
     }
 }
@@ -1806,31 +1886,47 @@ mod tests {
         assert_eq!(info.skills.len(), 1);
     }
 
-    /// GA `AgentCard.securityRequirements` is a list of scheme -> scopes maps,
-    /// not the post-GA `SecurityRequirement`/`StringList` wrapper. Pin both the
-    /// deserialization and the camelCase serialization here.
+    /// Nacos 3.3.1 canonical `securityRequirements` uses the A2A 1.0
+    /// `SecurityRequirement`/`StringList` wrapper. Pin deserialization and
+    /// camelCase serialization here; the legacy flat map remains readable.
     #[test]
-    fn test_agent_card_ga_security_wire_shape() {
+    fn test_agent_card_331_security_wire_shape() {
         let json = r#"{
             "agentName": "secure-agent",
             "securitySchemes": {"oauth": {"type": "oauth2"}},
             "security": [{"oauth": ["read"]}],
-            "securityRequirements": [{"oauth": ["read", "write"]}]
+            "securityRequirements": [{"schemes": {"oauth": {"list": ["read", "write"]}}}]
         }"#;
         let info: AgentCardInfo = serde_json::from_str(json).unwrap();
         assert_eq!(info.security_schemes.len(), 1);
-        assert_eq!(info.security[0]["oauth"], vec!["read"]);
+        assert_eq!(info.security.as_ref().unwrap()[0]["oauth"], vec!["read"]);
         assert_eq!(
-            info.security_requirements[0]["oauth"],
+            info.security_requirements.as_ref().unwrap()[0].schemes["oauth"].list,
             vec!["read", "write"]
         );
 
         let encoded = serde_json::to_string(&info).unwrap();
         assert!(encoded.contains("\"securityRequirements\""), "{encoded}");
         assert!(encoded.contains("\"securitySchemes\""), "{encoded}");
-        assert!(encoded.contains("\"security\""), "{encoded}");
-        // The develop-only wrapper must never appear on the GA wire.
-        assert!(!encoded.contains("\"schemes\""), "{encoded}");
+        assert!(encoded.contains("\"schemes\""), "{encoded}");
+        assert!(encoded.contains("\"list\""), "{encoded}");
+    }
+
+    /// Legacy flat requirements are converted on read, matching upstream's
+    /// compatibility boundary; the canonical wrapper is always emitted.
+    #[test]
+    fn test_agent_card_legacy_security_requirements_are_converted() {
+        let json = r#"{
+            "agentName": "legacy-agent",
+            "securityRequirements": [{"oauth": ["read"]}]
+        }"#;
+        let info: AgentCardInfo = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            info.security_requirements.as_ref().unwrap()[0].schemes["oauth"].list,
+            vec!["read"]
+        );
+        let encoded = serde_json::to_string(&info).unwrap();
+        assert!(encoded.contains("\"schemes\""), "{encoded}");
     }
 
     /// Empty security sections are omitted, matching the batata server DTO and
@@ -1966,11 +2062,16 @@ mod tests {
                 name: "skill1".to_string(),
                 description: "d".to_string(),
                 tags: vec!["t".to_string()],
+                input_modes: vec!["text".to_string()],
+                output_modes: vec!["text".to_string()],
+                security_requirements: Some(vec![SecurityRequirement {
+                    schemes: HashMap::from([("apiKey".to_string(), StringList { list: vec![] })]),
+                }]),
             }],
             metadata: HashMap::new(),
             security_schemes: HashMap::new(),
-            security: vec![],
-            security_requirements: vec![],
+            security: None,
+            security_requirements: None,
         };
         let card = ClientAgentCard::from(info);
         assert_eq!(card.name, "demo");
@@ -1978,6 +2079,9 @@ mod tests {
         assert_eq!(card.protocol_version, "a2a-0.3");
         assert!(card.capabilities.streaming);
         assert_eq!(card.skills.len(), 1);
+        assert_eq!(card.skills[0].input_modes, vec!["text".to_string()]);
+        assert_eq!(card.skills[0].output_modes, vec!["text".to_string()]);
+        assert!(card.skills[0].security_requirements.is_some());
         assert_eq!(card.default_input_modes.len(), 1);
 
         let encoded = serde_json::to_string(&card).unwrap();

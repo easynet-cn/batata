@@ -126,6 +126,9 @@ pub struct ConfigPublishParam {
     /// Encrypted data key (optional)
     #[serde(default)]
     pub encrypted_data_key: Option<String>,
+    /// Optional publish operation message (Nacos 3.3.1).
+    #[serde(default)]
+    pub change_message: Option<String>,
 }
 
 impl ConfigPublishParam {

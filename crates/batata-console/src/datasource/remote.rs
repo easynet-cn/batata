@@ -127,6 +127,7 @@ fn convert_config_history_detail_info(
         encrypted_data_key: v.encrypted_data_key,
         gray_name: v.gray_name,
         ext_info: v.ext_info,
+        change_message: v.change_message,
     }
 }
 
@@ -1290,6 +1291,7 @@ mod tests {
             encrypted_data_key: "k".into(),
             gray_name: "g".into(),
             ext_info: "{}".into(),
+            change_message: Some("fix auth".into()),
         };
         let dst = convert_config_history_detail_info(src.clone());
         assert_eq!(dst.config_history_basic_info.src_user, "root");
@@ -1297,6 +1299,7 @@ mod tests {
         assert_eq!(dst.encrypted_data_key, "k");
         assert_eq!(dst.gray_name, "g");
         assert_eq!(dst.ext_info, "{}");
+        assert_eq!(dst.change_message.as_deref(), Some("fix auth"));
     }
 
     #[test]

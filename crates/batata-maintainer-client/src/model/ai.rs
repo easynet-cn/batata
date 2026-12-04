@@ -1,6 +1,6 @@
 //! AI module model types (MCP and A2A/Agent)
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 
 // ============== MCP Models ==============
@@ -188,6 +188,50 @@ pub struct AgentCardBasicInfo {
     pub skills: Option<Vec<serde_json::Value>>,
 }
 
+/// A2A 1.0 scope list wrapper (`StringList` upstream).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StringList {
+    /// Ordered scope strings.
+    #[serde(default)]
+    pub list: Vec<String>,
+}
+
+/// A2A 1.0 security requirement (`SecurityRequirement` upstream).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityRequirement {
+    /// Scheme name to required scopes.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub schemes: HashMap<String, StringList>,
+}
+
+impl<'de> Deserialize<'de> for SecurityRequirement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Standard {
+                schemes: HashMap<String, StringList>,
+            },
+            Legacy(HashMap<String, Vec<String>>),
+        }
+
+        match Wire::deserialize(deserializer)? {
+            Wire::Standard { schemes } => Ok(Self { schemes }),
+            Wire::Legacy(legacy) => Ok(Self {
+                schemes: legacy
+                    .into_iter()
+                    .map(|(scheme, list)| (scheme, StringList { list }))
+                    .collect(),
+            }),
+        }
+    }
+}
+
 /// Full agent card information
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -211,8 +255,11 @@ pub struct AgentCard {
     /// The `security_schemes` field.
     pub security_schemes: Option<HashMap<String, serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    /// The `security` field.
+    /// Deprecated A2A 0.2 `security` field.
     pub security: Option<Vec<HashMap<String, Vec<String>>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Canonical A2A 1.0 `securityRequirements` field.
+    pub security_requirements: Option<Vec<SecurityRequirement>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// The `default_input_modes` field.
     pub default_input_modes: Option<Vec<String>>,
@@ -580,6 +627,22 @@ mod tests {
 
         let deserialized: AgentCard = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.basic_info.name, "test-agent");
+    }
+
+    #[test]
+    fn test_agent_card_a2a_security_requirements_wire_shape() {
+        let json = r#"{
+            "name": "secure-agent",
+            "securityRequirements": [{"schemes": {"oauth": {"list": ["read"]}}}]
+        }"#;
+        let card: AgentCard = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            card.security_requirements.as_ref().unwrap()[0].schemes["oauth"].list,
+            vec!["read"]
+        );
+        let encoded = serde_json::to_string(&card).unwrap();
+        assert!(encoded.contains("\"schemes\""), "{encoded}");
+        assert!(encoded.contains("\"list\""), "{encoded}");
     }
 
     #[test]

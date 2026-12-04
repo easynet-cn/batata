@@ -105,6 +105,31 @@ pub enum McpServerType {
     WebSocket,
 }
 
+impl McpServerType {
+    /// Batata's coarse server type normalized to the upstream `frontProtocol`
+    /// wire values. HTTP is the streamable MCP transport, matching the
+    /// registry adaptor's `mcp-streamable` constant.
+    pub fn as_front_protocol(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http | Self::WebSocket => "mcp-streamable",
+            Self::Sse => "mcp-sse",
+        }
+    }
+
+    /// Raw protocol value used when an older stored server has no explicit
+    /// `frontProtocol`. Upstream falls back to `protocol`; only the canonical
+    /// front values produce official registry remotes.
+    pub fn as_protocol(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::Http => "http",
+            Self::Sse => "sse",
+            Self::WebSocket => "websocket",
+        }
+    }
+}
+
 /// MCP Transport configuration
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -289,6 +314,14 @@ pub struct McpServer {
 
     /// Server version
     pub version: String,
+
+    /// Lifecycle status reported by upstream (`active` / `deprecated` / `deleted`).
+    #[serde(default)]
+    pub status: Option<String>,
+
+    /// Front protocol advertised by the registry adaptor.
+    #[serde(default)]
+    pub front_protocol: Option<String>,
 
     /// Server endpoint URL
     pub endpoint: String,
@@ -1152,6 +1185,25 @@ pub struct McpRegistryStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_type_maps_to_upstream_front_protocol() {
+        assert_eq!(McpServerType::Stdio.as_front_protocol(), "stdio");
+        assert_eq!(McpServerType::Http.as_front_protocol(), "mcp-streamable");
+        assert_eq!(
+            McpServerType::WebSocket.as_front_protocol(),
+            "mcp-streamable"
+        );
+        assert_eq!(McpServerType::Sse.as_front_protocol(), "mcp-sse");
+    }
+
+    #[test]
+    fn server_type_protocol_fallback_matches_upstream_constants() {
+        assert_eq!(McpServerType::Stdio.as_protocol(), "stdio");
+        assert_eq!(McpServerType::Http.as_protocol(), "http");
+        assert_eq!(McpServerType::WebSocket.as_protocol(), "websocket");
+        assert_eq!(McpServerType::Sse.as_protocol(), "sse");
+    }
 
     /// The wire format must match Nacos, which uses camelCase JSON keys.
     #[test]

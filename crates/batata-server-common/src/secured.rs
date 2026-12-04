@@ -445,11 +445,10 @@ impl ConfigHttpResourceParser {
             return INVALID_QUERY_RESOURCE_SEGMENT.to_string();
         };
 
-        params
-            .get(NAMESPACE_ID)
-            .or(params.get(TENANT))
-            .cloned()
-            .unwrap_or_default()
+        // Nacos 3.3.1 #16041 binds config auth resources to the v3
+        // `namespaceId` parameter only; the legacy `tenant` alias must not
+        // silently authorize a different namespace.
+        params.get(NAMESPACE_ID).cloned().unwrap_or_default()
     }
 
     /// Performs the `get_group` operation.
@@ -628,6 +627,20 @@ mod tests {
             .to_http_request();
         assert_eq!(ConfigHttpResourceParser::get_namespace_id(&req), "ns 1");
         assert_eq!(ConfigHttpResourceParser::get_resource_name(&req), "a.yml");
+    }
+
+    /// Nacos 3.3.1 #16041: config auth no longer accepts the legacy `tenant`
+    /// alias; only `namespaceId` identifies the authorized namespace.
+    #[test]
+    fn config_auth_ignores_legacy_tenant_alias() {
+        let tenant_only =
+            TestRequest::with_uri("/v3/admin/cs/config?tenant=dev&dataId=a.yml").to_http_request();
+        assert_eq!(ConfigHttpResourceParser::get_namespace_id(&tenant_only), "");
+
+        let both =
+            TestRequest::with_uri("/v3/admin/cs/config?namespaceId=prod&tenant=dev&dataId=a.yml")
+                .to_http_request();
+        assert_eq!(ConfigHttpResourceParser::get_namespace_id(&both), "prod");
     }
 
     #[test]

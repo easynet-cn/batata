@@ -25,7 +25,7 @@ use batata_server_common::{
 use crate::{
     api::config_model::{ConfigBasicInfo, ConfigDetailInfo, ConfigGrayInfo},
     model::{
-        config::{ConfigForm, ConfigType},
+        config::{ConfigForm, ConfigType, normalize_change_message},
         export::{ExportRequest, ImportRequest, ImportResult},
     },
     service,
@@ -262,6 +262,18 @@ async fn create_config(
         );
     }
 
+    let change_message = match normalize_change_message(form.change_message.clone()) {
+        Ok(message) => message,
+        Err(message) => {
+            return model::common::Result::<String>::http_response(
+                StatusCode::BAD_REQUEST.as_u16(),
+                error::PARAMETER_VALIDATE_ERROR.code,
+                error::PARAMETER_VALIDATE_ERROR.message.to_string(),
+                message,
+            );
+        }
+    };
+
     let mut config_form = form.into_inner();
     if config_form.namespace_id.is_empty() {
         config_form.namespace_id = DEFAULT_NAMESPACE_ID.to_string();
@@ -409,7 +421,7 @@ async fn create_config(
 
     let result = data
         .persistence()
-        .config_create_or_update(
+        .config_create_or_update_with_change_message(
             &config_form.data_id,
             &config_form.group_name,
             &config_form.namespace_id,
@@ -425,6 +437,7 @@ async fn create_config(
             &config_form.schema.unwrap_or_default(),
             &config_form.encrypted_data_key.unwrap_or_default(),
             None,
+            change_message.as_deref(),
         )
         .await;
 
@@ -484,6 +497,18 @@ async fn update_config(
         );
     }
 
+    let change_message = match normalize_change_message(form.change_message.clone()) {
+        Ok(message) => message,
+        Err(message) => {
+            return model::common::Result::<String>::http_response(
+                StatusCode::BAD_REQUEST.as_u16(),
+                error::PARAMETER_VALIDATE_ERROR.code,
+                error::PARAMETER_VALIDATE_ERROR.message.to_string(),
+                message,
+            );
+        }
+    };
+
     let mut config_form = form.into_inner();
     if config_form.namespace_id.is_empty() {
         config_form.namespace_id = DEFAULT_NAMESPACE_ID.to_string();
@@ -508,7 +533,7 @@ async fn update_config(
 
     let result = data
         .persistence()
-        .config_create_or_update(
+        .config_create_or_update_with_change_message(
             &config_form.data_id,
             &config_form.group_name,
             &config_form.namespace_id,
@@ -524,6 +549,7 @@ async fn update_config(
             &config_form.schema.unwrap_or_default(),
             &config_form.encrypted_data_key.unwrap_or_default(),
             None,
+            change_message.as_deref(),
         )
         .await;
 

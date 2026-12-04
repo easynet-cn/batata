@@ -102,10 +102,22 @@ async fn list_servers_returns_the_registered_catalog() {
     assert!(body.contains("\"version\":\"1.0.0\""), "{body}");
     assert!(body.contains("\"count\":1"), "{body}");
 
+    // Nacos 3.3.1 emits remotes as `streamable-http` and moves lifecycle
+    // status into `_meta.official`; the top-level field must stay absent.
+    let listed: serde_json::Value = serde_json::from_str(&body).expect("valid registry JSON");
+    let entry = &listed["servers"][0];
+    assert!(entry.get("status").is_none(), "{entry}");
+    assert_eq!(entry["_meta"]["status"], "active", "{entry}");
+    assert_eq!(entry["remotes"][0]["type"], "streamable-http");
+    assert_eq!(entry["remotes"][0]["url"], "http://localhost:9090");
+
     // And the detail endpoint resolves the same server by id.
     let (status, body) = get(&app, &format!("/v0/servers/{}", server.id)).await;
     assert_eq!(status, StatusCode::OK, "detail must resolve: {body}");
     assert!(body.contains(&format!("\"name\":\"{NAME}\"")), "{body}");
+    let detail: serde_json::Value = serde_json::from_str(&body).expect("valid registry JSON");
+    assert!(detail.get("status").is_none(), "{detail}");
+    assert_eq!(detail["_meta"]["status"], "active");
 }
 
 /// GET /v0/servers/{id} reports 404 for an unknown id.

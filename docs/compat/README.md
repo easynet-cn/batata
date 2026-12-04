@@ -33,10 +33,10 @@ Recomputed from F-ID / T-ID rows (table header rows excluded) and enforced by
 
 | Protocol | Features | 🟢 | 🟡 | ⚡ | ⚪ | ⛔ | Impl rate | Test cases | Test types |
 |----------|----------|----|----|---|----|----|-----------|------------|------------|
-| Nacos    | 206      | 200 | 0  | 0 | 2 | 4  | 97%       | 424        | HTTP_API, GRPC_API, SDK_CLIENT |
+| Nacos    | 206      | 201 | 0  | 0 | 1 | 4  | 98%       | 424        | HTTP_API, GRPC_API, SDK_CLIENT |
 | Consul   | 181      | 181 | 0  | 0 | 0  | 0  | 100%      | 251        | HTTP_API, SDK_CLIENT |
 | Apollo   | 199      | 175 | 0  | 0 | 22 | 2  | 88%       | 391        | HTTP_API, SDK_CLIENT, INTERNAL |
-| **Total** | **586** | **556** | **0** | **0** | **24** | **6** | **95%** | **1066** | |
+| **Total** | **586** | **557** | **0** | **0** | **23** | **6** | **95%** | **1066** | |
 
 `Impl rate = round(100 * 🟢 / Features)`. `Test cases` counts **data T-ID rows**,
 not the upstream test methods they were derived from and not batata's own E2E
@@ -44,28 +44,31 @@ cases (see below).
 
 ### Baseline alignment
 
-**Alignment target: Nacos 3.3.0 GA** (released 2026-10-29). Keep the source
-snapshot distinct from the released version:
+**Alignment target: Nacos 3.3.1 GA** (released 2026-11-27; revision bump
+`a82b95acd29f0a69c6701b4c7d9e68d423c58458`, release range
+`b64bc9118..a82b95acd`). Keep the source snapshot distinct from the released
+version:
 
 | Where | Version | Meaning |
 |-------|---------|---------|
-| `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.0` | Java SDK pinned in batata's E2E matrix |
-| `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.0` | Nacos version batata reports as its compatibility target |
-| `~/work/github/easynet-cn/nacos` develop `pom.xml:91` | `3.3.0` (@ `d1b97bc3e`) | Post-GA develop snapshot; GA release commit `b64bc9118` is in local history, still zero local tags |
+| `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.1` | Java SDK pinned in batata's E2E matrix |
+| `sdk-tests/java-protocol-tests/pom.xml:19` | `3.3.1` | Java protocol-suite SDK, pinned with the E2E matrix |
+| `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.1` | Nacos version batata reports as its compatibility target |
+| `~/work/github/easynet-cn/nacos` | `3.3.1` release @ `a82b95acd`; HEAD `d58e2bf4c` is post-release develop | Reference config pin stays on the release revision; no config files changed after it |
 
-GA was verified against the official Maven Central `-sources.jar` for
-`nacos-api` / `nacos-client` / `nacos-maintainer-client` 3.3.0. GA and the
-older RC snapshot are byte-identical outside `api/ai` (9 files changed, 4
-added), so the inventory and the gap list remain valid for GA. The refreshed
-upstream HEAD is 11 commits past the GA release; four of those touch client
-SDK sources and are recorded separately as **develop drift** in
-`docs/compat/review-report.md` §8 — they do not change the declared GA target.
-The full gate has since
-been re-run with the 3.3.0-pinned Java SDK:
-`reports/regression/20261110-072516/report.md` (all stages PASS, blockers=0)
-and `reports/sdk/20261110-073645/results.tsv` (8748 total / 8556 passed /
-0 failed / 0 errors / 192 skipped). All six `nacos-java` runtime logs resolve
-`nacos-client-3.3.0.jar`, so these are 3.3.0 GA results. The earlier
+The 3.3.1 release range changes no `.proto` files; the externally visible
+deltas are Java DTOs, controllers, auth parsing and metadata. Batata has
+synced the A2A security shape, lock gRPC authorization, config publish
+`changeMessage`, tenant isolation on push, namespace auth parsing, MCP
+Registry remotes/status, Copilot console config and `NamingEvent.fromPush`.
+`docs/compat/nacos/conf/UPSTREAM_PIN.txt` remains at the release revision;
+`--check-refs` is deterministic and passes, while `--check-upstream` against
+the post-release local HEAD is expected to request review.
+
+Maven Central publishes `nacos-client:3.3.1`, so the two Java SDK poms are now
+pinned to it. The last full gate and SDK matrix below were run with the older
+3.3.0 pin and remain historical evidence; **the 3.3.1-pinned full matrix has
+not been re-run yet**. The earlier
 `reports/sdk/20261109-163544` matrix was pinned to 3.2.4 and is historical
 only. The SDK matrix gained `sdk-tests/nacos-go-tests` (official
 `nacos-sdk-go/v2` v2.3.5, 33 cases per combination) on 2026-11-28 as an

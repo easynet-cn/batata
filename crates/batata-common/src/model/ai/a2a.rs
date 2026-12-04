@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
     HealthStatus, VersionDetail, default_namespace, default_page, default_page_size,
@@ -13,6 +13,69 @@ use super::{
 // A2A (Agent-to-Agent) Models
 // =============================================================================
 
+/// A2A 1.0 scope list wrapper (`StringList` upstream).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StringList {
+    /// Ordered scope strings.
+    #[serde(default)]
+    pub list: Vec<String>,
+}
+
+/// A2A 1.0 security requirement (`SecurityRequirement` upstream).
+///
+/// Canonical wire shape is `{"schemes": {"<scheme>": {"list": [...]}}}`.
+/// The legacy flat shape `{"<scheme>": [...]}` is accepted on input and
+/// converted, matching upstream's `A2aSecurityUtils.readCard()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityRequirement {
+    /// Scheme name to required scopes.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub schemes: HashMap<String, StringList>,
+}
+
+impl SecurityRequirement {
+    /// Convert a legacy flat requirement to the canonical A2A 1.0 shape.
+    pub fn from_legacy(legacy: &HashMap<String, Vec<String>>) -> Self {
+        Self {
+            schemes: legacy
+                .iter()
+                .map(|(scheme, list)| (scheme.clone(), StringList { list: list.clone() }))
+                .collect(),
+        }
+    }
+
+    /// Project back to the deprecated flat shape.
+    pub fn to_legacy(&self) -> HashMap<String, Vec<String>> {
+        self.schemes
+            .iter()
+            .map(|(scheme, scopes)| (scheme.clone(), scopes.list.clone()))
+            .collect()
+    }
+}
+
+impl<'de> Deserialize<'de> for SecurityRequirement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Standard {
+                schemes: HashMap<String, StringList>,
+            },
+            Legacy(HashMap<String, Vec<String>>),
+        }
+
+        match Wire::deserialize(deserializer)? {
+            Wire::Standard { schemes } => Ok(Self { schemes }),
+            Wire::Legacy(legacy) => Ok(Self::from_legacy(&legacy)),
+        }
+    }
+}
+
 /// AgentCard - represents an AI agent's capabilities and identity
 ///
 /// Aligned with Nacos AgentCard (extends AgentCardBasicInfo):
@@ -20,7 +83,7 @@ use super::{
 /// - AgentCard: url, preferredTransport, additionalInterfaces, provider, documentationUrl,
 ///   securitySchemes, security, defaultInputModes, defaultOutputModes, supportsAuthenticatedExtendedCard
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(from = "AgentCardWire", into = "AgentCardWire")]
 pub struct AgentCard {
     /// Agent name (unique identifier)
     #[serde(default)]
@@ -103,17 +166,165 @@ pub struct AgentCard {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub security_schemes: HashMap<String, serde_json::Value>,
 
-    /// Security requirements (A2A 0.2 shape).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub security: Vec<HashMap<String, Vec<String>>>,
+    /// Deprecated security requirements (A2A 0.2 flat shape).
+    ///
+    /// Upstream keeps this field in sync with `security_requirements` via
+    /// `A2aSecurityUtils.normalize()`; batata does the same at serde boundaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<Vec<HashMap<String, Vec<String>>>>,
 
-    /// Security requirements (A2A 0.3 shape), preferred over `security`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub security_requirements: Vec<HashMap<String, Vec<String>>>,
+    /// Canonical A2A 1.0 security requirements (`SecurityRequirement` shape).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_requirements: Option<Vec<SecurityRequirement>>,
 
     /// Signatures over the card contents.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signatures: Vec<HashMap<String, serde_json::Value>>,
+}
+
+impl AgentCard {
+    /// Keep the deprecated flat field and the canonical A2A 1.0 field in sync,
+    /// preferring a present `security_requirements` (including an empty list),
+    /// exactly like upstream `A2aSecurityUtils.normalize()`.
+    pub fn normalize_security(&mut self) {
+        match &self.security_requirements {
+            Some(requirements) => {
+                self.security = Some(
+                    requirements
+                        .iter()
+                        .map(SecurityRequirement::to_legacy)
+                        .collect(),
+                );
+            }
+            None => {
+                if let Some(legacy) = &self.security {
+                    self.security_requirements = Some(
+                        legacy
+                            .iter()
+                            .map(SecurityRequirement::from_legacy)
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Serde boundary for [`AgentCard`]. Normalisation happens here so every HTTP
+/// and gRPC call site sees the same upstream-compatible wire shape.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentCardWire {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_version")]
+    version: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default = "default_protocol_version")]
+    protocol_version: String,
+    #[serde(default)]
+    capabilities: AgentCapabilities,
+    #[serde(default)]
+    skills: Vec<AgentSkill>,
+    #[serde(default)]
+    default_input_modes: Vec<String>,
+    #[serde(default)]
+    default_output_modes: Vec<String>,
+    #[serde(default)]
+    preferred_transport: Option<String>,
+    #[serde(default)]
+    provider: Option<AgentProvider>,
+    #[serde(default)]
+    documentation_url: Option<String>,
+    #[serde(default)]
+    icon_url: Option<String>,
+    #[serde(default)]
+    supports_authenticated_extended_card: Option<bool>,
+    #[serde(default)]
+    metadata: HashMap<String, String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional_interfaces: Vec<AgentInterface>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    supported_interfaces: Vec<AgentInterface>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    security_schemes: HashMap<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    security: Option<Vec<HashMap<String, Vec<String>>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    security_requirements: Option<Vec<SecurityRequirement>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    signatures: Vec<HashMap<String, serde_json::Value>>,
+}
+
+impl From<AgentCardWire> for AgentCard {
+    fn from(wire: AgentCardWire) -> Self {
+        let mut card = Self {
+            name: wire.name,
+            display_name: wire.display_name,
+            description: wire.description,
+            version: wire.version,
+            url: wire.url,
+            protocol_version: wire.protocol_version,
+            capabilities: wire.capabilities,
+            skills: wire.skills,
+            default_input_modes: wire.default_input_modes,
+            default_output_modes: wire.default_output_modes,
+            preferred_transport: wire.preferred_transport,
+            provider: wire.provider,
+            documentation_url: wire.documentation_url,
+            icon_url: wire.icon_url,
+            supports_authenticated_extended_card: wire.supports_authenticated_extended_card,
+            metadata: wire.metadata,
+            tags: wire.tags,
+            additional_interfaces: wire.additional_interfaces,
+            supported_interfaces: wire.supported_interfaces,
+            security_schemes: wire.security_schemes,
+            security: wire.security,
+            security_requirements: wire.security_requirements,
+            signatures: wire.signatures,
+        };
+        card.normalize_security();
+        card
+    }
+}
+
+impl From<AgentCard> for AgentCardWire {
+    fn from(card: AgentCard) -> Self {
+        let mut card = card;
+        card.normalize_security();
+        Self {
+            name: card.name,
+            display_name: card.display_name,
+            description: card.description,
+            version: card.version,
+            url: card.url,
+            protocol_version: card.protocol_version,
+            capabilities: card.capabilities,
+            skills: card.skills,
+            default_input_modes: card.default_input_modes,
+            default_output_modes: card.default_output_modes,
+            preferred_transport: card.preferred_transport,
+            provider: card.provider,
+            documentation_url: card.documentation_url,
+            icon_url: card.icon_url,
+            supports_authenticated_extended_card: card.supports_authenticated_extended_card,
+            metadata: card.metadata,
+            tags: card.tags,
+            additional_interfaces: card.additional_interfaces,
+            supported_interfaces: card.supported_interfaces,
+            security_schemes: card.security_schemes,
+            security: card.security,
+            security_requirements: card.security_requirements,
+            signatures: card.signatures,
+        }
+    }
 }
 
 /// What `GET /runtime-endpoints` answers: the live endpoints of one agent
@@ -269,6 +480,10 @@ pub struct AgentCapabilities {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSkill {
+    /// Stable skill identifier (upstream `id`).
+    #[serde(default)]
+    pub id: String,
+
     /// Skill name
     pub name: String,
 
@@ -276,13 +491,29 @@ pub struct AgentSkill {
     #[serde(default)]
     pub description: String,
 
-    /// Skill proficiency level (0-100)
+    /// Upstream skill tags.
+    #[serde(default)]
+    pub tags: Vec<String>,
+
+    /// Skill proficiency level (0-100; batata extension)
     #[serde(default)]
     pub proficiency: u8,
 
     /// Example inputs
     #[serde(default)]
     pub examples: Vec<String>,
+
+    /// Accepted input modes (upstream `inputModes`).
+    #[serde(default)]
+    pub input_modes: Vec<String>,
+
+    /// Produced output modes (upstream `outputModes`).
+    #[serde(default)]
+    pub output_modes: Vec<String>,
+
+    /// A2A 1.0 per-skill security requirements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_requirements: Option<Vec<SecurityRequirement>>,
 }
 
 // =============================================================================

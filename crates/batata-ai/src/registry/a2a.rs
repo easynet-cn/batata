@@ -1037,12 +1037,14 @@ mod tests {
                     description: "Code generation".to_string(),
                     proficiency: 90,
                     examples: vec![],
+                    ..Default::default()
                 },
                 AgentSkill {
                     name: "writing".to_string(),
                     description: "Content writing".to_string(),
                     proficiency: 85,
                     examples: vec![],
+                    ..Default::default()
                 },
             ],
             default_input_modes: vec!["text".to_string()],
@@ -1127,6 +1129,7 @@ mod tests {
             description: "Data analysis".to_string(),
             proficiency: 80,
             examples: vec![],
+            ..Default::default()
         }];
         registry.register(req2).unwrap();
 

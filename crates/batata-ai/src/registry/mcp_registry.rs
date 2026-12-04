@@ -13,7 +13,7 @@ use actix_web::{HttpResponse, get, web};
 use batata_common::datetime::DateTimeExt;
 use serde::{Deserialize, Serialize};
 
-use crate::model::{McpServer, McpServerType};
+use crate::model::McpServer;
 use crate::registry::mcp::McpServerRegistry;
 
 // =============================================================================
@@ -119,6 +119,9 @@ pub struct Package {
 /// Official metadata
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OfficialMeta {
+    /// Lifecycle status (`active` / `deprecated` / `deleted`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     /// Optional creation timestamp (RFC3339).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
@@ -171,27 +174,53 @@ fn millis_to_rfc3339(millis: i64) -> Option<String> {
     batata_common::datetime::from_millis(millis).map(|dt| dt.to_rfc3339())
 }
 
-fn mcp_server_type_to_remote_type(server_type: McpServerType) -> &'static str {
-    match server_type {
-        McpServerType::Http => "http",
-        McpServerType::Sse => "sse",
-        McpServerType::Stdio => "stdio",
-        McpServerType::WebSocket => "http",
+/// Upstream `buildRemotes()`: the registry transport is derived from the
+/// front protocol, falling back to the server's backend protocol. Only
+/// streamable and SSE are exposed as official remotes.
+fn registry_front_protocol(server: &McpServer) -> Option<&str> {
+    if let Some(front) = server
+        .front_protocol
+        .as_deref()
+        .filter(|front| !front.trim().is_empty())
+    {
+        return Some(front);
+    }
+    // Upstream falls back to `protocol`, not to an inferred front transport.
+    Some(server.server_type.as_protocol())
+}
+
+fn front_protocol_to_remote_type(front_protocol: &str) -> Option<&'static str> {
+    match front_protocol {
+        "mcp-streamable" => Some("streamable-http"),
+        "mcp-sse" => Some("sse"),
+        _ => None,
+    }
+}
+
+/// Endpoint URLs in the registry must carry a protocol; upstream defaults a
+/// blank protocol to `http` and a null path to the empty string.
+fn registry_endpoint_url(endpoint: &str) -> String {
+    if endpoint.contains("://") {
+        endpoint.to_string()
+    } else {
+        format!("http://{endpoint}")
     }
 }
 
 fn convert_to_registry_detail(server: &McpServer) -> McpRegistryServerDetail {
-    let remote_type = mcp_server_type_to_remote_type(server.server_type);
-
-    let remotes = vec![Remote {
-        remote_type: remote_type.to_string(),
-        url: server.endpoint.clone(),
-        headers: if server.transport.headers.is_empty() {
-            None
-        } else {
-            Some(server.transport.headers.clone())
-        },
-    }];
+    let remotes = registry_front_protocol(server)
+        .and_then(front_protocol_to_remote_type)
+        .map(|remote_type| {
+            vec![Remote {
+                remote_type: remote_type.to_string(),
+                url: registry_endpoint_url(&server.endpoint),
+                headers: if server.transport.headers.is_empty() {
+                    None
+                } else {
+                    Some(server.transport.headers.clone())
+                },
+            }]
+        });
 
     McpRegistryServerDetail {
         schema: Some(MCP_SERVER_SCHEMA.to_string()),
@@ -201,12 +230,18 @@ fn convert_to_registry_detail(server: &McpServer) -> McpRegistryServerDetail {
         } else {
             Some(server.description.clone())
         },
-        status: Some("active".to_string()),
+        status: None,
         version: Some(server.version.clone()),
         repository: None,
         packages: None,
-        remotes: Some(remotes),
+        remotes,
         meta: Some(OfficialMeta {
+            status: Some(
+                server
+                    .status
+                    .clone()
+                    .unwrap_or_else(|| "active".to_string()),
+            ),
             created_at: millis_to_rfc3339(server.registered_at),
             updated_at: millis_to_rfc3339(server.updated_at),
             server_id: Some(server.id.clone()),
@@ -307,7 +342,7 @@ pub fn registry_app_data(registry: Arc<McpServerRegistry>) -> web::Data<Arc<McpS
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{McpCapabilities, McpTransport};
+    use crate::model::{McpCapabilities, McpServerType, McpTransport};
     use std::collections::HashMap;
 
     fn make_test_server() -> McpServer {
@@ -318,6 +353,8 @@ mod tests {
             description: "A test server".to_string(),
             namespace: "default".to_string(),
             version: "1.0.0".to_string(),
+            status: None,
+            front_protocol: Some("mcp-streamable".to_string()),
             endpoint: "http://localhost:9090".to_string(),
             server_type: McpServerType::Http,
             transport: McpTransport::default(),
@@ -341,21 +378,32 @@ mod tests {
 
         assert_eq!(detail.name, "test-mcp-server");
         assert_eq!(detail.schema.unwrap(), MCP_SERVER_SCHEMA);
-        assert_eq!(detail.status.unwrap(), "active");
+        // Upstream 3.3.1 moved lifecycle status into `_meta.official`, so the
+        // top-level `status` field is no longer populated by the adaptor.
+        assert!(detail.status.is_none());
         assert_eq!(detail.version.unwrap(), "1.0.0");
         assert_eq!(detail.description.unwrap(), "A test server");
 
         let remotes = detail.remotes.unwrap();
         assert_eq!(remotes.len(), 1);
-        assert_eq!(remotes[0].remote_type, "http");
+        assert_eq!(remotes[0].remote_type, "streamable-http");
         assert_eq!(remotes[0].url, "http://localhost:9090");
         assert!(remotes[0].headers.is_none());
 
         let meta = detail.meta.unwrap();
+        assert_eq!(meta.status.as_deref(), Some("active"));
         assert_eq!(meta.server_id.unwrap(), "test-id-123");
         assert!(meta.created_at.is_some());
         assert!(meta.updated_at.is_some());
         assert!(meta.is_latest.unwrap());
+    }
+
+    #[test]
+    fn test_convert_official_meta_status_uses_server_status() {
+        let mut server = make_test_server();
+        server.status = Some("deprecated".to_string());
+        let detail = convert_to_registry_detail(&server);
+        assert_eq!(detail.meta.unwrap().status.as_deref(), Some("deprecated"));
     }
 
     #[test]
@@ -367,17 +415,52 @@ mod tests {
     }
 
     #[test]
-    fn test_convert_server_types() {
-        assert_eq!(mcp_server_type_to_remote_type(McpServerType::Http), "http");
-        assert_eq!(mcp_server_type_to_remote_type(McpServerType::Sse), "sse");
+    fn test_front_protocol_to_remote_type() {
         assert_eq!(
-            mcp_server_type_to_remote_type(McpServerType::Stdio),
-            "stdio"
+            front_protocol_to_remote_type("mcp-streamable"),
+            Some("streamable-http")
         );
-        assert_eq!(
-            mcp_server_type_to_remote_type(McpServerType::WebSocket),
-            "http"
-        );
+        assert_eq!(front_protocol_to_remote_type("mcp-sse"), Some("sse"));
+        // Upstream matches the constants literally; a blank or raw protocol
+        // is not silently promoted to a remote transport.
+        assert_eq!(front_protocol_to_remote_type("http"), None);
+        assert_eq!(front_protocol_to_remote_type("stdio"), None);
+        assert_eq!(front_protocol_to_remote_type("mcp-streamable "), None);
+    }
+
+    #[test]
+    fn test_registry_front_protocol_prefers_explicit_value() {
+        let mut server = make_test_server();
+        server.front_protocol = Some("mcp-sse".to_string());
+        assert_eq!(registry_front_protocol(&server), Some("mcp-sse"));
+    }
+
+    #[test]
+    fn test_registry_front_protocol_falls_back_to_server_protocol() {
+        let mut server = make_test_server();
+        server.front_protocol = None;
+        assert_eq!(registry_front_protocol(&server), Some("http"));
+        server.server_type = McpServerType::Sse;
+        assert_eq!(registry_front_protocol(&server), Some("sse"));
+        server.front_protocol = Some("   ".to_string());
+        assert_eq!(registry_front_protocol(&server), Some("sse"));
+    }
+
+    #[test]
+    fn test_unsupported_front_protocol_omits_remotes() {
+        let mut server = make_test_server();
+        server.front_protocol = Some("http".to_string());
+        let detail = convert_to_registry_detail(&server);
+        assert!(detail.remotes.is_none());
+    }
+
+    #[test]
+    fn test_endpoint_without_scheme_gets_http() {
+        let mut server = make_test_server();
+        server.endpoint = "host.docker.internal:3001".to_string();
+        let detail = convert_to_registry_detail(&server);
+        let remotes = detail.remotes.unwrap();
+        assert_eq!(remotes[0].url, "http://host.docker.internal:3001");
     }
 
     #[test]

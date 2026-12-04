@@ -48,11 +48,13 @@ impl CopilotAgentManager {
             && let Some(stored_config) = storage.get_config().await
         {
             let mut config = self.config.write().await;
-            // Merge: stored values override defaults, but preserve env var priority
+            // Stored values override defaults; environment precedence is
+            // resolved in `effective_api_key` unless the key was explicitly
+            // cleared from the console.
             config.enabled = stored_config.enabled;
-            if stored_config.api_key.is_some() {
-                config.api_key = stored_config.api_key;
-            }
+            config.api_key = stored_config.api_key;
+            config.api_key_cleared = stored_config.api_key_cleared;
+            config.selected_connection = stored_config.selected_connection;
             if !stored_config.model.is_empty() {
                 config.model = stored_config.model;
             }
@@ -61,6 +63,9 @@ impl CopilotAgentManager {
             }
             if stored_config.studio_url.is_some() {
                 config.studio_url = stored_config.studio_url;
+            }
+            if !stored_config.studio_project.is_empty() {
+                config.studio_project = stored_config.studio_project;
             }
             debug!("Refreshed copilot config from storage");
         }
@@ -76,7 +81,13 @@ impl CopilotAgentManager {
         {
             let mut config = self.config.write().await;
             if update.api_key.is_some() {
-                config.api_key = update.api_key;
+                config.api_key = update.api_key.filter(|key| !key.is_empty());
+            }
+            config.api_key_cleared = update.api_key_cleared;
+            if update.selected_connection.is_some() {
+                config.selected_connection = update
+                    .selected_connection
+                    .filter(|name| !name.trim().is_empty());
             }
             if !update.model.is_empty() {
                 config.model = update.model;

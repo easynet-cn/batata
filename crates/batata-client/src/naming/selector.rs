@@ -260,6 +260,7 @@ impl SelectorEventListener {
             clusters: event.clusters.clone(),
             instances,
             diff,
+            from_push: event.from_push,
         }
     }
 }
@@ -440,12 +441,14 @@ mod tests {
                 removed_instances: vec![unhealthy.clone(), healthy_modified.clone()],
                 modified_instances: vec![unhealthy_modified, healthy.clone()],
             }),
+            from_push: true,
         };
 
         let selector = NamingSelectorFactory::healthy_selector();
         let wrapper = SelectorEventListener::new(selector, Arc::new(NoopListener));
         let filtered = wrapper.filter_event(&event);
 
+        assert!(filtered.from_push, "selector must preserve push origin");
         assert_eq!(ips(&filtered.instances), vec!["10.0.0.1", "10.0.0.4"]);
         let diff = filtered.diff.expect("diff must be preserved");
         assert_eq!(ips(&diff.added_instances), vec!["10.0.0.1"]);
@@ -479,6 +482,7 @@ mod tests {
                 instance("10.0.0.2", false, "A"),
             ],
             diff: None,
+            from_push: false,
         });
 
         assert_eq!(count.load(Ordering::SeqCst), 1);

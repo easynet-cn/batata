@@ -415,6 +415,23 @@ mod tests {
         assert_eq!(handler.auth_requirement(), AuthRequirement::Write);
     }
 
+    /// Nacos 3.3.1 binds lock gRPC auth to the lock key as a WRITE resource.
+    /// Pin the parser so an unauthorised client cannot silently fall back to
+    /// the old unchecked path.
+    #[test]
+    fn test_lock_resource_from_payload_is_keyed_write() {
+        let handler = test_handler(test_lock_service());
+        let req = operation_request("ACQUIRE", "distributed-lock-1", 5000, Some("owner-1"));
+        let (resource, action) = handler
+            .resource_from_payload(&request_payload(&req))
+            .expect("lock payload must carry an auth resource");
+        assert_eq!(
+            resource.to_permission_string(),
+            "*:*:lock/distributed-lock-1"
+        );
+        assert_eq!(action, PermissionAction::Write);
+    }
+
     #[tokio::test]
     async fn test_renew_standalone_success() {
         let svc = test_lock_service();

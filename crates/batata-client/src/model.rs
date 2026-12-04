@@ -259,6 +259,9 @@ pub struct ConfigHistoryDetailInfo {
     #[serde(default)]
     /// Extended info.
     pub ext_info: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional publish operation message (Nacos 3.3.1).
+    pub change_message: Option<String>,
     #[serde(default)]
     /// Source user.
     pub src_user: String,

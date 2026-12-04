@@ -101,6 +101,9 @@ pub struct ConfigHistoryDetailInfo {
     pub gray_name: String,
     /// The `ext_info` field.
     pub ext_info: String,
+    /// Optional publish operation message (Nacos 3.3.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_message: Option<String>,
 }
 
 /// Configuration listener information

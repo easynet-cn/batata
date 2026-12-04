@@ -71,6 +71,7 @@ mod tests {
                 description: "Code generation and review".to_string(),
                 proficiency: 90,
                 examples: vec!["Write a function".to_string()],
+                ..Default::default()
             }],
             default_input_modes: vec!["text".to_string(), "image".to_string()],
             default_output_modes: vec!["text".to_string(), "json".to_string()],
@@ -99,8 +100,16 @@ mod tests {
             "apiKey".to_string(),
             serde_json::json!({"type": "apiKey", "name": "x-api-key"}),
         );
-        let mut requirement = HashMap::new();
-        requirement.insert("apiKey".to_string(), vec![]);
+        let mut requirement_schemes = HashMap::new();
+        requirement_schemes.insert(
+            "apiKey".to_string(),
+            StringList {
+                list: vec!["read".to_string()],
+            },
+        );
+        let requirement = SecurityRequirement {
+            schemes: requirement_schemes,
+        };
 
         let card = AgentCard {
             additional_interfaces: vec![AgentInterface {
@@ -116,8 +125,8 @@ mod tests {
                 ..Default::default()
             }],
             security_schemes: schemes,
-            security: vec![requirement.clone()],
-            security_requirements: vec![requirement],
+            security: None,
+            security_requirements: Some(vec![requirement]),
             ..Default::default()
         };
 
@@ -126,6 +135,8 @@ mod tests {
         assert!(json.contains("\"supportedInterfaces\""), "{json}");
         assert!(json.contains("\"securitySchemes\""), "{json}");
         assert!(json.contains("\"securityRequirements\""), "{json}");
+        assert!(json.contains("\"schemes\""), "{json}");
+        assert!(json.contains("\"list\""), "{json}");
         // camelCase inside the interface object too.
         assert!(json.contains("\"protocolBinding\""), "{json}");
 
@@ -138,8 +149,32 @@ mod tests {
         );
         assert_eq!(back.supported_interfaces.len(), 1);
         assert_eq!(back.security_schemes.len(), 1);
-        assert_eq!(back.security.len(), 1);
-        assert_eq!(back.security_requirements.len(), 1);
+        assert_eq!(back.security.as_ref().map(Vec::len), Some(1));
+        assert_eq!(back.security_requirements.as_ref().map(Vec::len), Some(1));
+        assert_eq!(
+            back.security_requirements.as_ref().unwrap()[0].schemes["apiKey"].list,
+            vec!["read".to_string()]
+        );
+    }
+
+    /// Upstream's compatibility boundary still accepts the legacy flat shape
+    /// and emits both the canonical requirement and its legacy projection.
+    #[test]
+    fn test_agent_card_legacy_security_requirements_are_normalized() {
+        let json = r#"{
+            "name": "legacy-agent",
+            "security": [{"oauth": ["read", "write"]}]
+        }"#;
+        let card: AgentCard = serde_json::from_str(json).expect("deserialize legacy card");
+        let requirement = &card.security_requirements.as_ref().unwrap()[0];
+        assert_eq!(requirement.schemes["oauth"].list, vec!["read", "write"]);
+
+        let encoded = serde_json::to_string(&card).expect("serialize normalized card");
+        assert!(encoded.contains("\"schemes\""), "{encoded}");
+        assert!(
+            encoded.contains("\"security\":[{\"oauth\":[\"read\",\"write\"]}]"),
+            "{encoded}"
+        );
     }
 
     /// Empty interface and security sections are omitted, not emitted as `[]`.

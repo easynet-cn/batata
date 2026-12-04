@@ -268,7 +268,7 @@ impl ConfigPersistence for ExternalDbPersistService {
         Ok(Page::new(count_result, page_no, limit, items))
     }
 
-    async fn config_create_or_update(
+    async fn config_create_or_update_inner(
         &self,
         data_id: &str,
         group_id: &str,
@@ -285,6 +285,7 @@ impl ConfigPersistence for ExternalDbPersistService {
         schema: &str,
         encrypted_data_key: &str,
         cas_md5: Option<&str>,
+        change_message: Option<&str>,
     ) -> anyhow::Result<bool> {
         let md5_hash = const_hex::encode(md5::Md5::digest(content));
         let tags = normalize_tags(config_tags);
@@ -350,7 +351,13 @@ impl ConfigPersistence for ExternalDbPersistService {
                     .await?;
 
                 // Record history
-                let ext_info = build_ext_info(&old_tags, &entity);
+                let mut ext_info = build_ext_info(&old_tags, &entity);
+                if let Some(message) = change_message {
+                    let mut value = serde_json::from_str::<serde_json::Value>(&ext_info)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    value["change_message"] = serde_json::Value::String(message.to_string());
+                    ext_info = value.to_string();
+                }
                 let his = his_config_info::ActiveModel {
                     id: Set(entity.id),
                     nid: NotSet,
@@ -482,7 +489,8 @@ impl ConfigPersistence for ExternalDbPersistService {
                     encrypted_data_key: Set(encrypted_data_key.to_string()),
                     publish_type: Set(Some("formal".to_string())),
                     gray_name: Set(None),
-                    ext_info: Set(None),
+                    ext_info: Set(change_message
+                        .map(|message| serde_json::json!({"change_message": message}).to_string())),
                 };
                 his_config_info::Entity::insert(his).exec(&tx).await?;
 

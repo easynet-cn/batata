@@ -237,7 +237,7 @@ impl ConfigPersistence for DistributedPersistService {
         Ok(Page::new(total, page_no, page_size, page_items))
     }
 
-    async fn config_create_or_update(
+    async fn config_create_or_update_inner(
         &self,
         data_id: &str,
         group_id: &str,
@@ -254,20 +254,24 @@ impl ConfigPersistence for DistributedPersistService {
         schema: &str,
         encrypted_data_key: &str,
         cas_md5: Option<&str>,
+        change_message: Option<&str>,
     ) -> anyhow::Result<bool> {
         // Compute MD5 once here — passed through Raft to state machine and history
         let md5_val = Self::compute_md5(content);
 
         // Build ext_info JSON consistent with SQL and embedded modes
-        let ext_info = serde_json::json!({
+        let mut ext_info = serde_json::json!({
             "config_tags": config_tags,
             "desc": desc,
             "use": r#use,
             "effect": effect,
             "type": r#type,
             "schema": schema,
-        })
-        .to_string();
+        });
+        if let Some(message) = change_message {
+            ext_info["change_message"] = serde_json::Value::String(message.to_string());
+        }
+        let ext_info = ext_info.to_string();
 
         // Single Raft write: config publish + history insert atomically.
         // op_type (Insert/Update) is determined by the state machine during apply,

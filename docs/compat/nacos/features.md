@@ -1,8 +1,8 @@
 # Nacos Feature Inventory
 
-Upstream baseline: **Nacos 3.3.0 GA (released 2026-10-29)**. The inventory was
-originally labelled `3.3.0-SNAPSHOT` and later `3.3.0-RC`; see **Baseline
-alignment** below for how the GA source was verified.
+Upstream baseline: **Nacos 3.3.1 GA (released 2026-11-27)**. The inventory was
+originally labelled `3.3.0-SNAPSHOT`, then `3.3.0-RC` and `3.3.0 GA`; see
+**Baseline alignment** below for how the release source was verified.
 
 > Purpose & scope: track batata's Nacos **compatibility** implementation status.
 > Nacos exposes **four** contract surfaces:
@@ -24,35 +24,36 @@ Status: `🟢 full` | `🟡 partial` | `⚡ in-progress` | `⚪ planned` | `⛔ 
 > (enforced by `scripts/compat_check.py`). A row is `🟡` when only part of the
 > upstream contract is exposed by the Rust SDK, even if the server implements it.
 
-## Baseline alignment (2026-11-09)
+## Baseline alignment (2026-12-04)
 
-**Alignment target: Nacos 3.3.0 GA** (released 2026-10-29, per the official
-release history). All three version statements in the repository now point at
-it:
+**Alignment target: Nacos 3.3.1 GA** (released 2026-11-27; revision bump
+`a82b95acd29f0a69c6701b4c7d9e68d423c58458`). The release range
+`b64bc9118..a82b95acd` was audited from the local upstream checkout; the
+3.3.0 GA contract was previously verified against Maven Central
+`-sources.jar`, and `nacos-client:3.3.1` is published there as the current
+release. All version statements now point at 3.3.1:
 
 | Where | Version | Meaning |
 |-------|---------|---------|
-| `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.0` | Java SDK pinned in batata's E2E matrix |
+| `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.1` | Java SDK pinned in batata's E2E matrix |
+| `sdk-tests/java-protocol-tests/pom.xml:19` | `3.3.1` | Java protocol-suite SDK, pinned together with the E2E matrix |
 | `sdk-tests/nacos-go-tests/go.mod` | `v2.3.5` | Official Go SDK pinned in batata's E2E matrix (matches local `nacos-sdk-go` worktree `3c9153512afa`) |
-| `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.0` | Version batata reports as its Nacos compatibility target |
-| Local `~/work/github/easynet-cn/nacos` develop `pom.xml:91` | `3.3.0` (@ `d1b97bc3e`, 2026-11-09) | **Post-GA develop snapshot**; the GA release commit `b64bc9118` is now in local history, but there are still no local tags |
+| `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.1` | Version batata reports as its Nacos compatibility target |
+| Local `~/work/github/easynet-cn/nacos` | `3.3.1` release @ `a82b95acd`; HEAD `d58e2bf4c` is post-release develop | Reference config pin stays at the release revision |
 
-The GA contract was verified against the official `-sources.jar` for
-`nacos-api`, `nacos-client` and `nacos-maintainer-client` 3.3.0 from Maven
-Central, because the local checkout had no tag when the alignment was done.
-Diffing GA against the older RC snapshot shows the two are identical for
-`ConfigService`, `NamingService`, `LockService` and the whole
-`maintainer-client`; only the `api/ai` package changed (9 files modified, 4
-added: RAD discovery capability, `AgentConverter` SPI, `AgentPublishRequest`
-`autoSubmit`). The refreshed checkout is 11 commits past the GA release; four
-of those commits touch client SDK sources and are recorded as **develop drift**
-in `docs/compat/review-report.md` §8 — they are *not* part of the declared GA
-baseline. The older `3.3.0-SNAPSHOT` heading was a stale 2025-08-08 label.
+The 3.3.1 release range contains no `.proto` changes. Externally visible
+changes are in Java DTOs, controllers, auth parsing, config properties and
+metadata names; batata's corresponding sync is covered in
+`docs/compat/review-report.md` §39. Historical 3.3.0 GA evidence below is
+retained but is no longer the declared target. The local upstream HEAD is
+past `a82b95acd`; `nacos_conf_drift.py --check-refs` stays deterministic while
+`--check-upstream` legitimately asks for review because develop moved.
 
 Consequence: capabilities introduced in 3.3.0 (config 304 conditional GET, MCP
 version lifecycle, AI maintainer delegates, RAD routing) are listed here
-because they exist upstream, but the Rust SDKs do not expose all of them yet.
-The E2E matrix is now pinned to 3.3.0, so future runs can exercise them. It
+because they exist upstream. The E2E matrix is now pinned to 3.3.1, but the
+full matrix has **not** yet been re-run with that pin; the numbers quoted
+below are from the earlier 3.3.0 run. It
 also runs the official Go SDK (`nacos-sdk-go/v2` v2.3.5) as an independent
 wire-contract probe: a Java-only matrix can inherit a shared misunderstanding
 of an interface contract, whereas the Go SDK is written against upstream's
@@ -366,7 +367,7 @@ deserialization regression in gRPC naming deregister/batch requests. See
 | F-NAC-MAINT-006 | MCP server version lifecycle (listVersions / getVersion / submit / publish / forcePublish / redraft / online / offline) | batata-maintainer-client | 🟢 | | Implemented 2026-11-10 in `crates/batata-maintainer-client/src/client.rs`: `mcp_server_list_versions`, `mcp_server_get_version` and the six `mcp_server_*_version` transitions, backed by the ADMIN paths in `crates/batata-maintainer-client/src/constants.rs` and the server routes in `crates/batata-ai/src/api/mcp.rs`. Covered by 4 wiremock cases in `crates/batata-maintainer-client/tests/client_test.rs` (query shape and all six paths mutant-checked). |
 | F-NAC-MAINT-007 | `AiMaintainerService` delegates (full read/write surface) + Skill/Prompt/AgentSpec ZIP I/O and MCP resource updates | batata-maintainer-client | 🟢 | | Implemented 2026-11-10 (batches 3 + 7). Batch 3: 25 flat `skill_*` / `prompt_*` / `agentspec_*` / `pipeline_*` read methods, 23 ADMIN constants, ZIP upload/precheck/download/delete via the `file` multipart part. Batch 7: 35 more ADMIN constants and 42 flat write methods in `crates/batata-maintainer-client/src/{constants.rs,client.rs}` — the complete Skill / Prompt / AgentSpec draft, submit, publish, force-publish, redraft, labels, biz-tags, scope and online/offline lifecycle, the four legacy prompt APIs (label bind/unbind, `publishPrompt`, `updatePromptMetadata`), `listAgentSpecAdminItems` with `orderBy`/`owner`/`scope`, and the MCP draft delete / labels / status / scope updates left by batch 1. GA sends POST/PUT as urlencoded form bodies and DELETE identity in the query; batata's `web::Form` / `AdminForm` handlers accept the same wire after `F-NAC-MAINT-010` closed. GA delegate objects stay represented as flat methods, as in batches 1/2. 6 new wiremock cases (128 → **134**) guard exact form field maps, verbs, paths and error paths; 15 mutants killed. **Also corrected**: `getAgentSpecAdminDetail` was a false gap — `agentspec_get_detail` has covered GA's `GET /v3/admin/ai/agentspecs` since batch 3. **Still partial (batch 8)**: typed AI resource DTOs are now modelled (`crates/batata-maintainer-client/src/model/ai_resource.rs`, 24 DTOs / 18 typed read facades + 2 generic helpers / 7 serde unit tests / 15 mutants killed); `#[serde(flatten)] extra` preserves unmodelled GA and batata fields. **Batch 9 source correction**: the batch 8 residual claim was overbroad. GA deliberately **ignores** `updateLatestLabel`: the publish forms bind it as an "ignored update latest label flag" (`SkillPublishForm.java:45`, `PromptVersionPublishForm.java:45`, `AgentSpecPublishForm.java:45`) and the operation services say "retained for compatibility and ignored; latest is server-managed" (`SkillOperationService.java:264`, `PromptOperationService.java:107`, `AgentSpecOperationService.java:262`), so batata not acting on it is correct; Skill/AgentSpec `basedOnVersion` and the dedicated `bizTags` update endpoints are already consumed by batata. **Batch 10 implemented (2026-11-10)**: both batch 9 server-side gaps are closed — `commit_msg` now flows from `SkillDraftCreateForm`, `SkillUpdateForm` and `SkillUploadQuery` through `SkillService` into `AiResourceVersionInfo.description` (GA `versionDesc`), and Prompt ADMIN `POST /prompt/draft` now binds `targetVersion` / `basedOnVersion` / `commitMsg` / `bizTags`, forks the base template, bumps the patch version and initializes brand-new metadata. Batch 10 also corrected a **false claim in §16.2**: `PromptDraftCreateForm.commit_msg` was declared but never forwarded on create-draft; it now reaches both the version description and `PromptStorage`. 13 new route tests (7 Skill + 6 Prompt) and **19/19 compile-safe mutants killed** cover the form, query and multipart channels plus the absent-field baseline. **Remaining** (newly source-verified, keeps the row 🟡): GA `/skills/upload` also binds and consumes `targetVersion`, `uploadAction` and `autoPublishIfNew` (`SkillAdminController.java:200-204`, `SkillOperationServiceImpl.java:200-211,399-435`), which batata's `SkillUploadQuery` does not expose. No client SDK work remains. See `docs/compat/review-report.md` §16–§17. **Batch 11 implemented (2026-11-10)**: GA `/skills/upload` `targetVersion` / `uploadAction` / `autoPublishIfNew` are now consumed. `SkillUploadQuery` (ADMIN) and `ConsoleSkillUploadQuery` (console) gained the three fields; `SkillService::upload_skill` gained `target_version` / `upload_action` / `auto_publish_if_new` and mirrors GA `doUploadSingleSkill`: blank action → overwrite?overwrite:create-draft, `CREATE_DRAFT` / `OVERWRITE_DRAFT` / `DELETE_DRAFT_AND_CREATE` branches (unsupported → `PARAMETER_VALIDATE_ERROR`), and `autoPublishIfNew` force-publishes only the first upload of a brand-new skill. The maintainer-client SDK `skill_upload_from_zip` exposes the same wire (`AiUploadQuery` with `skip_serializing_if` so the GA `/upload/batch` path stays faithful). Six new route tests in `skill_admin_routes.rs` and **4/4 mutants killed**; `skill_batch_upload` / `agentspec_upload_from_zip` are unchanged (the GA batch endpoint does not bind these params). F-NAC-MAINT-007 is now `🟢`; the F-ID count total is unchanged. |
 | F-NAC-MAINT-008 | `AgentMaintainerService` draft lifecycle (`createDraft/updateDraft/submit/publish/forcePublish/redraft/online/offline/updateLabels`) + `agent_get(version)` | batata-maintainer-client | 🟢 | | Closed 2026-11-11 (batch 20). Batch 2's `agents_*` facade is now GA-wire complete: `agents_create_draft` / `agents_update_draft` / `agents_update_labels` send **urlencoded form** (`post_form`/`put_form`; nested `labels` becomes one JSON string form value per GA `putJsonIfNotNull`), with `*_json` aliases keeping batata's dual-channel JSON body; `agents_list_versions` now decodes `Page<AgentVersionInfo>` — the server has returned `Page` since batch 12, so the earlier "batata returns a plain array" note had the direction reversed; `agents_update_agent` (PUT), `agents_delete_agent` (DELETE) and `agents_get_runtime_endpoints` (GET, new `AI_AGENTS_RUNTIME_ENDPOINTS` constant) are wrapped with tolerant camelCase DTOs. No server wire change was needed (`F-NAC-MAINT-010` `AdminParams` already accepts both channels). 11 new wiremock cases assert exact form field maps, verbs, paths, query and error paths; 7 serde tests; **13/13 compile-safe mutants killed**. The GA `RuntimeEndpointSnapshot` live source / response shape remains the separate server-side `F-NAC-AISRV-001`, not a facade gap. |
-| F-NAC-MAINT-009 | `publishConfig(..., changeMessage)` + `ConfigHistoryDetailInfo.changeMessage` | batata-maintainer-client | ⚪ | | **Develop drift** (post-GA commit `4a11bd06b` / #15914), not part of the 3.3.0 GA baseline. `ConfigMaintainerService.java:203`. |
+| F-NAC-MAINT-009 | `publishConfig(..., changeMessage)` + `ConfigHistoryDetailInfo.changeMessage` | batata-maintainer-client | 🟢 | | Closed 2026-12-04 against 3.3.1. HTTP v2/v3, gRPC additions, history DTOs and all three persistence backends carry the optional `changeMessage` (max 512 code points, blank => absent, stored in history `extInfo`). `config_publish_with_change_message()` mirrors the upstream overload while keeping the old 12-argument form; wiremock coverage in `crates/batata-maintainer-client/tests/client_test.rs`. |
 | F-NAC-MAINT-010 | AI ADMIN POST/PUT parameter channel: GA form body vs batata query/JSON | batata-ai | 🟢 | | Closed 2026-11-10 (batches 4 + 5). GA bytecode (`~/.m2/.../nacos-maintainer-client-3.3.0.jar`) shows `ClientHttpProxy.executeSync` uses `postForm`/`putForm` for POST/PUT and `AgentMaintainerServiceImpl` / `McpMaintainerServiceImpl` fill `setParamValue`; Spring `@RequestParam` also accepts query. A source re-read corrected the original overbroad registration: `skill.rs` / `prompt.rs` / `agentspec.rs` write endpoints already use `web::Form`, ZIP uploads use query + `Multipart`, and MCP create/draft already parse form-or-JSON specifications. Batch 4 added `crates/batata-ai/src/api/admin_form.rs` (`AdminParams` merges urlencoded form / JSON object / query with query precedence and multipart exclusion, plus the `AdminForm<T>` extractor) and rewired the 15 query-only MCP/Agent POST/PUT handlers, MCP `create_draft` and MCP/Agent `labels`. Batch 5 rewired the last four Agent write handlers (`POST/PUT /agents`, `POST/PUT /agents/draft`) through `resolve_agent_write`, which accepts either the GA flat form (`AgentDraftCreateForm` / `AgentUpdateForm` fields) or batata's nested `AgentCard` JSON body. 8 + 6 unit tests and 14 route-level tests in `crates/batata-server/tests/ai_admin_form_encoding.rs` guard both channels, including real success paths; 11 + 16 mutants killed. ARD-only `callInterfaces` is rejected fail-closed, not dropped. The remaining GA ARD **model** divergence (typed `AgentVersionDetail` / `AgentCallInterface`, `createDraft` auto-creating Agent metadata, `Page` responses) is registered separately as `F-NAC-AISRV-001`. The GA runtime matrix does not cover AI ADMIN writes (`maintainer-sdk-test` focuses on config/naming). |
 
 ## B.9. Client SDK gaps (`F-NAC-CSDK-`)
@@ -446,11 +447,11 @@ deserialization regression in gRPC naming deregister/batch requests. See
 | B.7.4 Admin Auth | 1 | 0 | 0 | 0 | 0 | 1 | 100% |
 | B.7.5 Admin AI | 8 | 0 | 0 | 0 | 0 | 8 | 100% |
 | B.7.6 Admin Legacy | 3 | 0 | 0 | 0 | 0 | 3 | 100% |
-| B.8 Maintainer SDK | 9 | 0 | 0 | 1 | 0 | 10 | 90% |
+| B.8 Maintainer SDK | 10 | 0 | 0 | 0 | 0 | 10 | 100% |
 | B.9 Client SDK gaps | 7 | 0 | 0 | 1 | 0 | 8 | 88% |
 | B.10 Server AI ADMIN | 2 | 0 | 0 | 0 | 1 | 3 | 67% |
 | B.11 Istio MCP | 9 | 0 | 0 | 0 | 0 | 9 | 100% |
-| **Total** | 200 | 0 | 0 | 2 | 4 | 206 | 97% |
+| **Total** | 201 | 0 | 0 | 1 | 4 | 206 | 98% |
 
 > Recomputed from the F-ID rows on 2026-11-10 (`scripts/compat_check.py` enforces
 > this table). Initial verification was 2025-08-08; the maintainer SDK rows were

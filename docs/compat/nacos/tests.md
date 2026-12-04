@@ -1,13 +1,15 @@
 # Nacos Test Inventory
 
-Upstream baseline: **Nacos 3.3.0 GA (released 2026-10-29)**, verified against the
-official Maven Central `-sources.jar`. The local `~/work/github/easynet-cn/nacos`
-checkout now contains the GA release commit `b64bc9118` (`Prepare 3.3.0
-release`) and reports `<revision>3.3.0</revision>`; HEAD `d1b97bc3e` is 11
-commits past that release, so it is a **post-GA develop snapshot**, not the GA
-contract. It still has zero local tags. The batata E2E matrix is pinned to Java
-SDK **3.3.0** (`sdk-tests/nacos-java-tests/pom.xml`); see
-`docs/compat/review-report.md` §8 for the post-GA drift.
+Upstream baseline: **Nacos 3.3.1 GA (released 2026-11-27)**. The local
+`~/work/github/easynet-cn/nacos` checkout contains the release revision
+`a82b95acd29f0a69c6701b4c7d9e68d423c58458` (`Bump revision to 3.3.1`); the
+release range is `b64bc9118..a82b95acd`. Local HEAD `d58e2bf4c` is beyond the
+release, so it is **post-release develop**, not the declared contract. The
+batata E2E matrix and Java protocol suite are pinned to Java SDK **3.3.1**
+(`sdk-tests/nacos-java-tests/pom.xml`,
+`sdk-tests/java-protocol-tests/pom.xml`); see `docs/compat/review-report.md`
+§39 for the 3.3.1 sync. The 3.3.1-pinned matrix has not been re-run yet, so
+counts below retain their earlier 3.3.0 evidence.
 
 > Maps upstream Nacos API contract tests to batata F-IDs.
 > These T-IDs track **literal ports of upstream IT cases**. They are **not** a

@@ -142,7 +142,24 @@ async fn debug_prompt_stream(
 // Config Endpoints
 // ============================================================================
 
-/// Simplified config response (only expose safe fields)
+/// Connection metadata exposed by the console config view. The credential is
+/// never included; only its presence and origin are reported.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CopilotConnectionInfo {
+    name: String,
+    provider_id: &'static str,
+    display_name: &'static str,
+    model: String,
+    source: &'static str,
+    enabled: bool,
+    available: bool,
+    unavailable_reason: Option<String>,
+    api_key_configured: bool,
+    actual_source: Option<&'static str>,
+}
+
+/// Nacos 3.3.1 console config view: masked key plus connection metadata.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CopilotConfigResponse {
@@ -151,9 +168,15 @@ struct CopilotConfigResponse {
     base_url: Option<String>,
     studio_url: Option<String>,
     studio_project: String,
+    selected_connection: Option<String>,
+    effective_selected_connection: Option<String>,
+    selected_connection_source: &'static str,
+    active_connection: Option<String>,
+    connections: Vec<CopilotConnectionInfo>,
 }
 
-/// Config update request
+/// Config update request. Every field is optional so an absent field keeps the
+/// stored value, matching upstream's three-state API key semantics.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CopilotConfigUpdateRequest {
@@ -162,6 +185,129 @@ struct CopilotConfigUpdateRequest {
     base_url: Option<String>,
     studio_url: Option<String>,
     studio_project: Option<String>,
+    selected_connection: Option<String>,
+}
+
+const LEGACY_CONNECTION: &str = "legacy";
+const MASKED_VALUE: &str = "******";
+
+/// Upstream `PluginConfigMasker.mask` for sensitive values. The marker is
+/// deliberately reused so a round-trip of the masked value is recognized as
+/// "unchanged" by [`is_masked_api_key`].
+fn mask_api_key(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    match chars.len() {
+        0..=2 => MASKED_VALUE.to_string(),
+        3..=8 => format!("{}{}{}", chars[0], MASKED_VALUE, chars[chars.len() - 1]),
+        _ => {
+            let len = chars.len();
+            format!(
+                "{}{}{}{}{}",
+                chars[0],
+                chars[1],
+                MASKED_VALUE,
+                chars[len - 2],
+                chars[len - 1]
+            )
+        }
+    }
+}
+
+fn is_masked_api_key(value: &str) -> bool {
+    value.contains(MASKED_VALUE)
+}
+
+/// Resolve the stored key and clear marker from a console submission.
+fn resolve_api_key_update(
+    current: &CopilotConfig,
+    submitted: Option<&str>,
+) -> (Option<String>, Option<bool>) {
+    match submitted {
+        None => (current.api_key.clone(), current.api_key_cleared),
+        Some(value) if is_masked_api_key(value) => {
+            (current.api_key.clone(), current.api_key_cleared)
+        }
+        Some(value) if value.trim().is_empty() => {
+            if current
+                .api_key
+                .as_deref()
+                .is_some_and(|key| !key.is_empty())
+            {
+                (Some(String::new()), Some(true))
+            } else {
+                (current.api_key.clone(), current.api_key_cleared)
+            }
+        }
+        Some(value) => (Some(value.to_string()), None),
+    }
+}
+
+fn env_api_key(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// Batata exposes the stored/env credential as the upstream `legacy`
+/// connection. Deployment-defined connections are not part of this build.
+fn legacy_connection(config: &CopilotConfig) -> CopilotConnectionInfo {
+    let effective_key = config.effective_api_key();
+    let api_key_configured = effective_key.is_some();
+    let actual_source = if !api_key_configured {
+        None
+    } else if config.api_key_cleared != Some(true)
+        && (env_api_key("NACOS_COPILOT_API_KEY").is_some()
+            || env_api_key("DASHSCOPE_API_KEY").is_some())
+    {
+        Some("ENVIRONMENT")
+    } else if config.api_key.is_some() {
+        Some("CONSOLE")
+    } else {
+        None
+    };
+
+    CopilotConnectionInfo {
+        name: LEGACY_CONNECTION.to_string(),
+        provider_id: "dashscope",
+        display_name: "Legacy DashScope",
+        model: config.model.clone(),
+        source: "LEGACY",
+        enabled: true,
+        available: api_key_configured,
+        unavailable_reason: if api_key_configured {
+            None
+        } else {
+            Some("No API key configured".to_string())
+        },
+        api_key_configured,
+        actual_source,
+    }
+}
+
+fn build_config_response(config: &CopilotConfig) -> CopilotConfigResponse {
+    let connection = legacy_connection(config);
+    let selected = config
+        .selected_connection
+        .as_deref()
+        .filter(|name| !name.trim().is_empty());
+    let effective_selected = selected
+        .filter(|name| name.eq_ignore_ascii_case(LEGACY_CONNECTION))
+        .map(|_| LEGACY_CONNECTION.to_string());
+    let active_connection = config
+        .enabled
+        .then(|| connection.available.then(|| LEGACY_CONNECTION.to_string()))
+        .flatten();
+
+    CopilotConfigResponse {
+        api_key: config.api_key.as_deref().map(mask_api_key),
+        model: config.model.clone(),
+        base_url: config.base_url.clone(),
+        studio_url: config.studio_url.clone(),
+        studio_project: config.studio_project.clone(),
+        selected_connection: selected.map(str::to_string),
+        effective_selected_connection: effective_selected,
+        selected_connection_source: if selected.is_some() { "STORED" } else { "NONE" },
+        active_connection,
+        connections: vec![connection],
+    }
 }
 
 /// GET /v3/console/copilot/config — Get copilot configuration
@@ -180,23 +326,7 @@ async fn get_config(
     );
 
     let config = agent_manager.get_config().await;
-
-    // Mask API key for security (show only last 4 chars)
-    let masked_key = config.api_key.as_ref().map(|k| {
-        if k.len() > 4 {
-            format!("{}...{}", &k[..3], &k[k.len() - 4..])
-        } else {
-            "****".to_string()
-        }
-    });
-
-    HttpResponse::Ok().json(Result::success(CopilotConfigResponse {
-        api_key: masked_key,
-        model: config.model,
-        base_url: config.base_url,
-        studio_url: config.studio_url,
-        studio_project: config.studio_project,
-    }))
+    HttpResponse::Ok().json(Result::success(build_config_response(&config)))
 }
 
 /// POST /v3/console/copilot/config — Save copilot configuration
@@ -223,14 +353,59 @@ async fn save_config(
     };
 
     let update = body.into_inner();
+    let current = agent_manager.get_config().await;
+
+    // Three-state API key: absent/masked keeps the stored key, a new value
+    // replaces it, and an empty value clears a stored key while suppressing
+    // the environment fallback for the legacy connection.
+    let (api_key, api_key_cleared) = resolve_api_key_update(&current, update.api_key.as_deref());
+
+    let selected_connection = match update.selected_connection.as_deref() {
+        None => current.selected_connection.clone(),
+        Some(value) if value.trim().is_empty() => None,
+        Some(value) if value.trim().eq_ignore_ascii_case(LEGACY_CONNECTION) => {
+            Some(LEGACY_CONNECTION.to_string())
+        }
+        Some(value) => {
+            return Result::<()>::http_bad_request(
+                &batata_common::error::PARAMETER_VALIDATE_ERROR,
+                format!("Copilot connection [{}] does not exist", value.trim()),
+            );
+        }
+    };
+
+    let prospective = CopilotConfig {
+        api_key: api_key.clone(),
+        api_key_cleared,
+        selected_connection: selected_connection.clone(),
+        ..current.clone()
+    };
+    if selected_connection.is_some() {
+        let connection = legacy_connection(&prospective);
+        if !connection.available {
+            return Result::<()>::http_bad_request(
+                &batata_common::error::PARAMETER_VALIDATE_ERROR,
+                format!(
+                    "Copilot connection [{}] is unavailable: {}",
+                    LEGACY_CONNECTION,
+                    connection
+                        .unavailable_reason
+                        .unwrap_or_else(|| "unknown reason".to_string())
+                ),
+            );
+        }
+    }
+
     let config = CopilotConfig {
         enabled: true,
-        api_key: update.api_key,
+        api_key,
+        api_key_cleared,
         model: update.model.unwrap_or_default(),
         base_url: update.base_url,
         studio_url: update.studio_url,
         studio_project: update.studio_project.unwrap_or_default(),
         default_namespace: String::new(),
+        selected_connection,
     };
 
     match agent_manager.update_config(config).await {
@@ -284,4 +459,83 @@ pub fn console_routes() -> actix_web::Scope {
         .service(debug_prompt_stream)
         .service(get_config)
         .service(save_config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_key_mask_uses_upstream_marker() {
+        assert_eq!(mask_api_key("ab"), MASKED_VALUE);
+        assert_eq!(mask_api_key("abcdef"), "a******f");
+        assert_eq!(mask_api_key("abcdefghij"), "ab******ij");
+    }
+
+    #[test]
+    fn masked_submission_keeps_stored_key() {
+        let current = CopilotConfig {
+            api_key: Some("abcdefghij".to_string()),
+            ..Default::default()
+        };
+        let masked = mask_api_key("abcdefghij");
+        assert_eq!(
+            resolve_api_key_update(&current, Some(&masked)),
+            (Some("abcdefghij".to_string()), None)
+        );
+    }
+
+    #[test]
+    fn blank_submission_clears_only_a_stored_key() {
+        let stored = CopilotConfig {
+            api_key: Some("old".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_api_key_update(&stored, Some("   ")),
+            (Some(String::new()), Some(true))
+        );
+
+        let empty = CopilotConfig::default();
+        assert_eq!(resolve_api_key_update(&empty, Some("")), (None, None));
+    }
+
+    #[test]
+    fn config_response_exposes_upstream_connection_fields() {
+        let config = CopilotConfig {
+            api_key: Some("abcdefghij".to_string()),
+            api_key_cleared: Some(true),
+            selected_connection: Some("legacy".to_string()),
+            ..Default::default()
+        };
+        let response = build_config_response(&config);
+
+        assert_eq!(response.api_key.as_deref(), Some("ab******ij"));
+        assert_eq!(response.selected_connection.as_deref(), Some("legacy"));
+        assert_eq!(
+            response.effective_selected_connection.as_deref(),
+            Some("legacy")
+        );
+        assert_eq!(response.selected_connection_source, "STORED");
+        assert_eq!(response.active_connection.as_deref(), Some("legacy"));
+        assert_eq!(response.connections.len(), 1);
+        let connection = &response.connections[0];
+        assert_eq!(connection.name, "legacy");
+        assert_eq!(connection.source, "LEGACY");
+        assert!(connection.api_key_configured);
+        assert_eq!(connection.actual_source, Some("CONSOLE"));
+    }
+
+    #[test]
+    fn config_response_reports_unavailable_legacy_connection() {
+        let config = CopilotConfig {
+            api_key_cleared: Some(true),
+            ..Default::default()
+        };
+        let response = build_config_response(&config);
+        assert!(response.active_connection.is_none());
+        assert_eq!(response.selected_connection_source, "NONE");
+        assert!(!response.connections[0].available);
+        assert_eq!(response.connections[0].actual_source, None);
+    }
 }

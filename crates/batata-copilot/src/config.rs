@@ -16,9 +16,13 @@ pub struct CopilotConfig {
     /// Whether the copilot is enabled.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// LLM API key (env var takes precedence over this value).
+    /// LLM API key (env var takes precedence unless the console cleared it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// Set when the console explicitly cleared the stored key; suppresses the
+    /// process-environment fallback for the legacy connection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_cleared: Option<bool>,
     /// LLM model name (e.g. `qwen-turbo`).
     #[serde(default = "default_model")]
     pub model: String,
@@ -34,6 +38,9 @@ pub struct CopilotConfig {
     /// Default namespace for copilot operations.
     #[serde(default = "default_namespace")]
     pub default_namespace: String,
+    /// Connection selected in the console. `None` uses the default order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_connection: Option<String>,
 }
 
 impl Default for CopilotConfig {
@@ -41,11 +48,13 @@ impl Default for CopilotConfig {
         Self {
             enabled: true,
             api_key: None,
+            api_key_cleared: None,
             model: default_model(),
             base_url: None,
             studio_url: None,
             studio_project: default_studio_project(),
             default_namespace: default_namespace(),
+            selected_connection: None,
         }
     }
 }
@@ -56,20 +65,26 @@ impl CopilotConfig {
         self.enabled && self.api_key.as_ref().is_some_and(|k| !k.is_empty())
     }
 
-    /// Resolve the effective API key (env var takes precedence)
+    /// Resolve the effective API key (env var takes precedence).
+    ///
+    /// Nacos 3.3.1 stores an explicit clear marker: once an operator clears
+    /// the console key, the legacy connection must not silently fall back to
+    /// the process environment again.
     pub fn effective_api_key(&self) -> Option<String> {
-        // Environment variable takes priority
-        if let Ok(key) = std::env::var("NACOS_COPILOT_API_KEY")
-            && !key.is_empty()
-        {
-            return Some(key);
+        self.effective_api_key_with_env(|name| std::env::var(name).ok())
+    }
+
+    fn effective_api_key_with_env(&self, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+        if self.api_key_cleared != Some(true) {
+            for name in ["NACOS_COPILOT_API_KEY", "DASHSCOPE_API_KEY"] {
+                if let Some(key) = env(name)
+                    && !key.is_empty()
+                {
+                    return Some(key);
+                }
+            }
         }
-        if let Ok(key) = std::env::var("DASHSCOPE_API_KEY")
-            && !key.is_empty()
-        {
-            return Some(key);
-        }
-        self.api_key.clone()
+        self.api_key.clone().filter(|key| !key.is_empty())
     }
 
     /// Resolve the effective base URL for the LLM API
@@ -151,5 +166,75 @@ impl CopilotConfigStorage {
             .await?;
         debug!("Saved copilot configuration");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_map<'a>(entries: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            entries
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_string())
+        }
+    }
+
+    #[test]
+    fn stored_key_is_used_when_environment_has_no_key() {
+        let config = CopilotConfig {
+            api_key: Some("stored".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.effective_api_key_with_env(env_map(&[])).as_deref(),
+            Some("stored")
+        );
+    }
+
+    #[test]
+    fn environment_key_takes_precedence_until_explicitly_cleared() {
+        let config = CopilotConfig {
+            api_key: Some("stored".to_string()),
+            ..Default::default()
+        };
+        let env = env_map(&[("NACOS_COPILOT_API_KEY", "from-env")]);
+        assert_eq!(
+            config.effective_api_key_with_env(&env).as_deref(),
+            Some("from-env")
+        );
+
+        let cleared = CopilotConfig {
+            api_key_cleared: Some(true),
+            ..config
+        };
+        assert_eq!(
+            cleared.effective_api_key_with_env(&env).as_deref(),
+            Some("stored")
+        );
+    }
+
+    #[test]
+    fn clearing_an_unset_key_does_not_invent_a_credential() {
+        let config = CopilotConfig {
+            api_key_cleared: Some(true),
+            ..Default::default()
+        };
+        let env = env_map(&[("DASHSCOPE_API_KEY", "from-env")]);
+        assert_eq!(config.effective_api_key_with_env(&env), None);
+    }
+
+    #[test]
+    fn selected_connection_round_trips_via_serde() {
+        let config = CopilotConfig {
+            selected_connection: Some("legacy".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&config).expect("serialize copilot config");
+        assert!(json.contains("\"selectedConnection\":\"legacy\""));
+        let parsed: CopilotConfig = serde_json::from_str(&json).expect("parse copilot config");
+        assert_eq!(parsed.selected_connection.as_deref(), Some("legacy"));
     }
 }

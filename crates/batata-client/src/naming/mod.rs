@@ -289,6 +289,7 @@ impl BatataNamingService {
             clusters: clusters.to_string(),
             instances: hosts,
             diff: None,
+            from_push: false,
         };
         Ok(wrapper.filter_event(&initial).instances)
     }
@@ -755,6 +756,7 @@ impl BatataNamingService {
                 clusters: req.service_info.clusters.clone(),
                 instances: req.service_info.hosts.clone(),
                 diff,
+                from_push: true,
             };
 
             for listener in listeners {

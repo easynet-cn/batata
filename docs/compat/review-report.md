@@ -1,4 +1,4 @@
-# Client SDK compatibility review — 2026-11-09 (updated 2026-11-10)
+# Client SDK compatibility review — 2026-11-09 (updated 2026-12-04)
 
 **Scope**: `crates/batata-client` and `crates/batata-maintainer-client`
 against the upstream **Nacos Java client SDK** (`api/`, `client/`,
@@ -20,17 +20,19 @@ more (section 8).
 
 ## 1. Baseline alignment
 
-**Decision (2026-11-09): align with Nacos 3.3.0 GA.** The official release
-history lists 3.3.0 as the current GA (2026-10-29); `nacos-client:3.3.0` and
-`nacos-maintainer-client:3.3.0` are on Maven Central. The earlier `3.3.0-RC`
-label described a pre-release candidate, not a release.
+**Decision (2026-12-04): align with Nacos 3.3.1 GA.** The upstream revision
+bump `a82b95acd` (`Bump revision to 3.3.1`, 2026-11-27) is on Maven Central as
+`nacos-client:3.3.1` / `nacos-maintainer-client:3.3.1`. The earlier decision to
+align with `3.3.0` GA is retained below as historical evidence; section 39
+records the 3.3.1 delta and what batata changed.
 
 | Where | Version | Meaning |
 |-------|---------|---------|
-| Alignment target | `3.3.0` GA | Declared in `docs/compat/{README.md,nacos/features.md,nacos/tests.md}` |
-| `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.0` | Java SDK pinned in batata's E2E matrix (bumped from 3.2.4) |
-| `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.0` | Version batata reports as its Nacos compatibility target (bumped from 3.2.3) |
-| `~/work/github/easynet-cn/nacos` develop | `3.3.0` @ `d1b97bc3e` (2026-11-09) | Post-GA develop snapshot; GA release commit `b64bc9118` is now in local history |
+| Alignment target | `3.3.1` GA | Declared in `docs/compat/{README.md,nacos/features.md,nacos/tests.md}` |
+| `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.1` | Java SDK pinned in batata's E2E matrix |
+| `sdk-tests/java-protocol-tests/pom.xml:19` | `3.3.1` | Java protocol-suite SDK, pinned together with the E2E matrix |
+| `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.1` | Version batata reports as its Nacos compatibility target |
+| `~/work/github/easynet-cn/nacos` | `3.3.1` @ `a82b95acd`; HEAD `d58e2bf4c` is post-release develop | Reference config pin remains at the release revision |
 
 The GA contract was originally verified from the official `-sources.jar` of
 `nacos-api`, `nacos-client` and `nacos-maintainer-client` 3.3.0 on Maven
@@ -3648,3 +3650,71 @@ description mapping; the client `ConfigBasicInfo` test now asserts non-empty
 fail (`20` vs `5`, `String("42")` vs `Number(42)`), so the mutants are killed.
 Unit counts: `batata-api` 57→58, `batata-config` 127→129, `batata-console`
 60→62; `batata-client` stayed 420 with the existing test extended.
+
+## 39. Nacos 3.3.1 release sync (2026-12-04, uncommitted)
+
+**Scope.** Upstream release range `b64bc9118..a82b95acd` (3.3.0 GA → 3.3.1,
+revision bump 2026-11-27), plus the post-bump develop-only range
+`a82b95acd..d58e2bf4c` that was explicitly classified as **not** part of the
+release. No `.proto` file changed in the release range, so the gRPC wire schema
+and SDK-facing generated types stay unchanged.
+
+**Decision on compatibility.** The user allowed dropping A2A legacy support if
+upstream had dropped it. Source verification of `A2aSecurityUtils.java` showed
+the opposite: `readCard()` retries the old flat `securityRequirements` map and
+`normalize()` keeps deprecated `security` synchronized with the canonical
+shape. Batata therefore mirrors upstream exactly rather than adding a
+batata-specific compatibility layer: canonical output is
+`{"schemes":{"oauth":{"list":[...]}}}`, legacy flat input is still readable,
+and both are normalized at the serde boundary.
+
+**Changes implemented.**
+
+- A2A: `StringList` / `SecurityRequirement` models, normalized `AgentCard`
+  security fields, expanded `AgentSkill`, and matching client / maintainer DTOs.
+- Lock: regression test pins the 3.3.1 `WRITE` + `SignType.LOCK` authorization
+  on `LockRequestHandler` (`*:*:lock/<key>`); batata already had the behavior.
+- Config: per-subscriber tenant on change push (refactored into a helper),
+  optional `changeMessage` (512 code points, blank ⇒ absent) through HTTP v2/v3,
+  gRPC `additionMap`, history DTOs and all persistence backends under
+  `extInfo.change_message`; namespace auth parsing uses only `namespaceId`.
+  `config_publish_with_change_message()` adds the maintainer SDK overload
+  without breaking the 12-argument form (`F-NAC-MAINT-009` → 🟢).
+- MCP Registry: `/v0` remotes are derived from canonical `frontProtocol`
+  (`mcp-streamable` → `streamable-http`, `mcp-sse` → `sse`), blank front
+  protocol falls back to the raw server protocol, endpoint URLs default to
+  `http`, lifecycle status moves to `_meta.official.status` (default `active`),
+  and top-level `status` is no longer emitted. Batata's existing flat `_meta`
+  envelope is retained as a pre-existing local shape.
+- Istio: first registration / initial config snapshot behavior was verified
+  against the existing polling bridge; no source change was needed because
+  `NacosXdsSource` emits `Updated` on first observation and
+  `build_istio_mcp_snapshot` injects `IstioConfigSourceEntry` on the initial
+  publish. Concurrent ServiceEntry generation is already safe via `DashMap`.
+- Copilot console: masked API key uses the upstream `******` marker with
+  three-state semantics (absent/masked keeps, new replaces, empty clears and
+  suppresses environment fallback), and the response exposes
+  `selectedConnection`, `effectiveSelectedConnection`,
+  `selectedConnectionSource`, `activeConnection` and sanitized `connections[]`.
+  Batata models only the upstream `legacy` connection; deployment-defined
+  connections remain out of scope.
+- Client SDK: `NamingEvent.from_push` marks server-push events and selectors
+  preserve the flag.
+
+**Version pin.** `conf/application.yml`, `deploy/k8s/configmap.yaml`, both Java
+poms and the compatibility headings now declare `3.3.1`.
+`docs/compat/nacos/conf/UPSTREAM_PIN.txt` remains at the release revision
+`a82b95acd29f0a69c6701b4c7d9e68d423c58458`; local HEAD is post-release, so
+`--check-refs` is the authoritative deterministic check.
+
+**Verification.** Targeted `cargo check`/`cargo test` passed for affected crates
+(A2A, lock, config, MCP Registry routes, Istio bridge, Copilot, naming events,
+maintainer publish). The final static gates now pass: `compat_check.py` reports
+586 feature rows / 1066 T-ID rows, 201/201 Nacos anchors and a consistent
+`3.3.1` target; `nacos_conf_drift.py --self-test` is 22/22 and `--check-refs`
+matches all three pinned reference files; `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`, and `git diff --check`
+are clean. `cargo test --workspace --exclude batata-integration-tests` completed
+in 2m55s with every test binary reporting `ok` and zero failures. The full
+regression gate and the 3.3.1-pinned Java matrix have **not** been run;
+`--check-upstream` remains expected to flag post-release develop movement.

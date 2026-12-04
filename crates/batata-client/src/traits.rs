@@ -303,6 +303,7 @@ pub trait NamingService: Send + Sync {
             clusters: clusters.to_string(),
             instances: hosts,
             diff: None,
+            from_push: false,
         };
         Ok(wrapper.filter_event(&initial).instances)
     }

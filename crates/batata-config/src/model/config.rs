@@ -13,6 +13,50 @@ use serde::{Deserialize, Serialize};
 
 use batata_persistence::entity;
 
+/// Maximum allowed length of an optional publish operation message, counted in
+/// Unicode scalar values (`String::chars()`), matching Java `codePointCount`.
+pub const MAX_CHANGE_MESSAGE_CODE_POINTS: usize = 512;
+
+/// Validate and normalize the optional publish message introduced in Nacos
+/// 3.3.1 (#10978). All-whitespace messages are treated as absent; longer
+/// messages are rejected with the upstream validation error text.
+pub fn normalize_change_message(message: Option<String>) -> Result<Option<String>, String> {
+    let Some(message) = message else {
+        return Ok(None);
+    };
+    if message.chars().count() > MAX_CHANGE_MESSAGE_CODE_POINTS {
+        return Err(format!(
+            "changeMessage must not exceed {MAX_CHANGE_MESSAGE_CODE_POINTS} Unicode code points"
+        ));
+    }
+    if message.chars().all(char::is_whitespace) {
+        return Ok(None);
+    }
+    Ok(Some(message))
+}
+
+/// Read the operation message from a history `ext_info` JSON blob written by
+/// [`with_change_message`].
+pub fn change_message_from_ext_info(ext_info: &str) -> Option<String> {
+    if ext_info.is_empty() {
+        return None;
+    }
+    serde_json::from_str::<serde_json::Value>(ext_info)
+        .ok()
+        .and_then(|value| value.get("change_message")?.as_str().map(str::to_string))
+}
+
+/// Attach an operation message to history `ext_info` without dropping existing
+/// metadata keys.
+pub fn with_change_message(ext_info: &mut serde_json::Value, message: Option<&str>) {
+    if let (Some(message), Some(object)) = (message, ext_info.as_object_mut()) {
+        object.insert(
+            "change_message".to_string(),
+            serde_json::Value::String(message.to_string()),
+        );
+    }
+}
+
 // Form structure for configuration creation/update requests
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -54,6 +98,8 @@ pub struct ConfigForm {
     pub r#type: String,
     /// The `schema` value.
     pub schema: Option<String>,
+    /// Optional publish operation message (Nacos 3.3.1).
+    pub change_message: Option<String>,
 }
 
 // Request metadata for configuration operations
@@ -679,6 +725,9 @@ pub struct ConfigHistoryDetailInfo {
     pub gray_name: String,
     /// Extended information for the config.
     pub ext_info: String,
+    /// Optional message attached to this publish operation (Nacos 3.3.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_message: Option<String>,
     /// The user who created the config.
     pub src_user: String,
     /// The source IP of the request.
@@ -704,7 +753,8 @@ impl From<ConfigHistoryInfo> for ConfigHistoryDetailInfo {
             op_type: value.op_type,
             publish_type: value.publish_type,
             gray_name: value.gray_name,
-            ext_info: value.ext_info,
+            ext_info: value.ext_info.clone(),
+            change_message: change_message_from_ext_info(&value.ext_info),
             src_user: value.src_user,
             src_ip: value.src_ip,
             created_time: value.created_time,
@@ -742,6 +792,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoded.id, 9);
+    }
+
+    #[test]
+    fn change_message_validation_matches_upstream_limits() {
+        assert_eq!(normalize_change_message(None).unwrap(), None);
+        assert_eq!(
+            normalize_change_message(Some("   \n\t ".to_string())).unwrap(),
+            None
+        );
+        assert_eq!(
+            normalize_change_message(Some("rollback after incident".to_string())).unwrap(),
+            Some("rollback after incident".to_string())
+        );
+        let too_long = "🙂".repeat(MAX_CHANGE_MESSAGE_CODE_POINTS + 1);
+        assert!(normalize_change_message(Some(too_long)).is_err());
+    }
+
+    #[test]
+    fn change_message_survives_ext_info_round_trip() {
+        let mut ext = serde_json::json!({"desc": "kept", "type": "yaml"});
+        with_change_message(&mut ext, Some("fix auth"));
+        let stored = ext.to_string();
+        assert_eq!(
+            change_message_from_ext_info(&stored).as_deref(),
+            Some("fix auth")
+        );
+        assert_eq!(ext["desc"], serde_json::json!("kept"));
+        assert_eq!(ext["type"], serde_json::json!("yaml"));
+        assert_eq!(change_message_from_ext_info("{}"), None);
+
+        let mut ext = serde_json::json!({});
+        with_change_message(&mut ext, Some("fix auth"));
+        let detail = ConfigHistoryDetailInfo::from(ConfigHistoryInfo {
+            ext_info: ext.to_string(),
+            ..Default::default()
+        });
+        assert_eq!(detail.change_message.as_deref(), Some("fix auth"));
     }
 
     #[test]

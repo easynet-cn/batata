@@ -921,4 +921,4 @@ batata.mesh.xds.default.listener.port: 15001
 # =============================================================================
 
 # Nacos compatibility version (the Nacos version that Batata is compatible with)
-nacos.version: 3.3.0
+nacos.version: 3.3.1

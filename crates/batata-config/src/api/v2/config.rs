@@ -22,7 +22,7 @@ use batata_server_common::{
 // again with `RUST_LOG=batata_config=debug`.
 use tracing::{debug, warn};
 
-use crate::model::config::ConfigBasicInfo;
+use crate::model::config::{ConfigBasicInfo, normalize_change_message};
 use crate::service::notifier::ConfigChangeNotifier;
 
 /// Default max gray versions per config (overridden by batata.config.gray.version.max_count)
@@ -244,6 +244,18 @@ pub async fn publish_config(
             String::new(),
         );
     }
+
+    let change_message = match normalize_change_message(form.change_message.clone()) {
+        Ok(message) => message,
+        Err(message) => {
+            return Result::<String>::http_response(
+                400,
+                error::PARAMETER_VALIDATE_ERROR.code,
+                message,
+                String::new(),
+            );
+        }
+    };
 
     // Enforce a hard byte cap plus the configured character limit. Clamp a
     // misconfigured negative `max_content` to zero so it can never disable the
@@ -469,7 +481,7 @@ pub async fn publish_config(
 
     // Normal (formal) config publish
     match persistence
-        .config_create_or_update(
+        .config_create_or_update_with_change_message(
             &form.data_id,
             &group,
             &namespace_id,
@@ -485,6 +497,7 @@ pub async fn publish_config(
             form.schema.as_deref().unwrap_or(""),
             &encrypted_key,
             cas_md5.as_deref(),
+            change_message.as_deref(),
         )
         .await
     {

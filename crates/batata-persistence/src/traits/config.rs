@@ -34,9 +34,31 @@ pub trait ConfigPersistence: Send + Sync {
         content: &str,
     ) -> anyhow::Result<Page<ConfigStorageData>>;
 
-    /// Create or update a config.
-    /// If `cas_md5` is Some, performs Compare-And-Swap: only updates if current MD5 matches.
-    /// Returns Err on CAS conflict (Nacos error code 20005 RESOURCE_CONFLICT).
+    /// Create or update a config, including an optional publish operation
+    /// message stored in the history record's `ext_info` (Nacos 3.3.1 #10978).
+    /// If `cas_md5` is Some, performs Compare-And-Swap.
+    #[allow(clippy::too_many_arguments)]
+    async fn config_create_or_update_inner(
+        &self,
+        data_id: &str,
+        group_id: &str,
+        tenant_id: &str,
+        content: &str,
+        app_name: &str,
+        src_user: &str,
+        src_ip: &str,
+        config_tags: &str,
+        desc: &str,
+        r#use: &str,
+        effect: &str,
+        r#type: &str,
+        schema: &str,
+        encrypted_data_key: &str,
+        cas_md5: Option<&str>,
+        change_message: Option<&str>,
+    ) -> anyhow::Result<bool>;
+
+    /// Create or update a config without an operation message.
     #[allow(clippy::too_many_arguments)]
     async fn config_create_or_update(
         &self,
@@ -55,7 +77,69 @@ pub trait ConfigPersistence: Send + Sync {
         schema: &str,
         encrypted_data_key: &str,
         cas_md5: Option<&str>,
-    ) -> anyhow::Result<bool>;
+    ) -> anyhow::Result<bool> {
+        self.config_create_or_update_inner(
+            data_id,
+            group_id,
+            tenant_id,
+            content,
+            app_name,
+            src_user,
+            src_ip,
+            config_tags,
+            desc,
+            r#use,
+            effect,
+            r#type,
+            schema,
+            encrypted_data_key,
+            cas_md5,
+            None,
+        )
+        .await
+    }
+
+    /// Create or update a config with an optional publish operation message.
+    #[allow(clippy::too_many_arguments)]
+    async fn config_create_or_update_with_change_message(
+        &self,
+        data_id: &str,
+        group_id: &str,
+        tenant_id: &str,
+        content: &str,
+        app_name: &str,
+        src_user: &str,
+        src_ip: &str,
+        config_tags: &str,
+        desc: &str,
+        r#use: &str,
+        effect: &str,
+        r#type: &str,
+        schema: &str,
+        encrypted_data_key: &str,
+        cas_md5: Option<&str>,
+        change_message: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        self.config_create_or_update_inner(
+            data_id,
+            group_id,
+            tenant_id,
+            content,
+            app_name,
+            src_user,
+            src_ip,
+            config_tags,
+            desc,
+            r#use,
+            effect,
+            r#type,
+            schema,
+            encrypted_data_key,
+            cas_md5,
+            change_message,
+        )
+        .await
+    }
 
     /// Delete a config
     #[allow(clippy::too_many_arguments)]

@@ -35,6 +35,7 @@ fn card() -> AgentCard {
             description: "code generation".to_string(),
             proficiency: 90,
             examples: vec![],
+            ..Default::default()
         }],
         default_input_modes: vec!["text".to_string()],
         default_output_modes: vec!["text".to_string()],

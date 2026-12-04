@@ -425,7 +425,7 @@ impl ConfigPersistence for EmbeddedPersistService {
         Ok(Page::new(total, page_no, page_size, page_items))
     }
 
-    async fn config_create_or_update(
+    async fn config_create_or_update_inner(
         &self,
         data_id: &str,
         group_id: &str,
@@ -442,6 +442,7 @@ impl ConfigPersistence for EmbeddedPersistService {
         schema: &str,
         encrypted_data_key: &str,
         cas_md5: Option<&str>,
+        change_message: Option<&str>,
     ) -> anyhow::Result<bool> {
         // Serialize the whole read -> CAS check -> WriteBatch sequence so two
         // concurrent publishes cannot both observe the same pre-write md5 and
@@ -506,15 +507,18 @@ impl ConfigPersistence for EmbeddedPersistService {
         };
 
         // Build ext_info JSON with config metadata (consistent with DB mode)
-        let ext_info = serde_json::json!({
+        let mut ext_info = serde_json::json!({
             "config_tags": config_tags,
             "desc": desc,
             "use": r#use,
             "effect": effect,
             "type": r#type,
             "schema": schema,
-        })
-        .to_string();
+        });
+        if let Some(message) = change_message {
+            ext_info["change_message"] = serde_json::Value::String(message.to_string());
+        }
+        let ext_info = ext_info.to_string();
 
         // For update, record the OLD content in history (before change)
         let (history_content, history_md5) = if is_update {
@@ -2092,6 +2096,44 @@ mod tests {
         let found = svc.config_history_find_by_id(history_id).await.unwrap();
         assert!(found.is_some());
         assert_eq!(found.unwrap().op_type, "D");
+    }
+
+    /// Nacos 3.3.1 stores the optional publish message in history ext_info.
+    #[tokio::test]
+    async fn test_config_change_message_persisted_in_history_ext_info() {
+        let (svc, _tmp) = create_test_service().await;
+        svc.config_create_or_update_with_change_message(
+            "change-msg-test",
+            "G",
+            "T",
+            "v1",
+            "",
+            "admin",
+            "127.0.0.1",
+            "",
+            "",
+            "",
+            "",
+            "text",
+            "",
+            "",
+            None,
+            Some("rollback after incident"),
+        )
+        .await
+        .unwrap();
+
+        let page = svc
+            .config_history_search_page("change-msg-test", "G", "T", 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.total_count, 1);
+        let ext: serde_json::Value =
+            serde_json::from_str(&page.page_items[0].ext_info).expect("ext_info JSON");
+        assert_eq!(
+            ext["change_message"],
+            serde_json::json!("rollback after incident")
+        );
     }
 
     // ==================== Config Gray Tests ====================

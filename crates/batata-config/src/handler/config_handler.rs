@@ -41,8 +41,10 @@ use crate::api::config_model::{
     ConfigQueryResponse, ConfigRemoveRequest, ConfigRemoveResponse,
 };
 use crate::handler::config_fuzzy_watch::{ConfigFuzzyWatchManager, ConfigFuzzyWatchPattern};
+use crate::model::config::normalize_change_message;
 use batata_api::grpc::Payload;
 use batata_api::remote::model::{RequestTrait, ResponseCode, ResponseTrait};
+use batata_common::ConfigSubscriberInfo;
 use batata_common::error;
 use batata_core::handler::rpc::{AuthRequirement, PayloadHandler};
 use batata_core::{GrpcResource, PermissionAction};
@@ -56,6 +58,21 @@ const DEFAULT_MAX_GRAY_VERSION_COUNT: usize = 10;
 /// Max concurrent background config-push tasks. Bounds fire-and-forget spawns
 /// and subscriber fan-out under high publish/remove load.
 const MAX_CONCURRENT_CONFIG_PUSH_TASKS: usize = 64;
+
+/// Build the change-notification payload for one subscriber.
+///
+/// Nacos 3.3.1 bugfix #16051: the tenant in a push must come from the
+/// subscriber's original namespace, never from a loop-scoped mutable variable
+/// shared with other subscribers. Keeping this per-subscriber conversion in
+/// one place makes the mixed empty/`public` case trivially testable.
+fn config_change_push_payload(
+    subscriber: &ConfigSubscriberInfo,
+    data_id: &str,
+    group: &str,
+) -> Payload {
+    ConfigChangeNotifyRequest::for_config(data_id, group, &subscriber.client_tenant)
+        .build_server_push_payload()
+}
 
 /// Shared semaphore limiting concurrent config-push tasks across all handlers.
 static CONFIG_PUSH_SEMAPHORE: LazyLock<Arc<Semaphore>> =
@@ -507,6 +524,7 @@ impl PayloadHandler for ConfigPublishHandler {
         let mut beta_ips = "";
         let mut tag = "";
         let mut cas_md5: Option<&str> = None;
+        let mut raw_change_message: Option<&str> = None;
 
         for (key, value) in &request.addition_map {
             match key.as_str() {
@@ -522,6 +540,7 @@ impl PayloadHandler for ConfigPublishHandler {
                 "betaIps" => beta_ips = value.as_str(),
                 "tag" => tag = value.as_str(),
                 "casMd5" => cas_md5 = Some(value.as_str()),
+                "changeMessage" => raw_change_message = Some(value.as_str()),
                 _ => {}
             }
         }
@@ -530,6 +549,20 @@ impl PayloadHandler for ConfigPublishHandler {
         if cas_md5.is_none() && !request.cas_md5.is_empty() {
             cas_md5 = Some(request.cas_md5.as_str());
         }
+
+        let change_message = match normalize_change_message(raw_change_message.map(str::to_string))
+        {
+            Ok(message) => message,
+            Err(message) => {
+                let mut response = ConfigPublishResponse::new();
+                response.response.request_id = request_id;
+                response.response.result_code = ResponseCode::Fail.code();
+                response.response.error_code = error::PARAMETER_VALIDATE_ERROR.code;
+                response.response.success = false;
+                response.response.message = message;
+                return Ok(response.build_payload());
+            }
+        };
 
         let src_ip = payload
             .metadata
@@ -750,7 +783,7 @@ impl PayloadHandler for ConfigPublishHandler {
 
         // Normal (formal) config publish
         match persistence
-            .config_create_or_update(
+            .config_create_or_update_with_change_message(
                 data_id,
                 group,
                 tenant,
@@ -766,6 +799,7 @@ impl PayloadHandler for ConfigPublishHandler {
                 schema,
                 encrypted_data_key,
                 cas_md5,
+                change_message.as_deref(),
             )
             .await
         {
@@ -1009,13 +1043,8 @@ impl ConfigPublishHandler {
                     .iter()
                     .map(|subscriber| {
                         let cm = &cm;
-                        let sub_tenant = &subscriber.client_tenant;
-                        let notification = ConfigChangeNotifyRequest::for_config(
-                            &data_id_owned,
-                            &group_owned,
-                            sub_tenant,
-                        );
-                        let p = notification.build_server_push_payload();
+                        let p =
+                            config_change_push_payload(subscriber, &data_id_owned, &group_owned);
                         let cid = subscriber.connection_id.clone();
                         async move {
                             if !cm.push_message(&cid, p).await {
@@ -1334,10 +1363,7 @@ impl ConfigRemoveHandler {
                 .iter()
                 .map(|subscriber| {
                     let cm = &self.connection_manager;
-                    let sub_tenant = &subscriber.client_tenant;
-                    let notification =
-                        ConfigChangeNotifyRequest::for_config(data_id, group, sub_tenant);
-                    let p = notification.build_server_push_payload();
+                    let p = config_change_push_payload(subscriber, data_id, group);
                     let cid = subscriber.connection_id.clone();
                     async move {
                         if !cm.push_message(&cid, p).await {
@@ -2065,6 +2091,41 @@ impl PayloadHandler for ClientConfigMetricHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Upstream #16051: a namespace-transfer subscriber (empty tenant) and a
+    /// `public` subscriber on the same config must each receive their own
+    /// tenant in the push, never a value mutated by an earlier iteration.
+    #[test]
+    fn test_config_change_push_uses_each_subscriber_tenant() {
+        let empty_tenant = ConfigSubscriberInfo {
+            connection_id: "conn-empty".to_string(),
+            client_ip: "127.0.0.1".to_string(),
+            md5: "md5-1".to_string(),
+            client_tenant: String::new(),
+        };
+        let public_tenant = ConfigSubscriberInfo {
+            connection_id: "conn-public".to_string(),
+            client_ip: "127.0.0.2".to_string(),
+            md5: "md5-2".to_string(),
+            client_tenant: "public".to_string(),
+        };
+
+        let first = ConfigChangeNotifyRequest::from(&config_change_push_payload(
+            &empty_tenant,
+            "app.yaml",
+            "DEFAULT_GROUP",
+        ));
+        let second = ConfigChangeNotifyRequest::from(&config_change_push_payload(
+            &public_tenant,
+            "app.yaml",
+            "DEFAULT_GROUP",
+        ));
+
+        assert_eq!(first.tenant, "");
+        assert_eq!(second.tenant, "public");
+        assert_eq!(first.data_id, "app.yaml");
+        assert_eq!(second.group, "DEFAULT_GROUP");
+    }
 
     fn sample_query_response() -> ConfigQueryResponse {
         let mut response = ConfigQueryResponse::new();

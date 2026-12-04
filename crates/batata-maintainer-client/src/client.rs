@@ -1317,6 +1317,43 @@ impl MaintainerClient {
         schema: &str,
         encrypted_data_key: &str,
     ) -> anyhow::Result<bool> {
+        self.config_publish_with_change_message(
+            data_id,
+            group_name,
+            namespace_id,
+            content,
+            app_name,
+            config_tags,
+            desc,
+            r#use,
+            effect,
+            r#type,
+            schema,
+            encrypted_data_key,
+            None,
+        )
+        .await
+    }
+
+    /// Publish a configuration with Nacos 3.3.1's optional `changeMessage`.
+    ///
+    /// The message is stored in history `extInfo`, not as a new config column.
+    pub async fn config_publish_with_change_message(
+        &self,
+        data_id: &str,
+        group_name: &str,
+        namespace_id: &str,
+        content: &str,
+        app_name: &str,
+        config_tags: &str,
+        desc: &str,
+        r#use: &str,
+        effect: &str,
+        r#type: &str,
+        schema: &str,
+        encrypted_data_key: &str,
+        change_message: Option<&str>,
+    ) -> anyhow::Result<bool> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Form<'a> {
@@ -1332,6 +1369,8 @@ impl MaintainerClient {
             r#type: &'a str,
             schema: &'a str,
             encrypted_data_key: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            change_message: Option<&'a str>,
         }
 
         let response: ApiResponse<bool> = self
@@ -1351,6 +1390,7 @@ impl MaintainerClient {
                     r#type,
                     schema,
                     encrypted_data_key,
+                    change_message,
                 },
             )
             .await?;

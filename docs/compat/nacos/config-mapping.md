@@ -7,7 +7,7 @@ Nacos files into `conf/`.
 - Upstream Nacos source: `distribution/conf/` (see the local checkout, e.g. `~/work/github/easynet-cn/nacos`)
 - Upstream Nacos binary distribution: `~/work/nacos/conf/`
 - Nacos reference files kept for comparison: [`conf/`](conf/) in this directory
-- Upstream pin: [`UPSTREAM_PIN.txt`](conf/UPSTREAM_PIN.txt) = `a82b95acd29f0a69c6701b4c7d9e68d423c58458` (post-3.3.0-GA revision; the compatibility baseline itself remains 3.3.0 GA)
+- Upstream pin: [`UPSTREAM_PIN.txt`](conf/UPSTREAM_PIN.txt) = `a82b95acd29f0a69c6701b4c7d9e68d423c58458` (Nacos 3.3.1 release revision; the compatibility baseline is 3.3.1 GA)
 - Verify the pinned bytes: `python3 scripts/nacos_conf_drift.py --check-refs` (wired into `regression.sh --only check`)
 - Detect upstream movement before a re-sync: `NACOS_SRC=~/work/github/easynet-cn/nacos python3 scripts/nacos_conf_drift.py --check-upstream`
 - To diff Batata's runtime config against a local Nacos distribution: `scripts/diff-nacos-conf.sh`. It defaults to `~/work/nacos`; set `NACOS_CONF` to a source checkout's `distribution/conf` to compare against source HEAD. The binary distribution can lag the source, so prefer the pin checks above for the reference files.

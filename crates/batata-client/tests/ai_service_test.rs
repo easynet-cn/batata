@@ -141,7 +141,7 @@ async fn test_ai_service_read_paths_and_cache() {
     let card = service.get_agent_card("ns-1", "my-agent").await.unwrap();
     assert_eq!(card.agent_name, "my-agent");
     assert!(card.capabilities.streaming);
-    assert_eq!(card.security_requirements.len(), 1);
+    assert_eq!(card.security_requirements.as_ref().map(Vec::len), Some(1));
     let agent_page = service.list_agent_cards("ns-1", 3, 10).await.unwrap();
     assert_eq!(agent_page.total_count, 1);
     assert_eq!(agent_page.page_items[0].agent_name, "my-agent");
