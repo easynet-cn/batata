@@ -1,5 +1,7 @@
 # Batata
 
+![Batata console demo: Nacos-compatible config/service, Consul KV/Catalog/Health, Apollo Apps/Items/Releases](docs/assets/batata-demo-en.gif)
+
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/easynet-cn/batata/ci.yml?branch=main)](https://github.com/easynet-cn/batata/actions)
@@ -8,6 +10,10 @@
 service management platform written in Rust. It is a drop-in replacement for
 [Nacos](https://nacos.io/) (V2/V3), with additional compatibility for
 [Consul](https://www.consul.io/) and [Apollo](https://github.com/apolloconfig/apollo).
+
+> One console, three protocol surfaces: **Nacos V2/V3** (config/service/AI registry),
+> **Consul** (KV/Catalog/Health/ACL), and **Apollo** (Apps/Items/Releases).
+> [Watch the MP4](docs/assets/batata-demo-en.mp4) · [Compatibility matrix](docs/compat/)
 
 [中文文档](README_CN.md)
 
@@ -52,7 +58,18 @@ The web console is a separate frontend project:
 - Build the UI and place its output in `console-ui/`; the console server serves it
   (controlled by `batata.console.ui.enabled`, enabled by default)
 - Console UI is available in `merged` (default) and `console` deployment modes
-- Access it at **`http://localhost:8081/`** after startup
+- Access it at **`http://localhost:8081/`** after startup. On a fresh instance you
+  will be asked to initialize an admin user first, then sign in on the login page:
+
+  ![Batata console login](docs/assets/console-login-en.png)
+
+- The top provider switcher exposes **BATATA** (the Nacos V2/V3-compatible surface),
+  **CONSUL**, and **APOLLO**. Consul and Apollo appear only when enabled, e.g.:
+
+  ```bash
+  BATATA_PLUGIN_CONSUL_ENABLED=true BATATA_PLUGIN_APOLLO_ENABLED=true \
+    ./scripts/startup.sh -m standalone -p embedded
+  ```
 
 Ports are separated by role — the console port serves the UI only and does **not**
 expose the Nacos-compatible data APIs:
@@ -140,7 +157,11 @@ MySQL / PostgreSQL setups: [`docs/database.md`](docs/database.md)
 | Nacos gRPC | Full | Bidirectional streaming |
 | Nacos AI / MCP Registry | ~91% | MCP, Skill, AgentSpec, A2A, Prompt — [`docs/compat/nacos/ai/`](docs/compat/nacos/ai/) |
 | Consul | Full | Agent, Health, Catalog, KV, ACL |
-| Apollo | ~85% | Config/Admin/OpenAPI ported — [`docs/compat/apollo/`](docs/compat/apollo/) |
+| Apollo | Supported | Config/Admin/OpenAPI ported — [`docs/compat/apollo/`](docs/compat/apollo/) |
+
+Console evidence: [Nacos config](docs/compat/nacos/console-config.png) ·
+[Consul catalog](docs/compat/consul/console-catalog.png) ·
+[Apollo items](docs/compat/apollo/console-items.png)
 
 Client SDK examples: [`docs/api.md`](docs/api.md#client-sdk-examples)
 

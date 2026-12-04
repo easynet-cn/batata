@@ -1,5 +1,7 @@
 # Batata
 
+![Batata 控制台演示：Nacos 兼容配置/服务、Consul KV/Catalog/Health、Apollo Apps/Items/Releases](docs/assets/batata-demo-zh.gif)
+
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/easynet-cn/batata/ci.yml?branch=main)](https://github.com/easynet-cn/batata/actions)
@@ -7,6 +9,10 @@
 **Batata** 是一个基于 Rust 实现的高性能服务发现、配置管理和服务管理平台。
 它是 [Nacos](https://nacos.io/)（V2/V3）的替代方案，并额外兼容
 [Consul](https://www.consul.io/) 与 [Apollo](https://github.com/apolloconfig/apollo)。
+
+> 一个控制台，三种协议视角：**Nacos V2/V3**（配置/服务/AI 注册）、
+> **Consul**（KV/Catalog/Health/ACL）、**Apollo**（App/Item/Release）。
+> [观看 MP4](docs/assets/batata-demo-zh.mp4) · [兼容性矩阵](docs/compat/)
 
 [English Documentation](README.md)
 
@@ -51,7 +57,17 @@ Web 控制台是独立的前端项目：
 - 构建前端并将产物放入 `console-ui/` 目录，由 console server 托管
   （由 `batata.console.ui.enabled` 控制，默认开启）
 - 控制台 UI 在 `merged`（默认）和 `console` 部署模式下可用
-- 启动后访问 **`http://localhost:8081/`**
+- 启动后访问 **`http://localhost:8081/`**：首次启动需先初始化管理员用户，随后在登录页登录：
+
+  ![Batata 控制台登录页](docs/assets/console-login-zh.png)
+
+- 顶部 provider 切换器包含 **BATATA**（Nacos V2/V3 兼容面）、**CONSUL** 和 **APOLLO**；
+  后两者仅在启用插件后出现，例如：
+
+  ```bash
+  BATATA_PLUGIN_CONSUL_ENABLED=true BATATA_PLUGIN_APOLLO_ENABLED=true \
+    ./scripts/startup.sh -m standalone -p embedded
+  ```
 
 端口按职责分离——控制台端口只提供 UI，不暴露 Nacos 兼容的数据接口：
 
@@ -128,7 +144,11 @@ MySQL / PostgreSQL 配置见 [`docs/database.md`](docs/database.md)
 | Nacos V2 / V3 | 完整 | V1 有意不支持 |
 | Nacos gRPC | 完整 | 双向流式通信 |
 | Consul | 完整 | Agent、Health、Catalog、KV、ACL |
-| Apollo | ~81% | Config/Admin/OpenAPI 已移植 —— [`docs/compat/apollo/`](docs/compat/apollo/) |
+| Apollo | 支持 | Config/Admin/OpenAPI 已移植 —— [`docs/compat/apollo/`](docs/compat/apollo/) |
+
+控制台证据图：[Nacos 配置](docs/compat/nacos/console-config.png) ·
+[Consul Catalog](docs/compat/consul/console-catalog.png) ·
+[Apollo 配置项](docs/compat/apollo/console-items.png)
 
 客户端 SDK 示例见 [`docs/api.md`](docs/api.md#client-sdk-examples)
 
@@ -196,7 +216,7 @@ MySQL / PostgreSQL 配置见 [`docs/database.md`](docs/database.md)
 - [Consul](https://www.consul.io/) - KV 存储与服务发现 API 设计
 - [Apollo](https://github.com/apolloconfig/apollo) - Config Service / Admin Service / OpenAPI 设计
 - [batata-ui](https://github.com/easynet-cn/batata-ui) - Web 控制台前端
-- [OpenRaft](https://github.com/datafuselabs/openraft) - Raft 共识实现
+- [OpenRaft](https://github.com/databendlabs/openraft) - Raft 共识实现
 - [SeaORM](https://www.sea-ql.org/SeaORM/) - 异步 ORM 框架
 - [Actix-web](https://actix.rs/) - 高性能 Web 框架
 - [Tonic](https://github.com/hyperium/tonic) - gRPC 实现
