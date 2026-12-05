@@ -36,6 +36,12 @@ use super::types::{Entry, Membership, Snapshot, TypeConfig, Vote};
 /// snapshots stay well under this.
 const MAX_SNAPSHOT_STREAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
+/// `change_membership()` reports a committed config, not a completed leader
+/// handover. Keep the admin response honest about that distinction; see
+/// `RaftNode::change_membership` and openraft 0.10.2's leadership guide.
+const MEMBERSHIP_COMMIT_MESSAGE: &str =
+    "Membership change committed; removed-leader step-down may still be in progress";
+
 /// Remove a staged snapshot, ignoring the normal "already gone" case.
 async fn remove_snapshot_staging(path: &Path) {
     match tokio::fs::remove_file(path).await {
@@ -438,7 +444,7 @@ impl RaftService for RaftGrpcService {
                     super::telemetry::expect_transfer_election(
                         raft_node.node_id(),
                         term,
-                        super::telemetry::TRANSFER_ELECTION_WINDOW,
+                        raft_node.transfer_election_window(),
                     );
                 }
                 Ok(Response::new(ProtoTransferLeaderResponse {
@@ -737,7 +743,7 @@ impl RaftManagementService for RaftManagementGrpcService {
         match raft_node.change_membership(members).await {
             Ok(_) => Ok(Response::new(ChangeMembershipResponse {
                 success: true,
-                message: "Membership changed successfully".to_string(),
+                message: MEMBERSHIP_COMMIT_MESSAGE.to_string(),
             })),
             Err(e) => {
                 error!("Failed to change membership: {}", e);
@@ -824,11 +830,12 @@ impl RaftManagementService for RaftManagementGrpcService {
         let raft_node = self.get_raft().await?;
         let _req = request.into_inner();
 
-        // Call openraft's trigger().elect(false) to start a new election
-        // immediately (no pre-vote round). This causes this node (a follower)
-        // to become a candidate and start a new election term, which backs the
-        // `transfer_leader` admin handler.
-        match raft_node.raft().trigger().elect(false).await {
+        // Use PreVote (`elect(true)`), matching openraft 0.10.2's guidance:
+        // a forced `elect(false)` raises the term even when a healthy leader
+        // lease is still valid and can make that leader step down. This RPC is
+        // only used for leaderless recovery, where no lease suppresses the
+        // PreVote round, so recovery still works without a forced override.
+        match raft_node.raft().trigger().elect(true).await {
             Ok(_) => {
                 info!(
                     "Election triggered successfully on node {}",
@@ -922,13 +929,49 @@ mod tests {
             "for term in [successor_term, convergence_term]",
             "telemetry::expect_transfer_election(",
             "raft_node.node_id()",
-            "TRANSFER_ELECTION_WINDOW",
+            "raft_node.transfer_election_window()",
         ] {
             assert!(body.contains(token), "transfer handler lost `{token}`");
         }
         assert!(
             !body.contains("raft_node.metrics().current_term"),
             "transfer expectation must come from the authorizing vote, not stale local metrics"
+        );
+        assert!(
+            !body.contains("TRANSFER_ELECTION_WINDOW"),
+            "the window must follow the configured election timeout"
+        );
+    }
+
+    #[test]
+    fn membership_response_distinguishes_commit_from_leader_step_down() {
+        assert!(
+            MEMBERSHIP_COMMIT_MESSAGE.contains("committed"),
+            "membership response must not claim a completed handover"
+        );
+        assert!(
+            !MEMBERSHIP_COMMIT_MESSAGE.contains("successfully"),
+            "membership response must not imply the removed leader already stepped down"
+        );
+    }
+
+    #[test]
+    fn generic_election_rpc_uses_pre_vote_without_a_forced_override() {
+        let prod = include_str!("grpc_service.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section");
+        let start = prod
+            .find("async fn trigger_election(")
+            .expect("trigger_election handler is missing");
+        let body = &prod[start..start.saturating_add(1600).min(prod.len())];
+        assert!(
+            body.contains("trigger().elect(true)"),
+            "the generic election RPC must start with PreVote"
+        );
+        assert!(
+            !body.contains("trigger().elect(false)"),
+            "a forced election must not be reachable from the generic RPC"
         );
     }
 

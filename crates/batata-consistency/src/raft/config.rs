@@ -5,6 +5,7 @@
 //! comparison and the full derivation table live in `docs/raft-timing.md`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Configuration for Raft consensus protocol
@@ -36,7 +37,7 @@ pub struct RaftConfig {
     /// Scope: the channel-level ceiling for Raft gRPC calls, the fallback when
     /// openraft supplies a zero `RPCOption` TTL, the snapshot-timeout floor,
     /// and the `R` term in the election-cycle derivation. It does NOT bound an
-    /// individual heartbeat/AppendEntries/Vote RPC: openraft 0.10.1 passes
+    /// individual heartbeat/AppendEntries/Vote RPC: openraft 0.10.2 passes
     /// `heartbeat_interval` as `RPCOption::hard_ttl()` and the transport must
     /// honour `soft_ttl()`. See `docs/raft-timing.md`.
     pub rpc_request_timeout_ms: u64,
@@ -277,6 +278,32 @@ impl RaftConfig {
         }
     }
 
+    /// How long a transfer-authorized election stays eligible to explain a
+    /// steady-state election in the health tracker.
+    ///
+    /// The official 0.10.2 handover guide gives the source one sampled election
+    /// timeout (at most `E_max`) before it may start a recovery election; with
+    /// PreVote enabled, convergence can take one more maximum window. Add one
+    /// heartbeat of slack and never allow a shorter window than a full
+    /// election cycle. The marker is still scoped by node and term, so this is
+    /// not a blanket suppression of later elections.
+    pub fn transfer_election_window(&self) -> Duration {
+        let timing = self.timing();
+        let handover_and_convergence = timing
+            .election_timeout_max
+            .saturating_mul(2)
+            .saturating_add(self.heartbeat_interval());
+        handover_and_convergence.max(timing.election_cycle)
+    }
+
+    /// Bounded wait for an external observer to see a different leader.
+    ///
+    /// The official 0.10.2 guide waits `2 * election_timeout_max` and reads
+    /// the result from metrics, not from the handover call itself.
+    pub fn leader_change_wait(&self) -> Duration {
+        self.timing().election_timeout_max.saturating_mul(2)
+    }
+
     /// Check the timing invariants openraft and the write path rely on.
     ///
     /// Pure: T1 only publishes this contract, it does not change start-up
@@ -315,9 +342,9 @@ impl RaftConfig {
                 self.snapshot_transfer_timeout_ms, self.rpc_request_timeout_ms
             ));
         }
-        // openraft 0.10.1 hands `heartbeat_interval` to the network as the
+        // openraft 0.10.2 hands `heartbeat_interval` to the network as the
         // `RPCOption::hard_ttl()` for heartbeat and streaming replication
-        // (`core/heartbeat/worker.rs`, `replication/mod.rs`). `rpc_timeout` is
+        // (`core/heartbeat/heartbeat_send.rs`, `replication/mod.rs`). `rpc_timeout` is
         // only a channel-level ceiling: if it were tighter than the heartbeat,
         // the tonic endpoint timeout would fire before the transport could
         // honour `soft_ttl()`, and every heartbeat would look like a network
@@ -383,6 +410,19 @@ impl RaftConfig {
             snapshot_max_chunk_size: self.effective_snapshot_chunk_size() as u64,
             ..Default::default()
         }
+    }
+
+    /// Map to openraft's config and run upstream validation at the call site.
+    ///
+    /// `Raft::new()` only validates channel sizes; batata's own `validate()`
+    /// covers a subset of the upstream invariants. Both checks are required:
+    /// this one catches an invalid mapping, while `RaftConfig::validate()`
+    /// still fails fast before directories or RocksDB are opened.
+    pub fn validated_openraft_config(
+        &self,
+    ) -> Result<Arc<openraft::Config>, Box<dyn std::error::Error + Send + Sync>> {
+        let config = self.to_openraft_config().validate()?;
+        Ok(Arc::new(config))
     }
 }
 
@@ -708,7 +748,7 @@ mod tests {
         assert_eq!(openraft_config.enable_leader_restore, Some(false));
     }
 
-    /// openraft 0.10.1 reads `None` as `true` for `enable_leader_restore`, so
+    /// openraft 0.10.2 reads `None` as `true` for `enable_leader_restore`, so
     /// a restarted former leader campaigns immediately in a higher term. The
     /// regression matrix restarts nodes between its six combinations, where
     /// that only inflates terms. Removing the explicit `Some(false)` must turn
@@ -724,6 +764,61 @@ mod tests {
 
         // Document the upstream default this guard exists to override.
         assert_eq!(openraft::Config::default().enable_leader_restore, None);
+    }
+
+    /// A mapping that batata's own validator does not cover must still be
+    /// rejected before `Raft::new()` sees it.
+    #[test]
+    fn validated_openraft_config_rejects_an_invalid_mapping() {
+        let config = RaftConfig {
+            max_payload_entries: 0,
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok());
+        let err = config
+            .validated_openraft_config()
+            .expect_err("upstream validation must reject max_payload_entries=0");
+        assert!(
+            err.to_string().contains("max_payload_entries"),
+            "unexpected validation error: {err}"
+        );
+        assert!(RaftConfig::default().validated_openraft_config().is_ok());
+    }
+
+    /// Transfer and leader-change windows must grow with the configured
+    /// election timeout; the old fixed 5s / 2s constants were only correct
+    /// for the production defaults.
+    #[test]
+    fn derived_transfer_and_leader_wait_windows_follow_election_timeout() {
+        let production = RaftConfig {
+            election_timeout_ms: 1000,
+            heartbeat_interval_ms: 200,
+            rpc_request_timeout_ms: 5000,
+            ..Default::default()
+        };
+        assert_eq!(production.leader_change_wait(), Duration::from_millis(4000));
+        assert_eq!(
+            production.transfer_election_window(),
+            Duration::from_millis(7000)
+        );
+        assert!(production.transfer_election_window() > Duration::from_secs(5));
+
+        let slow = RaftConfig {
+            election_timeout_ms: 5000,
+            heartbeat_interval_ms: 200,
+            rpc_request_timeout_ms: 5000,
+            ..Default::default()
+        };
+        assert_eq!(slow.leader_change_wait(), Duration::from_millis(20000));
+        assert_eq!(
+            slow.transfer_election_window(),
+            Duration::from_millis(20200)
+        );
+        assert!(
+            slow.transfer_election_window()
+                >= slow.timing().election_timeout_max + Duration::from_millis(200)
+        );
+        assert!(slow.transfer_election_window() > production.transfer_election_window());
     }
 
     /// The configured chunk size must reach the network layer, and the window

@@ -42,10 +42,10 @@ pub const BATATA_RAFT_TERM: &str = "batata_raft_term";
 /// Prefixed counterpart of the dead unprefixed `raft_leader_id` family.
 pub const BATATA_RAFT_LEADER_ID: &str = "batata_raft_leader_id";
 
-/// How long a transfer-authorized vote stays eligible to explain one election
-/// on the target node. Long enough for the leader-transfer RPC and the target's
-/// campaign, short enough that a later unrelated election is still a blocker.
-pub const TRANSFER_ELECTION_WINDOW: Duration = Duration::from_secs(5);
+/// Transfer-authorized election windows are derived from the configured Raft
+/// timing (`RaftConfig::transfer_election_window()`), not a process-wide
+/// constant: a larger election timeout also lengthens openraft's transfer
+/// deadline and convergence window.
 
 /// Bootstrap settling window. During the first few seconds after telemetry
 /// starts, a node can briefly observe a leader from the initial election and

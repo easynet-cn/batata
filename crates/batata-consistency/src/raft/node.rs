@@ -418,8 +418,10 @@ impl RaftNode {
         let network_config = super::network::RaftNetworkConfig::from_raft_config(&config);
         let network_factory = BatataRaftNetworkFactory::with_config(network_config);
 
-        // Create openraft config
-        let raft_config = Arc::new(config.to_openraft_config());
+        // Create openraft config. `Raft::new()` only checks channel sizes, so
+        // run upstream's full validation here as well; batata's own
+        // `validate()` above still fails fast before opening any storage.
+        let raft_config = config.validated_openraft_config()?;
 
         // Create the Raft instance (consumes state_machine)
         let raft = Raft::new(
@@ -475,6 +477,17 @@ impl RaftNode {
     /// Get the underlying Raft instance
     pub fn raft(&self) -> &Raft {
         &self.raft
+    }
+
+    /// How long an authorized transfer election may explain a convergence
+    /// election. Derived from this node's timing configuration.
+    pub fn transfer_election_window(&self) -> Duration {
+        self.config.transfer_election_window()
+    }
+
+    /// Bounded wait for another node to become leader, derived from `E_max`.
+    pub fn leader_change_wait(&self) -> Duration {
+        self.config.leader_change_wait()
     }
 
     /// Get a reference to the shared RocksDB instance.
@@ -709,7 +722,13 @@ impl RaftNode {
         Ok(())
     }
 
-    /// Change cluster membership
+    /// Change cluster membership.
+    ///
+    /// openraft's `change_membership()` returns when the joint config commits;
+    /// it does not mean a removed leader has already stepped down. The 0.10.2
+    /// default `removed_leader_step_down` policy handles that handover later,
+    /// observable through `RaftMetrics::state` leaving `Leader`. Callers that
+    /// need the handover must wait on metrics, not on this return value.
     pub async fn change_membership(
         &self,
         members: BTreeSet<NodeId>,
@@ -1032,10 +1051,10 @@ impl RaftNode {
     /// Trigger an election on a remote node (for leader transfer).
     ///
     /// This sends a gRPC `TriggerElection` request to the specified node,
-    /// causing it to call `raft.trigger().elect(false)` and start a new election.
-    /// Used by the `transfer_leader` HTTP handler to move leadership to the
-    /// target follower without going through openraft's vote-request based
-    /// transfer path.
+    /// causing it to call `raft.trigger().elect(true)`: a PreVote round first,
+    /// so a node that still sees a valid leader lease does not disrupt it.
+    /// Used only for leaderless recovery after a transfer; healthy handovers
+    /// go through openraft's native `transfer_leader` path.
     pub async fn trigger_remote_election(&self, addr: &str) -> Result<(), String> {
         use batata_server_api::raft::TriggerElectionRequest;
         use batata_server_api::raft::raft_management_service_client::RaftManagementServiceClient;
@@ -1087,7 +1106,7 @@ impl RaftNode {
                     super::telemetry::expect_transfer_election(
                         self.node_id(),
                         term,
-                        super::telemetry::TRANSFER_ELECTION_WINDOW,
+                        self.transfer_election_window(),
                     );
                 }
             }
@@ -1590,6 +1609,29 @@ mod tests {
         assert_eq!(transfer_expectation_terms(&metrics), vec![352, 353]);
         metrics.current_leader = None;
         assert!(transfer_expectation_terms(&metrics).is_empty());
+    }
+
+    /// The startup call site must use the validating mapper, not a bare
+    /// `to_openraft_config()`; `Raft::new()` alone only checks channel sizes.
+    #[test]
+    fn startup_uses_upstream_validated_openraft_config() {
+        let src = include_str!("node.rs");
+        let tests_start = src
+            .find("#[cfg(test)]\nmod tests")
+            .expect("tests module must exist");
+        let production = &src[..tests_start];
+        let start = production
+            .find("pub async fn new_with_full_options(")
+            .expect("constructor is missing");
+        let body = &production[start..];
+        assert!(
+            body.contains("config.validated_openraft_config()?"),
+            "startup must run openraft's full Config::validate()"
+        );
+        assert!(
+            !body.contains("Arc::new(config.to_openraft_config())"),
+            "startup must not bypass upstream validation"
+        );
     }
 
     /// Guard: openraft 0.10's discarded-entry error must never be classified

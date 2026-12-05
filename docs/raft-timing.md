@@ -43,7 +43,7 @@ Other production values: `rpc_request_timeout_ms = 5000`,
 deadline. Its real scope is: the tonic channel ceiling, the fallback when
 openraft supplies a zero `RPCOption` TTL, the floor that
 `snapshot_transfer_timeout_ms` must exceed, and the `R` term in the
-election-cycle derivation. openraft 0.10.1 passes `heartbeat_interval` as
+election-cycle derivation. openraft 0.10.2 passes `heartbeat_interval` as
 `RPCOption::hard_ttl()` for heartbeat/streaming replication, so an individual
 AppendEntries or Vote RPC is bounded by `soft_ttl()` instead (see section 4).
 
@@ -62,9 +62,9 @@ AppendEntries or Vote RPC is bounded by `soft_ttl()` instead (see section 4).
 
 | Source | heartbeat | election | write / RPC timeout | Evidence |
 |---|---|---|---|---|
-| openraft 0.10.1 (this project's framework) | 50ms | 150-300ms | no overall deadline | `~/.cargo/registry/.../openraft-0.10.1/src/config/config.rs:59-84` `DEFAULTS` |
-| openraft official guidance | `approx. election/3` | `approx. 10-20x RTT` | - | docs.rs `openraft/0.10.1/struct.Config.html`, section "Timing Constraints" |
-| openraft hard constraint | `election_timeout_min > heartbeat_interval` | `min < max` | - | Same file, `Config::validate()` (`:901-935`) |
+| openraft 0.10.2 (this project's framework) | 50ms | 150-300ms | no overall deadline | `~/.cargo/registry/.../openraft-0.10.2/src/config/config.rs:60-86` `DEFAULTS` |
+| openraft official guidance | `approx. election/3` | `approx. 10-20x RTT` | - | docs.rs `openraft/0.10.2/struct.Config.html`, section "Timing Constraints" |
+| openraft hard constraint | `election_timeout_min > heartbeat_interval` | `min < max` | - | Same file, `Config::validate()` (`:950-1050`) |
 | hashicorp/raft `DefaultConfig()` | 1000ms | 1000ms | Commit 50ms, LeaderLease 500ms | `github.com/hashicorp/raft/config.go` `DefaultConfig()` |
 | hashicorp/raft `ValidateConfig` | `lease <= heartbeat <= election` | | | Same file, verbatim: `LeaderLeaseTimeout ... cannot be larger than heartbeat timeout`, `ElectionTimeout ... must be equal or greater than Heartbeat Timeout` |
 | Consul default (multiplier=5) | 5000ms | 5000ms | `rpc_hold_timeout = 7s` | Consul official [General parameters](https://developer.hashicorp.com/consul/docs/reference/agent/configuration-file/general) and [Server Performance](https://developer.hashicorp.com/consul/docs/v1.18.x/reference/architecture/server) |
@@ -83,16 +83,16 @@ Consul's documentation also names the suspicious behavior seen in this project:
 or insufficient CPU resources"*, and recommends observing
 `consul.raft.leader.lastContact`. This motivated T2/T4.
 
-### RPCOption Timeout Semantics (openraft 0.10.1)
+### RPCOption Timeout Semantics (openraft 0.10.2)
 
 `RPCOption::hard_ttl()` is the point at which openraft may cancel an in-flight
 RPC. Its source documentation says network implementations "should use
 `RPCOption::soft_ttl` to configure their transport timeout, deadline, or
 equivalent mechanism", and `soft_ttl()` is `hard_ttl * 3 / 4` (the ratio is
 explicitly not part of the contract). openraft sets the hard TTL from
-`heartbeat_interval` in `src/core/heartbeat/worker.rs:106` and
-`src/replication/mod.rs:334`; `src/core/heartbeat/worker.rs:118` additionally
-wraps the call in `C::timeout(heartbeat_interval)`. Batata's transport
+`heartbeat_interval` in `src/core/heartbeat/heartbeat_send.rs:77,137` and
+`src/replication/mod.rs:413-414`; the heartbeat sender additionally applies
+the same interval as its deadline. Batata's transport
 therefore enforces `soft_ttl()` (150ms with the production 200ms heartbeat),
 clamped so it can never outlive the hard TTL, and falls back to
 `rpc_request_timeout_ms` only when the hard TTL is zero. `RaftConfig::validate()`
@@ -227,9 +227,9 @@ cause is in section 6.2):
    worker, the Raft gRPC server, and xDS snapshot publication all end up on the
    same `main` thread.
 2. `network.rs::effective_timeout()` directly adopts `RPCOption::hard_ttl()` when
-   it is non-zero. openraft 0.10.1's `heartbeat/worker.rs:105` and
-   `replication/mod.rs:333` set the TTL to `heartbeat_interval`, and
-   `heartbeat/worker.rs:118` wraps it in another `C::timeout(200ms)`. Therefore
+   it is non-zero. openraft 0.10.2's `core/heartbeat/heartbeat_send.rs:77,137`
+   and `replication/mod.rs:413-414` set the TTL to `heartbeat_interval`.
+   Therefore
    **`rpc_request_timeout_ms=5000` in the production config has no effect at all
    on AppendEntries / Vote; the effective hard timeout is only 200ms** (the
    leader measured 217 `AppendEntries RPC timed out after 200ms` events in 24s).
@@ -292,7 +292,7 @@ putting `get_mut(` back into the async function body turns it red immediately
 **(2) Protocol-level fallback: enable PreVote.**
 
 `to_openraft_config()` explicitly sets `enable_pre_vote: Some(true)`. openraft
-0.10.1's `pre_elect()` (`engine_impl.rs:335-375`) states that it "neither updates
+0.10.2's `pre_elect()` (`engine_impl.rs:332-376`) states that it "neither updates
 `vote` nor changes the server state: the node stays a Follower until a quorum
 would grant the vote", and it skips pre-elect entirely while the leader lease is
 still valid. A transient stall therefore no longer becomes a real term increase.
@@ -481,7 +481,7 @@ Only that node calls `initialize()`; the others keep their Raft gRPC servers
 up, wait for peer reachability as before, and learn the membership from the
 designated leader's AppendEntries. Restart behaviour is unchanged: an already
 initialized node ignores a second `initialize()` (the existing "already
-initialized is OK" log path). Vote handling in openraft 0.10.1 does not
+initialized is OK" log path). Vote handling in openraft 0.10.2 does not
 require local membership, so followers grant the vote normally.
 
 Verification: `crates/batata-consistency/tests/config_cluster_ordered_pairs.rs`
@@ -495,8 +495,8 @@ the forwarded-path anchor without a same-session recapture.
 
 ## References
 
-- openraft 0.10.1 `Config` documentation: https://docs.rs/openraft/0.10.1/openraft/struct.Config.html
-- openraft 0.10.1 source `src/config/config.rs` (local cargo registry)
+- openraft 0.10.2 `Config` documentation: https://docs.rs/openraft/0.10.2/openraft/struct.Config.html
+- openraft 0.10.2 source `src/config/config.rs` (local cargo registry)
 - Consul General parameters: https://developer.hashicorp.com/consul/docs/reference/agent/configuration-file/general
 - Consul Server Performance: https://developer.hashicorp.com/consul/docs/v1.18.x/reference/architecture/server
 - hashicorp/raft `config.go`: https://github.com/hashicorp/raft/blob/main/config.go

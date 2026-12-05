@@ -1,6 +1,6 @@
 //! Run openraft's own storage conformance suite against batata's adapters.
 //!
-//! openraft 0.10.1 ships `openraft::testing::log::Suite`, ~45 assertions about
+//! openraft 0.10.2 ships `openraft::testing::log::Suite`, ~45 assertions about
 //! what a `RaftLogStorage` + `RaftStateMachine` pair must do: membership
 //! recovery from log vs snapshot, vote persistence, conflict truncation,
 //! purge/delete boundaries, log-id ordering, apply and snapshot transfer.

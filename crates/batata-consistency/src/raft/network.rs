@@ -31,7 +31,7 @@ use super::types::{CommittedLeaderId, Entry, LogId, NodeId, Snapshot, TypeConfig
 pub struct RaftNetworkConfig {
     /// Timeout for regular RPCs (AppendEntries, Vote)
     ///
-    /// Channel-level ceiling, NOT the per-request deadline: openraft 0.10.1
+    /// Channel-level ceiling, NOT the per-request deadline: openraft 0.10.2
     /// supplies `RPCOption` for each RPC and the transport must enforce
     /// `soft_ttl()`. This value is also the fallback when openraft supplies a
     /// zero TTL. See `rpc_deadline` and `docs/raft-timing.md`.
@@ -430,12 +430,12 @@ fn snapshot_cancelled(closed: ReplicationClosed) -> StreamingError<TypeConfig> {
 
 /// Derive the transport deadline for one request-response Raft RPC.
 ///
-/// openraft 0.10.1 requires the network implementation to enforce
+/// openraft 0.10.2 requires the network implementation to enforce
 /// `RPCOption::soft_ttl()`, not `hard_ttl()`: the framework may cancel an
 /// in-flight RPC at the hard limit, so the transport must return a timeout
 /// error before that. For heartbeat and streaming replication the hard TTL is
-/// `heartbeat_interval` (`core/heartbeat/worker.rs:106`,
-/// `replication/mod.rs:334`), therefore `rpc_request_timeout_ms` does NOT bound
+/// `heartbeat_interval` (`core/heartbeat/heartbeat_send.rs:77,137`,
+/// `replication/mod.rs:413-414`), therefore `rpc_request_timeout_ms` does NOT bound
 /// those RPCs. It remains the channel-level ceiling and the fallback used only
 /// when openraft supplies a zero TTL.
 fn rpc_deadline(option: &RPCOption, fallback: Duration) -> Duration {
@@ -1142,7 +1142,7 @@ mod tests {
         assert!(transfer_error_from_wire(wire).is_err());
     }
 
-    /// openraft 0.10.1 requires the transport to enforce `soft_ttl()`. Using
+    /// openraft 0.10.2 requires the transport to enforce `soft_ttl()`. Using
     /// `hard_ttl()` used to make every heartbeat/replication RPC wait until
     /// openraft's own cancellation point, hiding the real timeout error.
     #[test]
