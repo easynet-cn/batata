@@ -28,15 +28,39 @@ PIN_FILE = ROOT / "docs" / "compat" / "nacos" / "conf" / "UPSTREAM_PIN.txt"
 REF_DIR = PIN_FILE.parent
 UPSTREAM_PATHS = {
     "application.properties": "distribution/conf/application.properties",
+    "cluster.conf.example": "distribution/conf/cluster.conf.example",
+    "1.4.0-ipv6_support-update.sql": (
+        "distribution/conf/1.4.0-ipv6_support-update.sql"
+    ),
     "mysql-schema.sql": (
         "plugin-default-impl/nacos-default-datasource-plugin/"
         "nacos-datasource-plugin-mysql/src/main/resources/META-INF/"
         "mysql-schema.sql"
     ),
+    "mysql-upgrade-visibility-permission-resource.sql": (
+        "plugin-default-impl/nacos-default-datasource-plugin/"
+        "nacos-datasource-plugin-mysql/src/main/resources/META-INF/"
+        "mysql-upgrade-visibility-permission-resource.sql"
+    ),
     "pg-schema.sql": (
         "plugin-default-impl/nacos-default-datasource-plugin/"
         "nacos-datasource-plugin-postgresql/src/main/resources/META-INF/"
         "pg-schema.sql"
+    ),
+    "pg-grant-nacos-readwrite.sql": (
+        "plugin-default-impl/nacos-default-datasource-plugin/"
+        "nacos-datasource-plugin-postgresql/src/main/resources/META-INF/"
+        "pg-grant-nacos-readwrite.sql"
+    ),
+    "pg-upgrade-null-tenant-id.sql": (
+        "plugin-default-impl/nacos-default-datasource-plugin/"
+        "nacos-datasource-plugin-postgresql/src/main/resources/META-INF/"
+        "pg-upgrade-null-tenant-id.sql"
+    ),
+    "pg-upgrade-visibility-permission-resource.sql": (
+        "plugin-default-impl/nacos-default-datasource-plugin/"
+        "nacos-datasource-plugin-postgresql/src/main/resources/META-INF/"
+        "pg-upgrade-visibility-permission-resource.sql"
     ),
 }
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -164,16 +188,26 @@ def self_test() -> int:
     def record(label: str, ok: bool, detail: str = "") -> None:
         cases.append((label, bool(ok), detail))
 
-    fixture = "\n".join([
-        "commit=" + "a" * 40,
-        "sha256.application.properties=" + "1" * 64,
-        "sha256.mysql-schema.sql=" + "2" * 64,
-        "sha256.pg-schema.sql=" + "3" * 64,
-    ])
+    fixture_names = [
+        "application.properties",
+        "cluster.conf.example",
+        "1.4.0-ipv6_support-update.sql",
+        "mysql-schema.sql",
+        "mysql-upgrade-visibility-permission-resource.sql",
+        "pg-schema.sql",
+        "pg-grant-nacos-readwrite.sql",
+        "pg-upgrade-null-tenant-id.sql",
+        "pg-upgrade-visibility-permission-resource.sql",
+    ]
+    fixture = "\n".join(
+        ["commit=" + "a" * 40]
+        + [f"sha256.{name}={str(index) * 64}"
+           for index, name in enumerate(fixture_names, start=1)]
+    )
     try:
         commit, digests = parse_pin(fixture)
         record("parse_pin reads full commit and digests",
-               commit == "a" * 40 and len(digests) == 3)
+               commit == "a" * 40 and len(digests) == len(fixture_names))
     except ValueError as error:
         record("parse_pin reads full commit and digests", False, str(error))
 
@@ -224,9 +258,18 @@ def self_test() -> int:
                set(on_disk) == set(UPSTREAM_PATHS))
     except (OSError, ValueError) as error:
         record("on-disk pin covers every tracked file", False, str(error))
-    record("upstream path map covers all three references",
-           set(UPSTREAM_PATHS) == {"application.properties", "mysql-schema.sql",
-                                   "pg-schema.sql"})
+    record("upstream path map covers every reference file",
+           set(UPSTREAM_PATHS) == {
+               "application.properties",
+               "cluster.conf.example",
+               "1.4.0-ipv6_support-update.sql",
+               "mysql-schema.sql",
+               "mysql-upgrade-visibility-permission-resource.sql",
+               "pg-schema.sql",
+               "pg-grant-nacos-readwrite.sql",
+               "pg-upgrade-null-tenant-id.sql",
+               "pg-upgrade-visibility-permission-resource.sql",
+           })
 
     check_body = (ROOT / "scripts" / "regression.sh").read_text(encoding="utf-8")
     for token in (

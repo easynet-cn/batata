@@ -3712,7 +3712,7 @@ poms and the compatibility headings now declare `3.3.1`.
 maintainer publish). The final static gates now pass: `compat_check.py` reports
 586 feature rows / 1066 T-ID rows, 201/201 Nacos anchors and a consistent
 `3.3.1` target; `nacos_conf_drift.py --self-test` is 22/22 and `--check-refs`
-matches all three pinned reference files; `cargo fmt --all -- --check`,
+matches all nine pinned reference files; `cargo fmt --all -- --check`,
 `cargo clippy --workspace --all-targets -- -D warnings`, and `git diff --check`
 are clean. `cargo test --workspace --exclude batata-integration-tests` completed
 in 2m55s with every test binary reporting `ok` and zero failures. The full

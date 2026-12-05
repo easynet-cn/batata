@@ -1,6 +1,6 @@
 //! AI resource search index and async task tables.
 //!
-//! Mirrors the upstream Nacos 3.2.0 AI schema:
+//! Mirrors the upstream Nacos 3.3.1 AI schema:
 //! - `ai_resource_search_document` — one search document per resource version
 //! - `ai_resource_search_chunk`    — chunks split out of a search document
 //! - `ai_resource_task`            — lease-based async task queue

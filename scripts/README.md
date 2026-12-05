@@ -618,7 +618,7 @@ been dropped. The static guards read one function body at a time via
 `extract_fn` / `extract_fn_from`, so their own source text cannot satisfy them,
 and none greps a `SIM_TESTS` declaration in `regression.sh`.
 
-`nacos_conf_drift.py` keeps `docs/compat/nacos/conf` honest. The three synced
+`nacos_conf_drift.py` keeps `docs/compat/nacos/conf` honest. All nine synced
 reference files are pinned by commit and SHA-256 in `UPSTREAM_PIN.txt`;
 `--check-refs` is deterministic and runs in the `check` stage, so an accidental
 edit to a reference file blocks the gate. `--check-upstream` is a manual

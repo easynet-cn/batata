@@ -109,7 +109,7 @@ allow-list switch yet; treat that as an unported upstream guard, not a Batata ke
 | `nacos.naming.empty-service.*` | Batata handles empty-service cleanup internally |
 | `nacos.k8s.sync.*` | Batata K8s sync is part of `batata-plugin-cloud` |
 | `nacos.extension.naming.istio.enabled` | **Not ported by decision** — upstream Java package-scan/module gate; batata compiles Istio MCP into the server and uses `batata.istio.mcp.server.enabled` as the only actionable gate. `nacos.istio.enabled` does not exist upstream (verified at `b64bc9118` and `db1946649`). |
-| Oracle / Derby datasources | **Not supported** — Batata supports only SeaORM-backed databases (MySQL, PostgreSQL) plus embedded RocksDB |
+| Oracle / Derby / H2 datasources | **Not supported** — Batata supports only SeaORM-backed databases (MySQL, PostgreSQL) plus embedded RocksDB; upstream 3.3.1's opt-in H2 standalone engine is out of scope |
 
 ## Reference files in `conf/`
 
@@ -118,7 +118,7 @@ They are **not** read by Batata at runtime.
 
 | File | Nacos origin |
 |---|---|
-| `UPSTREAM_PIN.txt` | batata-maintained pin + digests (not an upstream file) |
+| `UPSTREAM_PIN.txt` | batata-maintained pin + digests for all nine upstream-sourced files (not an upstream file) |
 | `application.properties` | `distribution/conf/application.properties` |
 | `cluster.conf.example` | `distribution/conf/cluster.conf.example` |
 | `mysql-schema.sql` | `plugin-default-impl/nacos-default-datasource-plugin/nacos-datasource-plugin-mysql/src/main/resources/META-INF/mysql-schema.sql` |

@@ -1,8 +1,14 @@
-# Upstream Nacos commit that docs/compat/nacos/conf was synced from.
+# Upstream Nacos commit that every upstream-sourced file in docs/compat/nacos/conf was synced from.
 # Deterministic gate:  python3 scripts/nacos_conf_drift.py --check-refs
 # Manual drift review: NACOS_SRC=~/work/github/easynet-cn/nacos \
 #                       python3 scripts/nacos_conf_drift.py --check-upstream
 commit=a82b95acd29f0a69c6701b4c7d9e68d423c58458
 sha256.application.properties=8c5fa146126a0e53c0372a3e0834bd0621d13546a5959e51abc5ced157170540
+sha256.cluster.conf.example=f8f7f93635d76ffad0709c748724ad92b57fe644e9ab796fce64ff2753efe5e0
+sha256.1.4.0-ipv6_support-update.sql=6d6738083063a158ba4d188b6777384a1acad2fa48a37d48d209891f9a1ca455
 sha256.mysql-schema.sql=bb07776e40ea27a89b5fbb6a4e8a720761c9211ee812ba3d6a1c8c658b6529a9
+sha256.mysql-upgrade-visibility-permission-resource.sql=27873e718663880d86a61b844f4e94ae4a58055408b7ced418c87f61ae509644
 sha256.pg-schema.sql=7e234f8413e7a94355d8372d63c60e1e9379c1ce89ed056c5b0e22b356b382e1
+sha256.pg-grant-nacos-readwrite.sql=c559589c87ade48073a4758073a72ca2442c52c58fe765833bad312cae2884be
+sha256.pg-upgrade-null-tenant-id.sql=4b180808c1c4df62fcf560d070e128c4c22c2beac154e8557d6a2d7ef054e18e
+sha256.pg-upgrade-visibility-permission-resource.sql=db95c36e14f0516ba0792746251ef3832ad2d823bae56fba775d8eac80d86d76
