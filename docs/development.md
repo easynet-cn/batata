@@ -59,6 +59,7 @@ tarball per combination to the GitHub Release.
 | Linux ARM64 (musl) | `aarch64-unknown-linux-musl` | static binary via `cargo-zigbuild` |
 | macOS ARM64 | `aarch64-apple-darwin` | built natively on `macos-14` |
 | macOS x86_64 | `x86_64-apple-darwin` | built natively on `macos-13` |
+| Windows x86_64 | `x86_64-pc-windows-msvc` | built natively on `windows-latest` (MSVC) |
 
 ARM (aarch64) systems — including Apple Silicon, AWS Graviton, and domestic
 ARM servers (FeiTeng/Kunpeng) — are fully supported. The only native
@@ -84,22 +85,35 @@ workflow `.github/workflows/ci.yml` runs `cargo check` across all five sets on
 ### Artifact layout
 
 Each release asset is named `batata-server-<version>-<target>-<features>.tar.gz`
-and unpacks to:
+and follows the Nacos distribution layout:
 
 ```
 batata-server-<version>-<target>-<features>/
-├── bin/batata-server
-├── conf/            # configuration files (read-only mount in containers)
-├── docker-compose.yml
-└── deploy/k8s/     # configmap.yaml, deployment.yaml, service.yaml
+├── bin/
+│   ├── batata-server            # batata-server.exe on Windows
+│   ├── startup.sh / shutdown.sh # Linux / macOS
+│   └── startup.cmd / shutdown.cmd # Windows
+├── conf/                        # application.yml and other config files
+├── README.md / README_CN.md
+├── LICENSE
+├── logs/                        # created on first start
+└── data/                        # created on first start (embedded RocksDB)
 ```
+
+The scripts are maintained in `dist/bin/` and are intentionally separate from
+the repository's development-only `scripts/` directory. They anchor
+`batata.home`, data and logs to the package root and use a PID file for
+shutdown; no process-name lookup is performed. Only standalone mode is
+supported by the release package — cluster deployments build from source and
+use `deploy/k8s/` or `deploy/compose/`.
 
 Extract and run:
 
 ```bash
 tar -xzf batata-server-v1.2.3-linux-arm64-gnu-full.tar.gz
 cd batata-server-v1.2.3-linux-arm64-gnu-full
-./bin/batata-server   # reads ./conf/application.yml
+./bin/startup.sh      # standalone + embedded; reads ./conf/application.yml
+./bin/shutdown.sh
 ```
 
 The version printed by `--version` is the crate version (currently `1.0.1`);

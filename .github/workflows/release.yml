@@ -31,6 +31,8 @@ jobs:
           # macOS arm64 / x64 — built natively
           - { target: aarch64-apple-darwin,        runner: macos-14,          artifact: darwin-arm64,      zigbuild: false }
           - { target: x86_64-apple-darwin,         runner: macos-13,          artifact: darwin-x64,        zigbuild: false }
+          # Windows x64 — MSVC (native; RocksDB builds with the runner's clang/MSVC)
+          - { target: x86_64-pc-windows-msvc,      runner: windows-latest,   artifact: windows-x64-msvc,  zigbuild: false }
         # feature dimension — all combinations
         features:
           - default
@@ -57,6 +59,8 @@ jobs:
             sudo apt-get update && sudo apt-get install -y protobuf-compiler
           elif [ "${{ runner.os }}" = "macOS" ]; then
             brew install protobuf
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            choco install protoc -y --no-progress
           fi
         shell: bash
 
@@ -105,13 +109,23 @@ jobs:
           VERSION="${{ github.ref_name }}"
           FEATURES="${{ matrix.features }}"
           ARTIFACT="${{ matrix.artifact }}"
-          BIN="target/${{ matrix.target }}/release/batata-server"
           OUT="batata-server-${VERSION}-${ARTIFACT}-${FEATURES}"
-          mkdir -p "$OUT/bin" "$OUT/conf" "$OUT/deploy/k8s"
+
+          BIN="target/${{ matrix.target }}/release/batata-server"
+          [ "${{ runner.os }}" = "Windows" ] && BIN="${BIN}.exe"
+
+          mkdir -p "$OUT/bin" "$OUT/conf"
           cp "$BIN" "$OUT/bin/"
-          cp -r conf/. "$OUT/conf/"
-          cp deploy/compose/docker-compose.yml "$OUT/" 2>/dev/null || true
-          cp -r deploy/k8s/. "$OUT/deploy/k8s/" 2>/dev/null || true
+          # Release scripts and docs are maintained in dist/, separate from the
+          # repository's development-only scripts/ directory.
+          cp dist/bin/startup.sh dist/bin/shutdown.sh dist/bin/startup.cmd dist/bin/shutdown.cmd "$OUT/bin/"
+          cp dist/README.md dist/README_CN.md "$OUT/"
+          cp LICENSE "$OUT/"
+          # Nacos-style distribution: no plugins/ (plugins are compiled in).
+          # Copy conf verbatim but drop macOS metadata.
+          find conf -maxdepth 1 -type f ! -name '.DS_Store' -exec cp {} "$OUT/conf/" \;
+          chmod 0755 "$OUT/bin/"* 2>/dev/null || true
+
           tar -czf "${OUT}.tar.gz" "$OUT"
           echo "PACKED=${OUT}.tar.gz" >> "$GITHUB_ENV"
         shell: bash
