@@ -632,14 +632,46 @@ cmd_sdk_matrix() {
         SERVER_PIDS=()
     }
 
-    clean_dirs() {
-        rm -rf "${ROOT}/data/sdk-node1" "${ROOT}/data/sdk-node2" "${ROOT}/data/sdk-node3" \
-               "${ROOT}/logs/sdk-node1" "${ROOT}/logs/sdk-node2" "${ROOT}/logs/sdk-node3" \
-               "${ROOT}/data/rock-n1" "${ROOT}/data/rock-n2" "${ROOT}/data/rock-n3" \
-               "${ROOT}/data/standalone-store" \
-               "${ROOT}/data/batata_rocksdb" 2>/dev/null || true
-        rm -f "${ROOT}/conf/cluster.conf" 2>/dev/null || true
-        mkdir -p "${ROOT}/logs/sdk-node1" "${ROOT}/logs/sdk-node2" "${ROOT}/logs/sdk-node3"
+    clean_dirs() { # combo
+        local combo="$1" d
+
+        # Fresh, run-unique data subtree. Even if an old directory cannot be
+        # deleted on macOS, a new combo can never observe its Raft state.
+        COMBO_DATA_ROOT="${SDK_DATA_ROOT}/${combo}"
+        if [ -e "${COMBO_DATA_ROOT}" ]; then
+            rm -rf "${COMBO_DATA_ROOT}" || { fail "clean_dirs: 无法删除 ${COMBO_DATA_ROOT}"; return 1; }
+            if [ -e "${COMBO_DATA_ROOT}" ]; then
+                fail "clean_dirs: 删除后 ${COMBO_DATA_ROOT} 仍存在"
+                return 1
+            fi
+        fi
+        mkdir -p "${COMBO_DATA_ROOT}" || { fail "clean_dirs: 无法创建 ${COMBO_DATA_ROOT}"; return 1; }
+
+        # Legacy fixed data paths are no longer used by the matrix. Clean them
+        # best-effort so stale state does not confuse manual inspection, but
+        # never let a provenance/xattr failure decide the gate result.
+        for d in "${ROOT}/data/sdk-node1" "${ROOT}/data/sdk-node2" "${ROOT}/data/sdk-node3" \
+                 "${ROOT}/data/rock-n1" "${ROOT}/data/rock-n2" "${ROOT}/data/rock-n3" \
+                 "${ROOT}/data/standalone-store" "${ROOT}/data/batata_rocksdb"; do
+            if [ -e "$d" ]; then
+                rm -rf "$d" 2>/dev/null || warn "clean_dirs: 旧数据目录 $d 无法删除（已不再使用）"
+            fi
+        done
+
+        # scan_logs() still reads these fixed log paths, so a failed removal
+        # must abort instead of letting one combo's errors leak into the next.
+        for d in "${ROOT}/logs/sdk-node1" "${ROOT}/logs/sdk-node2" "${ROOT}/logs/sdk-node3"; do
+            if [ -e "$d" ]; then
+                rm -rf "$d" || { fail "clean_dirs: 无法删除 ${d}"; return 1; }
+                if [ -e "$d" ]; then
+                    fail "clean_dirs: 删除后 ${d} 仍存在"
+                    return 1
+                fi
+            fi
+            mkdir -p "$d" || { fail "clean_dirs: 无法创建 ${d}"; return 1; }
+        done
+        rm -f "${ROOT}/conf/cluster.conf" || { fail "clean_dirs: 无法清理 conf/cluster.conf"; return 1; }
+        return 0
     }
 
 
@@ -674,16 +706,15 @@ cmd_sdk_matrix() {
 
     start_standalone() { # platform_flag..., db_args...
         local args=("$@")
-        # Pin the embedded store into the project tree. Without this the server
-        # defaults to `${HOME}/batata`, which `clean_dirs` never removes (so
-        # state leaks between combos) and which macOS marks with
-        # `com.apple.provenance` — RocksDB's `rename(IDENTITY)` then fails with
-        # EPERM and the node never becomes ready.
+        # Pin the store to this combo's fresh subtree. Without an explicit path
+        # the server defaults to `${HOME}/batata`, which is neither cleaned nor
+        # unique; on macOS it carries `com.apple.provenance` and RocksDB's
+        # `rename(IDENTITY)` can fail with EPERM.
         "${BINARY}" -m standalone -d merged \
             --batata.server.main.port=8848 --batata.console.port=8081 \
             --batata.plugin.consul.enabled=true --batata.plugin.consul.port=8500 \
             --batata.plugin.apollo.enabled=true --batata.plugin.apollo.port=18080 \
-            --batata.persistence.embedded.data_dir="${ROOT}/data/standalone-store" \
+            --batata.persistence.embedded.data_dir="${COMBO_DATA_ROOT}/standalone-store" \
             "${args[@]}" \
             > "${ROOT}/logs/sdk-node1/stdout.log" 2>&1 &
         SERVER_PIDS+=("$!")
@@ -693,11 +724,10 @@ cmd_sdk_matrix() {
         local args=("$@")
         # Every node gets its own embedded store, including the external-DB
         # combos: the Raft log is local RocksDB regardless of where the business
-        # tables live. Left unset it defaults to `${HOME}/batata`, which macOS
-        # marks with `com.apple.provenance`, so RocksDB's `rename(IDENTITY)`
-        # fails with EPERM and the node never comes up — that alone sank
-        # cluster-mysql and cluster-postgres.
-        local n_dirs=("${ROOT}/data/rock-n1" "${ROOT}/data/rock-n2" "${ROOT}/data/rock-n3")
+        # tables live. A per-combo path is essential here — reusing fixed paths
+        # let a stale vote/log from a previous combo survive `rm -rf` failures
+        # and prevented leader election (the cluster-mysql gate failure).
+        local n_dirs=("${COMBO_DATA_ROOT}/rock-n1" "${COMBO_DATA_ROOT}/rock-n2" "${COMBO_DATA_ROOT}/rock-n3")
         cluster_write_conf "$ROOT"
         local common=(-m cluster --batata.member.list="${CLUSTER_MEMBER_LIST}" --batata.plugin.consul.enabled=true --batata.plugin.apollo.enabled=true "${args[@]}")
         for i in 0 1 2; do
@@ -762,7 +792,7 @@ cmd_sdk_matrix() {
         if [ "$platform" != "embedded" ]; then
             recreate_db "$platform" || { stop_servers; return 1; }
         fi
-        clean_dirs
+        clean_dirs "$combo" || { stop_servers; return 1; }
 
         local args=()
         case "$platform" in
@@ -929,6 +959,18 @@ cmd_sdk_matrix() {
     SDK_REPORT_DIR="${ROOT}/reports/sdk/$(date '+%Y%m%d-%H%M%S')"
     mkdir -p "${SDK_REPORT_DIR}"
     : > "${SDK_REPORT_DIR}/results.tsv"
+
+    # Raft state lives in local RocksDB even when business tables are in an
+    # external DB. Fixed data paths leaked that state between combos whenever
+    # `rm -rf` silently failed (macOS provenance/xattr), which is how a stale
+    # T394/T395 vote made cluster-mysql never elect a leader. Give every run
+    # its own root and every combo its own subtree so no deletion is required
+    # for correctness. Logs stay at the fixed paths because scan_logs() reads
+    # them; those are still cleaned with explicit verification.
+    SDK_DATA_ROOT="${ROOT}/data/sdk-matrix/$(date '+%Y%m%d-%H%M%S')-$$"
+    mkdir -p "${SDK_DATA_ROOT}"
+    COMBO_DATA_ROOT=""
+    log "SDK 数据目录: ${SDK_DATA_ROOT}"
 
     log "将执行 ${#COMBOS[@]} 个组合: ${COMBOS[*]}"
     RESULTS=()
