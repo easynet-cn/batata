@@ -1943,7 +1943,7 @@ async fn run_http_servers(
 }
 
 /// Build HTTP servers for all enabled protocol adapter plugins.
-#[cfg(feature = "consul")]
+#[cfg(any(feature = "consul", feature = "apollo"))]
 fn build_plugin_servers(
     app_state: &Arc<AppState>,
     grpc_servers: &startup::GrpcServers,
@@ -1980,8 +1980,9 @@ fn build_plugin_servers(
     Ok(servers)
 }
 
-/// No protocol adapter needs a dedicated HTTP server when consul is disabled.
-#[cfg(not(feature = "consul"))]
+/// No protocol adapter needs a dedicated HTTP server when both adapters are
+/// compiled out.
+#[cfg(not(any(feature = "consul", feature = "apollo")))]
 fn build_plugin_servers(
     _app_state: &Arc<AppState>,
     _grpc_servers: &startup::GrpcServers,

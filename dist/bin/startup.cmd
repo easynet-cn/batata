@@ -85,10 +85,11 @@ if exist "%PID_FILE%" (
     del /f /q "%PID_FILE%" >NUL 2>&1
 )
 
-rem All on-disk state is anchored to the package root via --batata.* overrides.
-rem Arguments are passed as a PowerShell string array so paths containing
-rem spaces stay intact (cmd's nested quoting cannot express this reliably).
-set "ARGS=-m,standalone,-d,merged,-c,%CONFIG_FILE%,--batata.home=%BASE_DIR%,--batata.persistence.embedded.data_dir=%DATA_DIR%,--batata.logs.path=%LOG_DIR%,--batata.sql.init.platform=%PLATFORM%"
+rem All on-disk state, including the console UI assets, is anchored to the
+rem package root via --batata.* overrides. Arguments are passed as a PowerShell
+rem string array so paths containing spaces stay intact (cmd's nested quoting
+rem cannot express this reliably).
+set "ARGS=-m,standalone,-d,merged,-c,%CONFIG_FILE%,--batata.home=%BASE_DIR%,--batata.persistence.embedded.data_dir=%DATA_DIR%,--batata.logs.path=%LOG_DIR%,--batata.console.ui.dir=%BASE_DIR%\console-ui,--batata.sql.init.platform=%PLATFORM%"
 
 set "ARGS_DISPLAY=%ARGS:,= %"
 echo CMD: "%BINARY%" %ARGS_DISPLAY% > "%LOG_DIR%\startup.log"

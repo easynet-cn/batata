@@ -8,7 +8,7 @@ for the default embedded mode.
 ## Layout
 
 ```
-batata-server-<version>-<target>-<features>/
+batata-server-<version>-<target>/
 ├── bin/
 │   ├── startup.sh / shutdown.sh       # Linux and macOS
 │   └── startup.cmd / shutdown.cmd     # Windows
@@ -18,6 +18,7 @@ batata-server-<version>-<target>-<features>/
 │   ├── announcement_en-US.conf
 │   ├── announcement_zh-CN.conf
 │   └── console-guide.conf
+├── console-ui/                        # built batata-ui SPA (served on 8081)
 ├── logs/                              # created on first start
 ├── data/                              # created on first start; RocksDB data
 ├── README.md / README_CN.md
@@ -30,7 +31,7 @@ batata-server-<version>-<target>-<features>/
 Linux / macOS:
 
 ```bash
-cd batata-server-<version>-<target>-<features>
+cd batata-server-<version>-<target>
 ./bin/startup.sh                       # standalone + embedded (recommended)
 ./bin/startup.sh -p mysql              # standalone + external MySQL
 ./bin/startup.sh -p postgres           # standalone + external PostgreSQL
@@ -39,7 +40,7 @@ cd batata-server-<version>-<target>-<features>
 Windows (Command Prompt):
 
 ```bat
-cd batata-server-<version>-<target>-<features>
+cd batata-server-<version>-<target>
 bin\startup.cmd
 bin\startup.cmd -p mysql
 ```
@@ -101,8 +102,19 @@ Common keys:
 | --- | --- | --- |
 | `batata.server.main.port` | HTTP API port | `8848` |
 | `batata.console.main.port` | Web console port | `8081` |
+| `batata.console.ui.enabled` | Built-in console UI | `true` |
+| `batata.console.ui.dir` | Console UI assets | `<package>/console-ui` |
 | `batata.persistence.embedded.data_dir` | Embedded RocksDB path | `<package>/data` |
 | `batata.logs.path` | Server log directory | `<package>/logs` |
+| `batata.plugin.consul.enabled` | Consul compatibility API | `false` |
+| `batata.plugin.apollo.enabled` | Apollo compatibility API | `false` |
+| `batata.server.http.access_log.enabled` | HTTP access log | `false` |
+| `batata.otel.enabled` | OpenTelemetry export | `false` |
+
+The four compatibility/tracing switches are compiled into every release binary
+and read at startup; restart the server after changing them. The start scripts
+pass the console UI directory explicitly, so the archive works from any current
+working directory.
 
 ## Troubleshooting
 

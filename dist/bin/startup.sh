@@ -22,7 +22,8 @@
 #   ./startup.sh -s batata-server        # explicit binary name
 #
 # All paths resolve from the package root (the parent of this script's dir),
-# so the package is self-contained and can be extracted anywhere.
+# so the package is self-contained and can be extracted anywhere. This includes
+# the console UI assets under <package>/console-ui.
 
 set -euo pipefail
 
@@ -85,6 +86,7 @@ RUN_ARGS="-m standalone -d merged -c ${CONFIG_FILE}"
 RUN_ARGS="${RUN_ARGS} --batata.home=${BASE_DIR}"
 RUN_ARGS="${RUN_ARGS} --batata.persistence.embedded.data_dir=${DATA_DIR}"
 RUN_ARGS="${RUN_ARGS} --batata.logs.path=${LOG_DIR}"
+RUN_ARGS="${RUN_ARGS} --batata.console.ui.dir=${BASE_DIR}/console-ui"
 RUN_ARGS="${RUN_ARGS} --batata.sql.init.platform=${PLATFORM}"
 
 export RUST_LOG="${RUST_LOG:-info}"

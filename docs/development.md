@@ -46,8 +46,11 @@ persistence or Apollo/Consul timestamp strings. `sea-orm-migration` still pulls
 
 batata publishes prebuilt binaries through GitHub Actions. Pushing a tag of the
 form `vX.Y.Z` triggers `.github/workflows/release.yml`, which cross-builds
-`batata-server` for every platform × feature combination below and uploads a
-tarball per combination to the GitHub Release.
+`batata-server` for every supported platform below and uploads one tarball per
+platform to the GitHub Release. The console UI is built once from
+`easynet-cn/batata-ui` and bundled into every tarball. It tracks `main` by
+default; set the `BATATA_UI_REF` repository variable to pin an incompatible UI
+change to a specific commit or tag.
 
 ### Supported targets
 
@@ -65,35 +68,44 @@ ARM (aarch64) systems — including Apple Silicon, AWS Graviton, and domestic
 ARM servers (FeiTeng/Kunpeng) — are fully supported. The only native
 dependency is RocksDB (C++); it builds cleanly on all of the above targets.
 
-### Feature switches
+### Build features and runtime switches
 
-Each target is built against every feature set declared in
-`crates/batata-server/Cargo.toml`:
+Release binaries are built once per platform with `--features full`. This
+compiles in the optional `consul`, `apollo` and `http-tracing` capabilities;
+`http-tracing` covers both HTTP access logging and OpenTelemetry export.
+Consul/Apollo and tracing are then enabled or disabled at startup through
+`conf/application.yml`:
 
-| Feature set | Build flag | Includes |
+| Capability | Configuration key | Default |
 | --- | --- | --- |
-| `default` | *(none)* | `consul` + `apollo` |
-| `consul` | `--features consul` | Consul compatibility only |
-| `apollo` | `--features apollo` | Apollo compatibility only |
-| `full` | `--features full` | `consul` + `apollo` |
-| `no-default` | `--no-default-features` | core server only |
+| Consul compatibility | `batata.plugin.consul.enabled` | `false` |
+| Apollo compatibility | `batata.plugin.apollo.enabled` | `false` |
+| HTTP access log | `batata.server.http.access_log.enabled` | `false` |
+| OpenTelemetry export | `batata.otel.enabled` | `false` |
 
-This is driven by the `matrix.features` list in `release.yml`; the PR-only
-workflow `.github/workflows/ci.yml` runs `cargo check` across all five sets on
-`ubuntu-24.04` to catch breakage early.
+These are startup switches: change the configuration and restart the server.
+No rebuild and no separate release artifact is needed to enable or disable
+any of them.
+
+The remaining Cargo features (`pprof`, `tokio-console`, and source-build-only
+combinations such as `--no-default-features`) are retained for development and
+diagnostics, but are not release dimensions. The PR-only workflow
+`.github/workflows/ci.yml` runs `cargo check -p batata-server --features full`
+on `ubuntu-24.04` so the release feature set is checked on every PR.
 
 ### Artifact layout
 
-Each release asset is named `batata-server-<version>-<target>-<features>.tar.gz`
+Each release asset is named `batata-server-<version>-<target>.tar.gz`
 and follows the Nacos distribution layout:
 
 ```
-batata-server-<version>-<target>-<features>/
+batata-server-<version>-<target>/
 ├── bin/
 │   ├── batata-server            # batata-server.exe on Windows
 │   ├── startup.sh / shutdown.sh # Linux / macOS
 │   └── startup.cmd / shutdown.cmd # Windows
 ├── conf/                        # application.yml and other config files
+├── console-ui/                  # built batata-ui SPA (served on 8081)
 ├── README.md / README_CN.md
 ├── LICENSE
 ├── logs/                        # created on first start
@@ -102,16 +114,16 @@ batata-server-<version>-<target>-<features>/
 
 The scripts are maintained in `dist/bin/` and are intentionally separate from
 the repository's development-only `scripts/` directory. They anchor
-`batata.home`, data and logs to the package root and use a PID file for
-shutdown; no process-name lookup is performed. Only standalone mode is
-supported by the release package — cluster deployments build from source and
-use `deploy/k8s/` or `deploy/compose/`.
+`batata.home`, `batata.console.ui.dir`, data and logs to the package root and
+use a PID file for shutdown; no process-name lookup is performed. Only
+standalone mode is supported by the release package — cluster deployments build
+from source and use `deploy/k8s/` or `deploy/compose/`.
 
 Extract and run:
 
 ```bash
-tar -xzf batata-server-v1.2.3-linux-arm64-gnu-full.tar.gz
-cd batata-server-v1.2.3-linux-arm64-gnu-full
+tar -xzf batata-server-v1.2.3-linux-arm64-gnu.tar.gz
+cd batata-server-v1.2.3-linux-arm64-gnu
 ./bin/startup.sh      # standalone + embedded; reads ./conf/application.yml
 ./bin/shutdown.sh
 ```

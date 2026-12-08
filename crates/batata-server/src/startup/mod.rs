@@ -27,7 +27,7 @@ mod xds_nacos_source;
 pub use dns::{DnsConfig, DnsServer};
 /// Re-exported item.
 pub use grpc::{GrpcServers, start_grpc_servers};
-#[cfg(feature = "consul")]
+#[cfg(any(feature = "consul", feature = "apollo"))]
 /// Re-exported item.
 pub use http::plugin_http_server;
 /// Re-exported item.

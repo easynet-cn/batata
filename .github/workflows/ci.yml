@@ -12,17 +12,8 @@ concurrency:
 
 jobs:
   check:
-    name: cargo check (ubuntu-x64) — feature ${{ matrix.features }}
+    name: cargo check (ubuntu-x64) — full feature set
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        features:
-          - default
-          - consul
-          - apollo
-          - full
-          - no-default
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -31,7 +22,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       # `protoc` is required by `batata-api`'s prost-build codegen; clang/cmake
-      # are needed by rocksdb. One apt transaction keeps the matrix cheap.
+      # are needed by rocksdb. One apt transaction keeps the job cheap.
       - name: Install build tools (protoc, clang, cmake)
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler clang cmake make
 
@@ -42,12 +33,9 @@ jobs:
           cache-all-crates: true
 
       - name: cargo check (batata-server)
-        run: |
-          if [ "${{ matrix.features }}" = "no-default" ]; then
-            cargo check -p batata-server --no-default-features
-          else
-            cargo check -p batata-server --features "${{ matrix.features }}"
-          fi
+        # Match the release build: optional capabilities are compiled in and
+        # enabled at startup from conf/application.yml.
+        run: cargo check -p batata-server --features full
 
   # Workspace-wide gates. Kept in one job so the toolchain, protoc and the
   # rocksdb build tools are installed once and the cargo cache is reused.
@@ -82,8 +70,8 @@ jobs:
 
       # The unit stage of scripts/regression.sh covers 24 workspace members at
       # --full; batata-integration-tests needs a live server and is owned by
-      # the local integration stage. Match that set here (the five-feature
-      # check above is a separate build matrix).
+      # the local integration stage. Match that set here (the full-feature
+      # check above is a separate job).
       - name: cargo test --workspace --exclude batata-integration-tests --no-fail-fast
         if: always()
         run: cargo test --workspace --exclude batata-integration-tests --features batata-consistency/test-seams --no-fail-fast

@@ -5,7 +5,7 @@ Batata 是兼容 Nacos 的服务发现与配置管理服务端。本压缩包包
 ## 目录结构
 
 ```
-batata-server-<版本>-<平台>-<特性>/
+batata-server-<版本>-<平台>/
 ├── bin/
 │   ├── startup.sh / shutdown.sh       # Linux 与 macOS
 │   └── startup.cmd / shutdown.cmd     # Windows
@@ -15,6 +15,7 @@ batata-server-<版本>-<平台>-<特性>/
 │   ├── announcement_en-US.conf
 │   ├── announcement_zh-CN.conf
 │   └── console-guide.conf
+├── console-ui/                        # 已构建的 batata-ui SPA（由 8081 提供）
 ├── logs/                              # 首次启动时创建
 ├── data/                              # 首次启动时创建，存放 RocksDB 数据
 ├── README.md / README_CN.md
@@ -27,7 +28,7 @@ batata-server-<版本>-<平台>-<特性>/
 Linux / macOS：
 
 ```bash
-cd batata-server-<版本>-<平台>-<特性>
+cd batata-server-<版本>-<平台>
 ./bin/startup.sh                       # 单机 + 嵌入式存储（推荐）
 ./bin/startup.sh -p mysql              # 单机 + 外部 MySQL
 ./bin/startup.sh -p postgres           # 单机 + 外部 PostgreSQL
@@ -36,7 +37,7 @@ cd batata-server-<版本>-<平台>-<特性>
 Windows（命令提示符）：
 
 ```bat
-cd batata-server-<版本>-<平台>-<特性>
+cd batata-server-<版本>-<平台>
 bin\startup.cmd
 bin\startup.cmd -p mysql
 ```
@@ -88,8 +89,17 @@ bin\shutdown.cmd
 | --- | --- | --- |
 | `batata.server.main.port` | HTTP API 端口 | `8848` |
 | `batata.console.main.port` | Web 控制台端口 | `8081` |
+| `batata.console.ui.enabled` | 内置控制台前端 | `true` |
+| `batata.console.ui.dir` | 控制台前端资源目录 | `<解压目录>/console-ui` |
 | `batata.persistence.embedded.data_dir` | 嵌入式 RocksDB 路径 | `<解压目录>/data` |
 | `batata.logs.path` | 服务日志目录 | `<解压目录>/logs` |
+| `batata.plugin.consul.enabled` | Consul 兼容 API | `false` |
+| `batata.plugin.apollo.enabled` | Apollo 兼容 API | `false` |
+| `batata.server.http.access_log.enabled` | HTTP 访问日志 | `false` |
+| `batata.otel.enabled` | OpenTelemetry 导出 | `false` |
+
+四个兼容性/链路开关已编译进每个发布包，并在启动时读取；修改后需重启服务。
+启动脚本会显式传入控制台前端目录，因此可从任意工作目录启动。
 
 ## 故障排查
 

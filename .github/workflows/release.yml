@@ -1,7 +1,8 @@
 name: Release
 
-# Build multi-platform release binaries for every pushed tag of the form `vX.Y.Z`,
-# across a target × feature matrix, and upload the packed tarballs as artifacts.
+# Build one release binary per supported platform for every pushed tag of the
+# form `vX.Y.Z`. The console UI is built once from easynet-cn/batata-ui and
+# bundled into every tarball, then all tarballs are uploaded as artifacts.
 on:
   push:
     tags:
@@ -15,8 +16,53 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The SPA is platform-independent, so build it once and reuse the output.
+  # Pin an incompatible UI change by setting the BATATA_UI_REF repository
+  # variable to a commit/tag; the default tracks batata-ui's main branch.
+  build-ui:
+    name: Build console UI
+    runs-on: ubuntu-24.04
+    env:
+      UI_REF: ${{ vars.BATATA_UI_REF || 'main' }}
+    steps:
+      - name: Checkout batata-ui
+        uses: actions/checkout@v5
+        with:
+          repository: easynet-cn/batata-ui
+          ref: ${{ env.UI_REF }}
+          path: batata-ui
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.26.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: batata-ui/pnpm-lock.yaml
+
+      - name: Install UI dependencies
+        working-directory: batata-ui
+        run: pnpm install --frozen-lockfile
+
+      - name: Build UI
+        working-directory: batata-ui
+        run: pnpm build
+
+      - name: Upload UI artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: batata-console-ui
+          path: batata-ui/dist
+          if-no-files-found: error
+          retention-days: 30
+
   build:
-    name: ${{ matrix.target }} / ${{ matrix.features }}
+    name: ${{ matrix.target }}
+    needs: build-ui
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -33,13 +79,8 @@ jobs:
           - { target: x86_64-apple-darwin,         runner: macos-13,          artifact: darwin-x64,        zigbuild: false }
           # Windows x64 — MSVC (native; RocksDB builds with the runner's clang/MSVC)
           - { target: x86_64-pc-windows-msvc,      runner: windows-latest,   artifact: windows-x64-msvc,  zigbuild: false }
-        # feature dimension — all combinations
-        features:
-          - default
-          - consul
-          - apollo
-          - full
-          - no-default
+        # Single release feature set: all optional server capabilities are
+        # compiled in and switched on/off at startup via conf/application.yml.
 
     steps:
       - name: Checkout
@@ -90,26 +131,25 @@ jobs:
 
       - name: Build
         run: |
-          FEATURES="${{ matrix.features }}"
-          if [ "$FEATURES" = "no-default" ]; then
-            BUILD_FLAGS="--no-default-features"
-          else
-            BUILD_FLAGS="--features $FEATURES"
-          fi
-
           if [ "${{ matrix.zigbuild }}" = "true" ]; then
-            cargo zigbuild --release --target "${{ matrix.target }}" $BUILD_FLAGS
+            cargo zigbuild --release --target "${{ matrix.target }}" --features full
           else
-            cargo build   --release --target "${{ matrix.target }}" $BUILD_FLAGS
+            cargo build   --release --target "${{ matrix.target }}" --features full
           fi
         shell: bash
 
+      - name: Download console UI
+        uses: actions/download-artifact@v5
+        with:
+          name: batata-console-ui
+          path: console-ui
+
       - name: Package tarball
         run: |
+          [ -f console-ui/index.html ] || { echo "console-ui/index.html missing" >&2; exit 1; }
           VERSION="${{ github.ref_name }}"
-          FEATURES="${{ matrix.features }}"
           ARTIFACT="${{ matrix.artifact }}"
-          OUT="batata-server-${VERSION}-${ARTIFACT}-${FEATURES}"
+          OUT="batata-server-${VERSION}-${ARTIFACT}"
 
           BIN="target/${{ matrix.target }}/release/batata-server"
           [ "${{ runner.os }}" = "Windows" ] && BIN="${BIN}.exe"
@@ -119,6 +159,7 @@ jobs:
           # Release scripts and docs are maintained in dist/, separate from the
           # repository's development-only scripts/ directory.
           cp dist/bin/startup.sh dist/bin/shutdown.sh dist/bin/startup.cmd dist/bin/shutdown.cmd "$OUT/bin/"
+          cp -R console-ui "$OUT/console-ui"
           cp dist/README.md dist/README_CN.md "$OUT/"
           cp LICENSE "$OUT/"
           # Nacos-style distribution: no plugins/ (plugins are compiled in).
@@ -133,7 +174,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v5
         with:
-          name: batata-server-${{ matrix.artifact }}-${{ matrix.features }}
+          name: batata-server-${{ matrix.artifact }}
           path: ${{ env.PACKED }}
           if-no-files-found: error
           retention-days: 30
@@ -143,9 +184,10 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - name: Download all artifacts
+      - name: Download release tarballs
         uses: actions/download-artifact@v5
         with:
+          pattern: batata-server-*
           path: artifacts
           merge-multiple: true
 

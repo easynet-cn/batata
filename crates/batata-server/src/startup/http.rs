@@ -11,7 +11,7 @@ use actix_web::{
     middleware::{Compress, Condition, DefaultHeaders},
     web,
 };
-#[cfg(feature = "consul")]
+#[cfg(any(feature = "consul", feature = "apollo"))]
 use batata_plugin::ProtocolAdapterPlugin;
 
 use batata_core::service::cluster_client::ClusterClientManager;
@@ -231,7 +231,7 @@ pub fn console_server(
 /// Each plugin provides its own routes and app_data via `ProtocolAdapterPlugin::configure()`.
 /// The server runs on a dedicated port without Batata authentication middleware,
 /// since protocol adapters use their own auth systems (e.g., Consul ACL tokens).
-#[cfg(feature = "consul")]
+#[cfg(any(feature = "consul", feature = "apollo"))]
 pub fn plugin_http_server(
     app_state: Arc<AppState>,
     naming_service: Arc<dyn NamingServiceProvider>,
