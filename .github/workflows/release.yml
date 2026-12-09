@@ -13,7 +13,9 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # A stuck run (e.g. a retired runner label) must not block the next release
+  # of the same tag forever; a newer tag push supersedes it.
+  cancel-in-progress: true
 
 jobs:
   # The SPA is platform-independent, so build it once and reuse the output.
