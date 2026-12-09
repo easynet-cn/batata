@@ -33,12 +33,12 @@ jobs:
           path: batata-ui
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 12.26.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -53,7 +53,7 @@ jobs:
         run: pnpm build
 
       - name: Upload UI artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: batata-console-ui
           path: batata-ui/dist
@@ -74,9 +74,9 @@ jobs:
           # linux x64 / arm64 — musl static, built with cargo-zigbuild
           - { target: x86_64-unknown-linux-musl,   runner: ubuntu-24.04,      artifact: linux-x64-musl,    zigbuild: true }
           - { target: aarch64-unknown-linux-musl,  runner: ubuntu-24.04,      artifact: linux-arm64-musl,  zigbuild: true }
-          # macOS arm64 / x64 — built natively
-          - { target: aarch64-apple-darwin,        runner: macos-14,          artifact: darwin-arm64,      zigbuild: false }
-          - { target: x86_64-apple-darwin,         runner: macos-13,          artifact: darwin-x64,        zigbuild: false }
+          # macOS arm64 / x64 — built natively (macos-13/14 are retired)
+          - { target: aarch64-apple-darwin,        runner: macos-15,          artifact: darwin-arm64,      zigbuild: false }
+          - { target: x86_64-apple-darwin,         runner: macos-15-intel,    artifact: darwin-x64,        zigbuild: false }
           # Windows x64 — MSVC (native; RocksDB builds with the runner's clang/MSVC)
           - { target: x86_64-pc-windows-msvc,      runner: windows-latest,   artifact: windows-x64-msvc,  zigbuild: false }
         # Single release feature set: all optional server capabilities are
@@ -105,7 +105,8 @@ jobs:
           fi
         shell: bash
 
-      # C++ toolchain for rocksdb (not needed for zigbuild, which bundles zig).
+      # C++ toolchain for rocksdb. Native targets use the runner's clang;
+      # zigbuild targets still need libclang for rocksdb's bindgen step.
       - name: Install C++ build tools (glibc / macOS)
         if: ${{ matrix.zigbuild == false }}
         run: |
@@ -116,9 +117,21 @@ jobs:
           fi
         shell: bash
 
-      - name: Install cargo-zigbuild
+      # `cargo install cargo-zigbuild` does not install Zig itself. Install the
+      # official x86_64 Linux archive explicitly, and add libclang for bindgen.
+      - name: Install Zig and cargo-zigbuild
         if: ${{ matrix.zigbuild == true }}
-        run: cargo install cargo-zigbuild --locked
+        env:
+          ZIG_VERSION: 0.17.1
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y clang libclang-dev
+          curl -fsSL -o "$RUNNER_TEMP/zig.tar.xz" \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          cargo install cargo-zigbuild --locked
         shell: bash
 
       - name: Cache cargo & rocksdb
@@ -139,7 +152,7 @@ jobs:
         shell: bash
 
       - name: Download console UI
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           name: batata-console-ui
           path: console-ui
@@ -172,7 +185,7 @@ jobs:
         shell: bash
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: batata-server-${{ matrix.artifact }}
           path: ${{ env.PACKED }}
@@ -185,7 +198,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Download release tarballs
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           pattern: batata-server-*
           path: artifacts
