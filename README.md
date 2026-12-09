@@ -99,8 +99,9 @@ cargo add batata-maintainer-client
 cargo add batata-consul-client
 ```
 
-The four crates were first released at `1.0.0`; the current patch release is
-`1.0.1`. The first three follow the workspace version; `batata-consul-client`
+The four crates were first released at `1.0.0`; the latest published patch is
+`1.0.1`, and the workspace is now at `1.0.2` (not yet published to crates.io).
+The first three follow the workspace version; `batata-consul-client`
 maintains its own version so it can publish patch releases independently. See
 each crate's README for quick-start examples. `batata-client` and
 `batata-consul-client` 1.0.0 are rewrites of the earlier standalone `0.0.x`

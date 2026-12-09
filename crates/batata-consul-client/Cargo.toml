@@ -2,7 +2,7 @@
 name = "batata-consul-client"
 # Independent version: this crate has no inbound workspace dependencies, so it
 # must be able to publish patch releases without bumping all 25 members.
-version = "1.0.1"
+version = "1.0.2"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true

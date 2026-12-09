@@ -128,18 +128,19 @@ cd batata-server-v1.2.3-linux-arm64-gnu
 ./bin/shutdown.sh
 ```
 
-The version printed by `--version` is the crate version (currently `1.0.1`);
+The version printed by `--version` is the crate version (currently `1.0.2`);
 the tag is only reflected in the artifact/Release filename.
 
 ## Publishing SDK crates
 
 Four crates are published to crates.io: `batata-api`, `batata-client`,
 `batata-maintainer-client` and `batata-consul-client`. Every other workspace
-crate sets `publish = false`. All four were first released at `1.0.0` and are
-now at `1.0.1`. The first three take their version from `[workspace.package]
-version` in the root `Cargo.toml` and are linked by `^1.0.1` dependencies, so
+crate sets `publish = false`. All four were first released at `1.0.0`; the
+latest published patch is `1.0.1`, and the workspace is now at `1.0.2` (not yet
+published to crates.io). The first three take their version from `[workspace.package]
+version` in the root `Cargo.toml` and are linked by `^1.0.2` dependencies, so
 they move together.
-`batata-consul-client` declares `version = "1.0.1"` in its own manifest: it has
+`batata-consul-client` declares `version = "1.0.2"` in its own manifest: it has
 no inbound workspace dependencies and must be able to publish patch releases
 without bumping the version of all 25 workspace members. When the root version
 changes, update that crate separately. Do not add it to
@@ -233,10 +234,11 @@ with `batata.remote.server.grpc.sdk.tls.enabled` plus
    step: `batata-api` -> `batata-client` -> `batata-maintainer-client`.
    `batata-consul-client` has no internal dependencies and is published
    independently; it does not require any other Batata crate on crates.io.
-3. Push the `v1.0.0` tag; `.github/workflows/release.yml` builds the binary
+3. Push the `v1.0.2` tag; `.github/workflows/release.yml` builds the binary
    artifacts. The tag itself does not publish crates. The `1.0.1` wire-contract
    patch was published to crates.io only — it changes no server binary, so no
-   new tag was created.
+   tag was created for it. The `1.0.2` server release is tagged from the current
+   HEAD; its crates are published separately.
 4. Verify from a clean project with `cargo add batata-client@1.0.1` and
    `cargo add batata-consul-client@1.0.1`, then re-run the SDK suites under
    `sdk-tests/` against version dependencies instead of `path` dependencies.
