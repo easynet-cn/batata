@@ -2939,7 +2939,7 @@ Path A does **not** have this bug: `startup/xds.rs:29` stores `grpc_shutdown_tx`
 | Severity | Gap | Evidence |
 | --- | --- | --- |
 | P0 | Default snapshot published `with_all_resources(clusters, endpoints, Vec::new(), routes)` — **LDS always empty**; listeners only existed in `build_proxy_snapshot` when a connect-proxy node was connected | `xds_sync.rs` `build_snapshot`, `:141-157` |
-| P1 | Bootstrap `api_type: "GRPC"` (SotW) while upstream Consul uses `DELTA_GRPC`; upstream SotW at this HEAD is `not implemented`; batata's delta reuses `handle_request` and has no incremental diff | `connect.rs:1006`, `bootstrap_tpl.go:319`, `server.go:301-303`, `ads.rs:228-263` |
+| P1 (closed in §41) | Bootstrap used to emit `api_type: "GRPC"` (SotW) while upstream Consul uses `DELTA_GRPC`; upstream SotW is `not implemented`. Batata now emits `DELTA_GRPC`; the "no incremental diff" half was already closed by the native delta pipeline in §37.20. | `connect.rs:1006`, `bootstrap_tpl.go:319`, `server.go:301-303`, `ads.rs:228-263` |
 | P1 | Path A data source disconnected (see §37.2) | `startup/xds.rs:42,47`, `sync.rs:387` |
 | P1 | No SDS (`SecretType`), no intentions → `envoy RBAC` filter, no mTLS `TransportSocket` in listeners. **Correction to the verbal audit:** the Connect CA itself is implemented — `connect_ca.rs` is 2,921 lines with `/v1/connect/ca/roots`, `ca/configuration`, `ca/leaf/{id}`, SPIFFE identities and the full intentions HTTP API; `docs/compat/consul/features.md:189-208` scores that surface **16/16 🟢**. What is missing is the *xDS wiring* of CA and intentions, not the CA. | `agent/xds/{secrets.go,rbac.go,resources.go}` vs `connect.rs` |
 | P2 | `retry_policy`, `VirtualHost.rate_limits`, `istio.timeout/retries` silently dropped; `server.rs` `filter_map` warns nothing when `encode_resource` returns `None` | `encode.rs:459-493`, `server.rs:182-190` |
@@ -3718,3 +3718,73 @@ are clean. `cargo test --workspace --exclude batata-integration-tests` completed
 in 2m55s with every test binary reporting `ok` and zero failures. The full
 regression gate and the 3.3.1-pinned Java matrix have **not** been run;
 `--check-upstream` remains expected to flag post-release develop movement.
+
+## 40. Cross-group service list ordering: intentional divergence (2026-12-11)
+
+**Upstream evidence (pin `a82b95acd29f0a69c6701b4c7d9e68d423c58458`, Nacos
+3.3.1; local upstream HEAD `d58e2bf4` has no change in these files).**
+`naming/.../ServiceListRequestHandler.java:59-70` takes
+`ServiceManager.getSingletons(namespace)`, filters with
+`Objects.equals(groupName, each.getGroup())`, stores `group@@name` in a
+`HashSet`, sets `count` to that set's size, and pages it through
+`ServiceUtil.pageServiceName`. `naming/.../ServiceUtil.java:102-124` only slices
+`(pageNo - 1) * pageSize` (negative start clamped to 0) and strips the `group@@`
+prefix from the selected page; it performs **no lexical sort**, so production
+order is `HashSet` iteration order. By contrast the upstream console/admin path
+`CatalogServiceV2Impl.java:255-271` treats blank group *and* blank service as
+"no filter", i.e. all services in the namespace. Java/Go SDKs normally send an
+explicit `DEFAULT_GROUP` (`NacosNamingService.java:686`, `nacos-sdk-go`
+`vo/service_param.go`), so blank group is not normal SDK traffic.
+
+**Batata behavior kept deliberately.** `crates/batata-naming/src/service/instance.rs`
+`list_services` treats a blank group as every group in the namespace, de-duplicates
+by bare service name, orders lexically, and counts distinct bare names. This
+matches the upstream console/admin "no filter" surface that
+`batata-console/src/datasource/local.rs:608-609` consumes. An omitted gRPC
+`group_name` (Rust default empty string) is the one surface where upstream would
+match only a literally empty group while batata returns all groups; because SDKs
+send `DEFAULT_GROUP`, this does not reach normal SDK traffic. Batata's lexical
+order is retained for stable pages and incremental pagination; upstream does not
+define lexical order as a wire contract (`ServiceUtilTest.java:90-101` only pins
+the order of an input `List`).
+
+**Decision.** Registered as an intentional divergence. Do not change the wire
+fields (`count`, `service_names` / `doms`), the blank-group filter, the bare-name
+de-duplication or the lexical ordering to chase `HashSet` iteration order. Any
+future change to this surface must update this section and rerun the Java and Go
+SDK service-list suites plus the full regression gate.
+
+## 41. Consul Connect bootstrap switches to DELTA_GRPC (2026-12-11)
+
+**Upstream evidence (pin `7574cf237e`, Consul 2.1.0-dev; local upstream HEAD
+`8132252` has no drift in `command/connect/envoy/bootstrap_tpl.go`,
+`agent/xds/server.go` or `agent/xds/delta.go`).** `bootstrap_tpl.go:319` emits
+`"api_type": "DELTA_GRPC"`; `agent/xds/server.go:301-303` still returns
+`errors.New("not implemented")` from `StreamAggregatedResources`. Native Delta is
+the only ADS mode upstream implements.
+
+**Batata state.** §37.20 already put true incremental Delta on the live
+`BatataAdsService` path: per-resource `sha256:` versions, ACK/NACK rollback,
+removals, pushes, and real Envoy v1.38 acceptance with a host-harness bootstrap.
+However `connect.rs::build_envoy_bootstrap` still emitted `"GRPC"`, so proxies
+generated by batata selected SotW instead of that pipeline. This round changes
+that one field to `"DELTA_GRPC"`; the ADS service, protos and wire fields are
+unchanged.
+
+**Decision.** Align the generated bootstrap with upstream so the existing
+incremental pipeline is actually used by generated sidecars. No runtime fallback
+and no proto change. This closes the stale P1 wording in §37.4 and the
+host-harness caveat in §37.20/§37.46 that real Envoy used a manually supplied
+`DELTA_GRPC` bootstrap.
+
+**Validation.** `test_bootstrap_uses_delta_grpc_ads` pins the emitted value
+directly; `test_http_connect_proxy_config_success` pins the serialized
+`/v1/connect/proxy/...` body. A mutant reverting `api_type` to `"GRPC"` kills
+both assertions. Local gates: fmt, strict clippy, `cargo test -p
+batata-plugin-consul`, `compat_check.py`, `git diff --check`. No `--full`, real
+Envoy rerun, perf A/B, commit or push in this round.
+
+**Gate numbers.** `cargo test -p batata-plugin-consul` = 838 unit + 1 runtime +
+20 integration passed, 0 failed; `compat_check.py` = 586 feature rows / 1066
+T-ID rows, Nacos 201/201 anchored, unchanged tallies. The `GRPC` mutant returns
+rc=101 on both pinned tests; source restored and re-verified.

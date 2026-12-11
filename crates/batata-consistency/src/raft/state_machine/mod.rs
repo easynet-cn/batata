@@ -11,6 +11,7 @@ use crate::bincode;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures::TryStreamExt;
 use openraft::storage::{ApplyResponder, EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
@@ -28,6 +29,10 @@ use super::plugin::RaftPluginHandler;
 use super::request::{RaftRequest, RaftResponse};
 use super::snapshot_file::SnapshotFile;
 use super::snapshot_format::{self, SnapshotReader, SnapshotWriter};
+use super::telemetry::{
+    APPLY_STAGE_BATCH, APPLY_STAGE_HOOKS, APPLY_STAGE_LAST_APPLIED, record_apply_request,
+    record_apply_stage,
+};
 use super::types::{LogId, NodeId, Snapshot, SnapshotMeta, StoredMembership, TypeConfig};
 
 /// On-disk snapshot layout, mirroring JRaft's `LocalSnapshotStorage`:
@@ -1092,8 +1097,13 @@ impl RocksStateMachine {
     /// guard is dropped before the next `.await`, so no
     /// `tokio::sync::RwLock` guard is ever held across an await point.
     async fn apply_hooks(&self) -> ApplyHooks {
-        let guard = self.hooks.read().await;
-        Arc::clone(&guard)
+        let started = Instant::now();
+        let hooks = {
+            let guard = self.hooks.read().await;
+            Arc::clone(&guard)
+        };
+        record_apply_stage(APPLY_STAGE_HOOKS, started.elapsed());
+        hooks
     }
 
     /// Apply a single request to the state machine.
@@ -1106,7 +1116,9 @@ impl RocksStateMachine {
         log_index: u64,
         hooks: &ApplyHooks,
     ) -> RaftResponse {
-        match request {
+        let started = Instant::now();
+        let kind = request.op_type();
+        let response = match request {
             RaftRequest::ConfigPublish(payload) => {
                 let crate::raft::request::ConfigPublishPayload {
                     data_id,
@@ -1542,7 +1554,9 @@ impl RocksStateMachine {
                 }
                 RaftResponse::success()
             }
-        }
+        };
+        record_apply_request(kind, started.elapsed(), response.success);
+        response
     }
 
     // Namespace operations
@@ -2065,6 +2079,7 @@ impl RocksStateMachine {
         let handle = self.handle();
         #[cfg(test)]
         test_instrumentation::note_apply_dispatch();
+        let batch_started = Instant::now();
         let applied = blocking_apply_io(move || {
             work.into_iter()
                 .map(|(log_id, request, hooks)| {
@@ -2074,6 +2089,7 @@ impl RocksStateMachine {
                 .collect::<Vec<_>>()
         })
         .await;
+        record_apply_stage(APPLY_STAGE_BATCH, batch_started.elapsed());
 
         match applied {
             Ok(applied) => {
@@ -2325,7 +2341,10 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
 
         // Persist last_applied once after the whole stream, not per entry.
         if let Some(log_id) = last_log_id {
-            self.save_last_applied(log_id).await?;
+            let persist_started = Instant::now();
+            let persisted = self.save_last_applied(log_id).await;
+            record_apply_stage(APPLY_STAGE_LAST_APPLIED, persist_started.elapsed());
+            persisted?;
         }
 
         Ok(())
@@ -2524,6 +2543,69 @@ mod tests {
         assert!(
             production[helper..helper + 700].contains("spawn_blocking"),
             "the helper must actually use spawn_blocking"
+        );
+    }
+
+    /// Apply attribution must stay wired to the real production bodies.
+    /// Removing any one emitter turns this guard red; the test module itself
+    /// is excluded so its literal strings cannot mask the regression.
+    #[test]
+    fn apply_attribution_is_wired_to_the_blocking_apply_path() {
+        let src = include_str!("mod.rs");
+        let tests_start = src
+            .find("#[cfg(test)]\nmod tests")
+            .expect("tests module must exist");
+        let production = &src[..tests_start];
+
+        let request_start = production
+            .find("fn apply_request(")
+            .expect("apply_request must exist");
+        let request_end = production
+            .find("// Namespace operations")
+            .expect("request body marker must exist");
+        let request_body = &production[request_start..request_end];
+        assert!(
+            request_body.contains("let kind = request.op_type();"),
+            "apply must use the bounded request-kind label"
+        );
+        assert!(
+            request_body
+                .contains("record_apply_request(kind, started.elapsed(), response.success)"),
+            "per-request apply timing disappeared"
+        );
+
+        let hooks_start = production
+            .find("async fn apply_hooks(&self) -> ApplyHooks")
+            .expect("apply_hooks must exist");
+        let hooks_end = production
+            .find("/// Apply a single request to the state machine.")
+            .expect("hook body marker must exist");
+        assert!(
+            production[hooks_start..hooks_end].contains("record_apply_stage(APPLY_STAGE_HOOKS"),
+            "hook-resolution timing disappeared from the async side"
+        );
+
+        let flush = production
+            .find("async fn flush_apply_batch")
+            .expect("flush_apply_batch must exist");
+        let flush_end = production
+            .find("/// Column families to stream into a snapshot")
+            .expect("snapshot doc must exist");
+        assert!(
+            production[flush..flush_end].contains("record_apply_stage(APPLY_STAGE_BATCH"),
+            "blocking batch timing disappeared"
+        );
+
+        let apply_start = production
+            .find("async fn apply<Strm>")
+            .expect("apply must exist");
+        let apply_end = production
+            .find("async fn get_current_snapshot")
+            .expect("get_current_snapshot must exist");
+        assert!(
+            production[apply_start..apply_end]
+                .contains("record_apply_stage(APPLY_STAGE_LAST_APPLIED"),
+            "last-applied persist timing disappeared"
         );
     }
 

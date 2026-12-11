@@ -1003,7 +1003,12 @@ impl ConsulConnectService {
                     resource_api_version: "V3".to_string(),
                 },
                 ads_config: EnvoyAdsApiConfigSource {
-                    api_type: "GRPC".to_string(),
+                    // Upstream Consul 2.1.0-dev (pin 7574cf237e) emits
+                    // `DELTA_GRPC` in bootstrap_tpl.go:319 and its SotW
+                    // `StreamAggregatedResources` returns `not implemented`.
+                    // Batata's live ADS already serves the native delta path,
+                    // so generated proxies must select it as well.
+                    api_type: "DELTA_GRPC".to_string(),
                     transport_api_version: "V3".to_string(),
                     grpc_services: vec![EnvoyGrpcService {
                         envoy_grpc: EnvoyGrpcServiceInner {
@@ -1484,6 +1489,23 @@ pub async fn list_imported_services_persistent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bootstrap_uses_delta_grpc_ads() {
+        // Pins the generated bootstrap to upstream Consul's only implemented
+        // ADS mode; reverting to SotW must fail this assertion.
+        let service = ConsulConnectService::new();
+        let bootstrap =
+            service.build_envoy_bootstrap("web-1", "web", "default", 19_000, 8_502, "node-1");
+        assert_eq!(
+            bootstrap.dynamic_resources.ads_config.api_type,
+            "DELTA_GRPC"
+        );
+        assert_eq!(
+            bootstrap.dynamic_resources.ads_config.transport_api_version,
+            "V3"
+        );
+    }
 
     #[test]
     fn test_discovery_chain_default() {

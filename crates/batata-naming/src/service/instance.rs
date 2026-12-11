@@ -2,7 +2,8 @@
 
 use batata_common::datetime::DateTimeExt;
 use std::{
-    collections::{BTreeSet, HashMap},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -560,9 +561,13 @@ impl NamingService {
 
     /// List all services in a namespace, in stable lexical order.
     ///
-    /// `service_name_index` is a `BTreeSet`, so names arrive already sorted and
-    /// deduplicated. Page selection walks at most `offset + page_size` entries
-    /// instead of cloning and sorting the whole group on every request.
+    /// A specific group is a direct `BTreeSet` lookup. The cross-group case
+    /// merges the already-sorted per-group sets with a min-heap instead of
+    /// cloning every name into one global `BTreeSet`: the merge still yields
+    /// bare-name lexical order and cross-group de-duplication, but only the
+    /// requested page is materialized. The lexical order and blank-group
+    /// "all groups" filter are intentional divergences from upstream's
+    /// `HashSet` iteration order; see `docs/compat/review-report.md` §40.
     pub fn list_services(
         &self,
         namespace: &str,
@@ -579,22 +584,49 @@ impl NamingService {
         let page_size = page_size.max(0) as usize;
 
         if group_name.is_empty() {
-            // No group filter: merge every group matching the namespace. The
-            // BTreeSet deduplicates and keeps the merged result ordered, so no
-            // separate HashSet or final sort is needed.
+            // No group filter: k-way merge the sorted name sets of every group
+            // in this namespace. `Reverse` turns `BinaryHeap` into a min-heap;
+            // the iterator index breaks ties so the tuple implements `Ord`.
+            // Guards are kept alive until the merge finishes, and only the
+            // page window allocates owned Strings.
             let ns_prefix = format!("{}@@", namespace);
-            let mut names = BTreeSet::new();
-            for entry in self.service_name_index.iter() {
-                if entry.key().starts_with(&ns_prefix) {
-                    for name in entry.value().iter() {
-                        names.insert(name.clone());
+            let entries: Vec<_> = self
+                .service_name_index
+                .iter()
+                .filter(|entry| entry.key().starts_with(&ns_prefix))
+                .collect();
+
+            let mut iters = Vec::with_capacity(entries.len());
+            let mut heap = BinaryHeap::with_capacity(entries.len());
+            for (idx, entry) in entries.iter().enumerate() {
+                let mut iter = entry.value().iter();
+                if let Some(name) = iter.next() {
+                    heap.push(Reverse((name.as_str(), idx)));
+                }
+                iters.push(iter);
+            }
+
+            let start = offset as usize;
+            let end = start.saturating_add(page_size);
+            let mut total: usize = 0;
+            let mut last: Option<&str> = None;
+            let mut paginated = Vec::new();
+
+            while let Some(Reverse((name, idx))) = heap.pop() {
+                // Identical bare names in different groups are one entry,
+                // matching the old global BTreeSet.
+                if last != Some(name) {
+                    total += 1;
+                    if total > start && total <= end {
+                        paginated.push(name.to_string());
                     }
+                    last = Some(name);
+                }
+                if let Some(next) = iters[idx].next() {
+                    heap.push(Reverse((next.as_str(), idx)));
                 }
             }
-            let total = names.len() as i32;
-            let start = (offset as usize).min(names.len());
-            let paginated = names.into_iter().skip(start).take(page_size).collect();
-            (total, paginated)
+            (total as i32, paginated)
         } else {
             // Specific group: direct lookup with ordered iteration.
             let prefix = format!("{}@@{}", namespace, group_name);

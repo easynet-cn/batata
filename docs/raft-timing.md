@@ -453,10 +453,18 @@ explicitly disabled `enable_leader_restore`, and added the cross-node
 - Resource correlation (section 6.3) is now automatic in the logs and in the
   Prometheus namespace, but it is still **correlation, not attribution**: the
   sample is up to one 15s reporter interval old, CPU is system-wide rather than
-  per-thread, and no code path decides a root cause. Automatic attribution
-  (per-thread CPU, per-apply duration breakdown, or causal tracing) remains a
-  non-goal. The performance baseline is still the advisory 11-15
-  `mac1714-18t` capture; a perf health check does not refresh it.
+  per-thread, and no code path decides a root cause. Per-apply attribution has
+  now landed: `batata_raft_apply_duration_seconds{kind}` uses the bounded
+  `RaftRequest::op_type()` set, and
+  `batata_raft_apply_stage_duration_seconds{stage}` separates hook resolution
+  on the async thread, one bounded batch on the blocking pool, and the
+  end-of-stream `last_applied` persist. This splits a slow `client_write` into
+  measurable stages without adding causal tracing or per-thread sampling to
+  the consensus crate. Those two remain non-goals; per-thread CPU would need
+  OS task sampling or a new dependency, and the existing 15s system-wide
+  sample already covers resource pressure correlation. The performance
+  baseline is still the advisory 11-15 `mac1714-18t` capture; a perf health
+  check does not refresh it.
 
 ## 8. Deterministic Cold-Start Leader (Bootstrap)
 

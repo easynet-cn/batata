@@ -42,6 +42,25 @@ pub const BATATA_RAFT_TERM: &str = "batata_raft_term";
 /// Prefixed counterpart of the dead unprefixed `raft_leader_id` family.
 pub const BATATA_RAFT_LEADER_ID: &str = "batata_raft_leader_id";
 
+/// Name of the per-request state-machine apply histogram.
+///
+/// The `kind` label comes only from `RaftRequest::op_type()`, a bounded set
+/// defined by the request enum; no request payload text becomes a label.
+pub const BATATA_RAFT_APPLY_DURATION: &str = "batata_raft_apply_duration_seconds";
+
+/// Name of the apply-stage histogram.
+///
+/// The `stage` label uses only the constants below, so cardinality is fixed
+/// regardless of workload shape.
+pub const BATATA_RAFT_APPLY_STAGE_DURATION: &str = "batata_raft_apply_stage_duration_seconds";
+
+/// Hook-generation resolution on the async thread, before the blocking hop.
+pub const APPLY_STAGE_HOOKS: &str = "hooks";
+/// One bounded batch of normal entries on the blocking pool.
+pub const APPLY_STAGE_BATCH: &str = "batch";
+/// End-of-stream `last_applied` marker persistence.
+pub const APPLY_STAGE_LAST_APPLIED: &str = "last_applied";
+
 /// Transfer-authorized election windows are derived from the configured Raft
 /// timing (`RaftConfig::transfer_election_window()`), not a process-wide
 /// constant: a larger election timeout also lengthens openraft's transfer
@@ -713,6 +732,27 @@ pub fn record_apply_wait(elapsed: Duration, timed_out: bool) {
     }
 }
 
+/// Record one state-machine apply by its bounded request kind.
+///
+/// This is the only per-entry timing on the apply path. `kind` is
+/// `RaftRequest::op_type()`, so a caller cannot turn payload data into a
+/// high-cardinality Prometheus label.
+pub fn record_apply_request(kind: &'static str, elapsed: Duration, success: bool) {
+    histogram!(BATATA_RAFT_APPLY_DURATION, "kind" => kind).record(elapsed.as_secs_f64());
+    if !success {
+        counter!("batata_raft_apply_failures_total", "kind" => kind).increment(1);
+    }
+}
+
+/// Record one of the fixed apply stages.
+///
+/// Stages are intentionally coarse: they separate async hook resolution, the
+/// blocking dispatch and the end-of-stream persist without introducing causal
+/// tracing or per-thread sampling into the consensus crate.
+pub fn record_apply_stage(stage: &'static str, elapsed: Duration) {
+    histogram!(BATATA_RAFT_APPLY_STAGE_DURATION, "stage" => stage).record(elapsed.as_secs_f64());
+}
+
 /// Record a follower -> leader forwarding attempt and its latency.
 pub fn record_forward(elapsed: Duration, succeeded: bool) {
     histogram!("batata_raft_forward_duration_seconds").record(elapsed.as_secs_f64());
@@ -1220,6 +1260,40 @@ mod tests {
         assert!(
             !body.contains("gauge!(\"raft_term\")") && !body.contains("gauge!(\"raft_leader_id\")"),
             "unprefixed raft lookalikes must not sneak back into record_health"
+        );
+    }
+
+    /// Apply attribution must stay on a finite label set. Scan production
+    /// code only so this test's own literals cannot hide a deleted emitter.
+    #[test]
+    fn apply_attribution_families_and_stage_labels_are_frozen() {
+        assert_eq!(
+            BATATA_RAFT_APPLY_DURATION,
+            "batata_raft_apply_duration_seconds"
+        );
+        assert_eq!(
+            BATATA_RAFT_APPLY_STAGE_DURATION,
+            "batata_raft_apply_stage_duration_seconds"
+        );
+        assert_eq!(APPLY_STAGE_HOOKS, "hooks");
+        assert_eq!(APPLY_STAGE_BATCH, "batch");
+        assert_eq!(APPLY_STAGE_LAST_APPLIED, "last_applied");
+
+        let prod = include_str!("telemetry.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section");
+        assert!(
+            prod.contains("histogram!(BATATA_RAFT_APPLY_DURATION, \"kind\" => kind)"),
+            "per-request apply histogram emission disappeared"
+        );
+        assert!(
+            prod.contains("histogram!(BATATA_RAFT_APPLY_STAGE_DURATION, \"stage\" => stage)"),
+            "apply-stage histogram emission disappeared"
+        );
+        assert!(
+            prod.contains("counter!(\"batata_raft_apply_failures_total\", \"kind\" => kind)"),
+            "failed-apply attribution disappeared"
         );
     }
 }

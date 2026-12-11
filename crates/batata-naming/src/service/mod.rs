@@ -127,10 +127,10 @@ pub struct NamingService {
     fuzzy_watchers: Arc<DashMap<String, Vec<FuzzyWatchPattern>>>,
     /// Key: connection_id, Value: set of published service keys (for V2 Client API)
     publishers: Arc<DashMap<String, HashSet<String>>>,
-    /// Key: connection_id, Value: set of (service_key, instance_key) tuples
-    /// Tracks which instances were registered by which gRPC connection,
-    /// enabling automatic deregistration when a connection disconnects.
-    connection_instances: Arc<DashMap<String, HashSet<(String, String)>>>,
+    /// Key: connection_id, Value: length-prefixed `(service_key, instance_key)`
+    /// keys. One `Box<str>` per pair keeps add/remove allocation-free beyond
+    /// the key itself and lets disconnect parsing stay O(1) per instance.
+    connection_instances: Arc<DashMap<String, HashSet<Box<str>>>>,
     /// Connections currently being deregistered (prevents concurrent register during cleanup)
     closing_connections: Arc<DashMap<String, ()>>,
     /// Index: namespace@@group prefix -> sorted set of service names.

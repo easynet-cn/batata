@@ -214,12 +214,12 @@ fn bench_list_services(c: &mut Criterion) {
 
 /// Scaling curve for service-list pagination.
 ///
-/// `list_services` currently clones every name in the index into a `Vec` and
-/// sorts the whole vector before slicing, so cost should grow with N even for
-/// page 1. Three shapes are measured per N:
-///   - `group/page1`:  direct index lookup + full sort + first page
-///   - `group/deep`:   direct index lookup + full sort + last page
-///   - `all-groups/p1`: cross-group scan + HashSet dedup + full sort
+/// `list_services` uses ordered indexes: a direct `BTreeSet` lookup for a
+/// specific group and a k-way merge over the per-group `BTreeSet`s when the
+/// group filter is blank. Three shapes are measured per N:
+///   - `group/page1`:  direct index lookup + first page
+///   - `group/deep`:   direct index lookup + last page
+///   - `all-groups/p1`: cross-group merge + first page
 fn bench_list_services_scaling(c: &mut Criterion) {
     let mut group = c.benchmark_group("list_services_scaling");
 

@@ -1,8 +1,37 @@
 //! Subscriber, publisher, and connection instance tracking
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 use super::{NamingService, build_service_key};
+
+/// Build the single-allocation key for `(service_key, instance_key)` tracking.
+///
+/// A length prefix avoids ambiguity when either component contains the `:` or
+/// `@` separators already used by the service/instance keys. Removing a
+/// tracked instance needs only one allocation instead of the two owned
+/// `String`s a `(String, String)` tuple lookup would require.
+fn connection_instance_key(service_key: &str, instance_key: &str) -> Box<str> {
+    let mut key = String::with_capacity(
+        service_key.len() + instance_key.len() + service_key.len().to_string().len() + 1,
+    );
+    write!(&mut key, "{}:", service_key.len()).expect("writing to String cannot fail");
+    key.push_str(service_key);
+    key.push_str(instance_key);
+    key.into_boxed_str()
+}
+
+/// Split a key produced by [`connection_instance_key`] without allocating.
+fn split_connection_instance_key(key: &str) -> (&str, &str) {
+    let (length, rest) = key
+        .split_once(':')
+        .expect("malformed connection instance key");
+    let length: usize = length
+        .parse()
+        .expect("malformed connection instance key length");
+    let (service_key, instance_key) = rest.split_at(length);
+    (service_key, instance_key)
+}
 
 impl NamingService {
     /// Subscribe to a service
@@ -93,7 +122,7 @@ impl NamingService {
         self.connection_instances
             .entry(connection_id.to_string())
             .or_default()
-            .insert((service_key.to_string(), instance_key.to_string()));
+            .insert(connection_instance_key(service_key, instance_key));
     }
 
     /// Untrack a connection's instance.
@@ -105,12 +134,10 @@ impl NamingService {
         instance_key: &str,
     ) {
         if let Some(mut instances) = self.connection_instances.get_mut(connection_id) {
-            // Use a temporary owned tuple for HashSet::remove lookup.
-            // HashSet<(String,String)>::remove requires an owned reference,
-            // so we must allocate here. Consider switching to a BTreeSet
-            // or a different key strategy if this becomes a hot path.
-            let key = (service_key.to_string(), instance_key.to_string());
-            instances.remove(&key);
+            // A single `Box<str>` key borrows as `str`, so HashSet::remove
+            // needs no owned tuple and no second component allocation.
+            let key = connection_instance_key(service_key, instance_key);
+            instances.remove(key.as_ref());
         }
     }
 
@@ -126,7 +153,7 @@ impl NamingService {
             .insert(connection_id.to_string(), ());
 
         // Remove connection tracking (releases connection_instances lock)
-        let instances_to_remove: Vec<(String, String)> =
+        let instances_to_remove: Vec<Box<str>> =
             match self.connection_instances.remove(connection_id) {
                 Some((_, instances)) => instances.into_iter().collect(),
                 None => Vec::new(),
@@ -134,11 +161,12 @@ impl NamingService {
 
         // Process removals one by one (each get() is a brief shard lock)
         let mut affected_service_keys = HashSet::new();
-        for (service_key, instance_key) in instances_to_remove {
-            if let Some(service_instances) = self.services.get(&service_key)
-                && service_instances.remove(&instance_key).is_some()
+        for key in instances_to_remove {
+            let (service_key, instance_key) = split_connection_instance_key(&key);
+            if let Some(service_instances) = self.services.get(service_key)
+                && service_instances.remove(instance_key).is_some()
             {
-                affected_service_keys.insert(service_key);
+                affected_service_keys.insert(service_key.to_string());
             }
         }
 
@@ -221,5 +249,49 @@ impl NamingService {
     /// Get all connection IDs that are subscribers
     pub fn get_all_subscriber_ids(&self) -> Vec<String> {
         self.subscribers.iter().map(|e| e.key().clone()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_instance_key_round_trips_delimiter_like_components() {
+        let service_key = "public@@DEFAULT:12@@web:8080";
+        let instance_key = "10.0.0.1:8080@@ephemeral";
+        let key = connection_instance_key(service_key, instance_key);
+        assert_eq!(
+            split_connection_instance_key(&key),
+            (service_key, instance_key)
+        );
+    }
+
+    #[test]
+    fn remove_connection_instance_removes_only_the_exact_pair() {
+        let svc = NamingService::new();
+        svc.add_connection_instance("conn", "public@@G@@web", "10.0.0.1:8080");
+        svc.add_connection_instance("conn", "public@@G@@web", "10.0.0.2:8080");
+        svc.add_connection_instance("conn", "public@@G@@api", "10.0.0.1:8080");
+
+        svc.remove_connection_instance("conn", "public@@G@@web", "10.0.0.1:8080");
+
+        let tracked = svc.connection_instances.get("conn").unwrap();
+        assert_eq!(tracked.value().len(), 2);
+        assert!(
+            !tracked
+                .value()
+                .contains(connection_instance_key("public@@G@@web", "10.0.0.1:8080").as_ref())
+        );
+        assert!(
+            tracked
+                .value()
+                .contains(connection_instance_key("public@@G@@web", "10.0.0.2:8080").as_ref())
+        );
+        assert!(
+            tracked
+                .value()
+                .contains(connection_instance_key("public@@G@@api", "10.0.0.1:8080").as_ref())
+        );
     }
 }

@@ -5227,7 +5227,10 @@ async fn test_http_connect_proxy_config_success() {
         body["dynamic_resources"]["cds_config"]["resource_api_version"],
         "V3"
     );
-    assert_eq!(body["dynamic_resources"]["ads_config"]["api_type"], "GRPC");
+    assert_eq!(
+        body["dynamic_resources"]["ads_config"]["api_type"],
+        "DELTA_GRPC"
+    );
     assert_eq!(
         body["dynamic_resources"]["ads_config"]["grpc_services"][0]["envoy_grpc"]["cluster_name"],
         "local_agent"

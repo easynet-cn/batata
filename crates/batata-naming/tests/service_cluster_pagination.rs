@@ -10,15 +10,16 @@
 //! - `ServiceOperatorV2Impl.delete` for the two deletion preconditions: the
 //!   service must exist and must be empty.
 //!
-//! Two deliberate deviations are recorded in the test names:
+//! Two deliberate deviations are registered in `docs/compat/review-report.md`
+//! §40 and in the test names:
 //! - batata **sorts** service names before paginating (upstream paginates in
-//!   the iteration order of the underlying set, which is not stable).
+//!   the iteration order of a `HashSet`, which is not a lexical-wire contract).
 //! - batata accepts `"*"` as a "all clusters" wildcard and trims whitespace
 //!   around comma-separated cluster names; upstream has neither.
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use batata_api::naming::{ClusterConfig, DeleteServiceError};
 use common::{GROUP, NS, endpoints, instance, instance_in_cluster, query, service};
@@ -494,4 +495,103 @@ fn cluster_statistics_for_an_unknown_cluster_is_none() {
         svc.get_cluster_statistics(NS, GROUP, "unknown-svc")
             .is_empty()
     );
+}
+
+// ---------------------------------------------------------------------------
+// 4) Cross-group k-way merge equivalence
+// ---------------------------------------------------------------------------
+
+/// Register `(namespace, group, service)` triples across several groups.
+fn cross_group_service(entries: &[(&str, &str, &str)]) -> batata_naming::NamingService {
+    let svc = service();
+    for (namespace, group, name) in entries {
+        svc.register_instance(namespace, group, name, instance("10.0.0.1", 8080));
+    }
+    svc
+}
+
+/// Independent oracle: the old implementation cloned every name into one
+/// global `BTreeSet`, then skipped/took the page. This reproduces that result
+/// from the known fixture without touching the production index.
+fn expected_cross_group_page(names: &[&str], page_no: i32, page_size: i32) -> (i32, Vec<String>) {
+    let names: BTreeSet<&str> = names.iter().copied().collect();
+    let offset = (page_no.saturating_sub(1)).max(0) as i64 * page_size.max(0) as i64;
+    let size = page_size.max(0) as usize;
+    let total = names.len() as i32;
+    let start = (offset as usize).min(names.len());
+    let page = names
+        .into_iter()
+        .skip(start)
+        .take(size)
+        .map(str::to_string)
+        .collect();
+    (total, page)
+}
+
+const CROSS_GROUP_FIXTURE: &[(&str, &str, &str)] = &[
+    ("public", "G2", "b"),
+    ("public", "G1", "a"),
+    ("public", "G2", "dup"),
+    ("public", "G3", "dup"),
+    ("public", "G3", "c"),
+    ("other", "G1", "outside"),
+];
+
+#[test]
+fn cross_group_merge_matches_full_materialization_for_every_page_shape() {
+    let svc = cross_group_service(CROSS_GROUP_FIXTURE);
+    let names = ["a", "b", "c", "dup"];
+
+    for (page_no, page_size) in [
+        (1, 2),
+        (2, 2),
+        (3, 2),
+        (0, 1),
+        (-5, 2),
+        (1, 0),
+        (1, i32::MAX),
+        (100, 10),
+    ] {
+        assert_eq!(
+            svc.list_services(NS, "", page_no, page_size),
+            expected_cross_group_page(&names, page_no, page_size),
+            "page_no={page_no} page_size={page_size}"
+        );
+    }
+}
+
+#[test]
+fn cross_group_merge_keeps_a_name_in_two_groups_as_one_distinct_entry() {
+    let svc = cross_group_service(&[("public", "G1", "dup"), ("public", "G2", "dup")]);
+
+    assert_eq!(
+        svc.list_services(NS, "", 1, 10),
+        (1, vec!["dup".to_string()])
+    );
+}
+
+#[test]
+fn cross_group_merge_ignores_other_namespaces() {
+    let svc = cross_group_service(CROSS_GROUP_FIXTURE);
+
+    let (total, page) = svc.list_services(NS, "", 1, 10);
+    assert_eq!(total, 4);
+    assert_eq!(page, vec!["a", "b", "c", "dup"]);
+}
+
+#[test]
+fn specific_group_lookup_stays_group_local_after_the_merge_change() {
+    let svc = cross_group_service(CROSS_GROUP_FIXTURE);
+
+    assert_eq!(
+        svc.list_services(NS, "G2", 1, 10),
+        (2, vec!["b".to_string(), "dup".to_string()])
+    );
+}
+
+#[test]
+fn empty_namespace_with_no_groups_returns_an_empty_page() {
+    let svc = service();
+
+    assert_eq!(svc.list_services(NS, "", 1, 10), (0, Vec::new()));
 }

@@ -121,6 +121,17 @@ pub fn init_metrics() {
     // families emitted by `batata-consistency`. See the source guard tests.
     describe_gauge!("raft_log_index", "Current Raft log index");
     describe_counter!("raft_proposals_total", "Total number of Raft proposals");
+    // Emitted by batata-consistency; register the description here so the
+    // /prometheus exporter carries the same unit/help text as other Raft
+    // families. Both label sets are bounded (request kind / stage name).
+    describe_histogram!(
+        "batata_raft_apply_duration_seconds",
+        "Raft state-machine apply duration by bounded request kind"
+    );
+    describe_histogram!(
+        "batata_raft_apply_stage_duration_seconds",
+        "Raft apply stage duration by fixed stage name"
+    );
 
     // Config metrics
     describe_counter!(
