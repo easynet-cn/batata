@@ -2124,6 +2124,42 @@ pub fn open_temp_consul_db() -> (Arc<DB>, Arc<tempfile::TempDir>) {
     (Arc::new(db), temp_dir)
 }
 
+/// Open the standalone Consul RocksDB under `data_dir/consul`.
+///
+/// Upstream Consul keeps KV state in its data directory, so standalone mode
+/// must survive restarts too. KV and sessions share this DB: session destroy
+/// scans the `kidx:` index that KV lock acquisition writes into the same CF
+/// set, and splitting them would silently leave KV locks held.
+pub fn open_persistent_consul_db(data_dir: &str) -> anyhow::Result<Arc<DB>> {
+    let path = std::path::Path::new(data_dir).join("consul");
+    std::fs::create_dir_all(&path).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to create Consul data directory {}: {}",
+            path.display(),
+            e
+        )
+    })?;
+
+    let mut db_opts = rocksdb::Options::default();
+    db_opts.create_if_missing(true);
+    db_opts.create_missing_column_families(true);
+
+    let cf_opts = rocksdb::Options::default();
+    let cfs = crate::constants::CONSUL_COLUMN_FAMILIES
+        .iter()
+        .map(|name| rocksdb::ColumnFamilyDescriptor::new(*name, cf_opts.clone()))
+        .collect::<Vec<_>>();
+
+    let db = DB::open_cf_descriptors(&db_opts, &path, cfs).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to open persistent Consul RocksDB at {}: {}",
+            path.display(),
+            e
+        )
+    })?;
+    Ok(Arc::new(db))
+}
+
 // ============================================================================
 // HTTP Handlers
 // ============================================================================
@@ -2625,6 +2661,30 @@ pub async fn import_kv(
 #[cfg(test)]
 mod tests {
     use actix_web::{App, http::StatusCode, web};
+
+    #[tokio::test]
+    async fn persistent_db_restores_kv_after_reopen() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().to_string_lossy().into_owned();
+
+        {
+            let db = super::open_persistent_consul_db(&data_dir).expect("open");
+            let kv = super::ConsulKVService::with_rocks(db);
+            kv.put("persist/key".to_string(), "value", None).await;
+        }
+
+        let db = super::open_persistent_consul_db(&data_dir).expect("reopen");
+        let kv = super::ConsulKVService::with_rocks(db);
+        let pair = kv.get("persist/key").expect("key must survive reopen");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(pair.value.expect("value"))
+                .expect("base64 value"),
+            b"value"
+        );
+    }
 
     #[actix_web::test]
     async fn put_kv_returns_503_when_raft_write_fails() {

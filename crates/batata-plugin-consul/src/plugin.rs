@@ -170,6 +170,10 @@ pub struct ConsulPluginInner {
     pub acl: AclService,
     /// The `session` field.
     pub session: ConsulSessionService,
+    /// Keeps the temporary RocksDB directory alive for the deprecated legacy
+    /// constructor, which has no data dir to persist into. `None` for the
+    /// normal standalone (persistent) and cluster paths.
+    pub standalone_db_dir: Option<Arc<tempfile::TempDir>>,
     /// The `event` field.
     pub event: ConsulEventService,
     /// The `query` field.
@@ -270,7 +274,7 @@ impl ConsulPlugin {
             .expect("ConsulPlugin::init() must be called before accessing services")
     }
 
-    /// Build inner services with in-memory storage (standalone mode).
+    /// Build inner services with standalone storage (persistent RocksDB).
     ///
     /// `index_provider` must be the same instance handed to
     /// `ConsulResultHandler`: health-check state transitions bump the index on
@@ -281,18 +285,18 @@ impl ConsulPlugin {
         naming_store: Arc<crate::naming_store::ConsulNamingStore>,
         registry: Arc<InstanceCheckRegistry>,
         index_provider: ConsulIndexProvider,
+        shared_db: Arc<DB>,
+        db_dir: Option<Arc<tempfile::TempDir>>,
     ) -> ConsulPluginInner {
         let lock_delay = ConsulLockDelay::default();
-        // Share one in-memory RocksDB between session and KV services.
+        // Share one persistent RocksDB between session and KV services.
         // `apply_session_destroy` scans the `kidx:` session-to-key index that
-        // KV lock acquisition writes; if the two services owned separate temp
-        // DBs that index was invisible and destroying a session left KV locks
-        // held, so Go SDK lock monitors never saw the leader channel close.
-        let (shared_db, shared_db_dir) = crate::kv::open_temp_consul_db();
-        let session =
-            ConsulSessionService::with_rocks_and_tempdir(shared_db.clone(), shared_db_dir)
-                .with_node_name(self.dc_config.node_name.clone())
-                .with_lock_delay(lock_delay.clone());
+        // KV lock acquisition writes; if the two services owned separate DBs
+        // that index was invisible and destroying a session left KV locks held,
+        // so Go SDK lock monitors never saw the leader channel close.
+        let session = ConsulSessionService::with_rocks(shared_db.clone())
+            .with_node_name(self.dc_config.node_name.clone())
+            .with_lock_delay(lock_delay.clone());
         let kv = ConsulKVService::with_rocks(shared_db).with_lock_delay(lock_delay);
         let check_index = Arc::new(crate::check_index::ConsulCheckIndex::new());
         let peering = Arc::new(ConsulPeeringService::new());
@@ -327,6 +331,7 @@ impl ConsulPlugin {
                 AclService::disabled()
             },
             session,
+            standalone_db_dir: db_dir,
             query: ConsulQueryService::new(),
             peering: peering.clone(),
             config_entry: config_entry.clone(),
@@ -405,6 +410,7 @@ impl ConsulPlugin {
                 AclService::disabled()
             },
             session,
+            standalone_db_dir: None,
             event: ConsulEventService::new(index_provider.clone()),
             query: ConsulQueryService::with_raft(db.clone(), consul_raft.clone()),
             peering: peering.clone(),
@@ -475,8 +481,16 @@ impl ConsulPlugin {
             xds_shutdown_txs: std::sync::Mutex::new(Vec::new()),
         };
 
-        let inner =
-            plugin.build_inner_standalone(naming_store, registry, ConsulIndexProvider::new());
+        // Legacy constructor has no data dir; keep the historical temporary
+        // storage (and its owning directory) for backward compatibility.
+        let (db, db_dir) = crate::kv::open_temp_consul_db();
+        let inner = plugin.build_inner_standalone(
+            naming_store,
+            registry,
+            ConsulIndexProvider::new(),
+            db,
+            Some(db_dir),
+        );
         let _ = plugin.inner.set(inner);
         plugin
     }
@@ -614,30 +628,14 @@ impl ProtocolAdapterPlugin for ConsulPlugin {
     }
 
     fn required_column_families(&self) -> Vec<String> {
-        use crate::constants::*;
-        vec![
-            CF_CONSUL_KV.to_string(),
-            CF_CONSUL_SESSIONS.to_string(),
-            CF_CONSUL_ACL.to_string(),
-            CF_CONSUL_QUERIES.to_string(),
-            CF_CONSUL_CONFIG_ENTRIES.to_string(),
-            CF_CONSUL_CA_ROOTS.to_string(),
-            CF_CONSUL_INTENTIONS.to_string(),
-            CF_CONSUL_COORDINATES.to_string(),
-            CF_CONSUL_PEERING.to_string(),
-            CF_CONSUL_OPERATOR.to_string(),
-            CF_CONSUL_EVENTS.to_string(),
-            CF_CONSUL_NAMESPACES.to_string(),
-            CF_CONSUL_PARTITIONS.to_string(),
-            CF_CONSUL_CATALOG.to_string(),
-            // Health check *definitions*. Consul keeps them in the agent's
-            // local DataDir, but batata has no agent/server split — every node
-            // serves the catalog, so a definition that only lived on the node
-            // that accepted the registration would be invisible to the rest of
-            // the cluster once that node restarted. Replicating them through
-            // Raft is the deliberate divergence; see `snapshot_column_families`.
-            CF_CONSUL_HEALTH_CHECKS.to_string(),
-        ]
+        // Health check *definitions* are replicated through Raft as a
+        // deliberate divergence from Consul's agent-local DataDir; see
+        // `snapshot_column_families`. The list itself is shared with the
+        // standalone RocksDB helper so the two paths cannot drift.
+        crate::constants::CONSUL_COLUMN_FAMILIES
+            .iter()
+            .map(|name| name.to_string())
+            .collect()
     }
 
     async fn init(&self, ctx: &batata_plugin::PluginContext) -> anyhow::Result<()> {
@@ -727,11 +725,20 @@ impl ProtocolAdapterPlugin for ConsulPlugin {
             )
             .await?
         } else {
-            tracing::info!("Consul services using in-memory storage (standalone/console mode)");
+            let data_dir = ctx.get_required::<String>(context_keys::DATA_DIR)?;
+            let db = crate::kv::open_persistent_consul_db(&data_dir).map_err(|e| {
+                anyhow::anyhow!("Consul standalone storage initialization failed: {}", e)
+            })?;
+            tracing::info!(
+                "Consul standalone state persisted under {}/consul",
+                data_dir
+            );
             self.build_inner_standalone(
                 consul_naming_store,
                 consul_registry,
                 (*consul_index_provider).clone(),
+                db,
+                None,
             )
         };
 
@@ -1391,9 +1398,14 @@ mod tests {
         };
         let plugin = ConsulPlugin::from_plugin_config(config);
 
-        // Initialize with empty context (standalone mode)
+        // Initialize in standalone mode with a private data directory.
+        let dir = tempfile::tempdir().expect("tempdir");
         let mut ctx = batata_plugin::PluginContext::new();
         ctx.insert(context_keys::IS_CLUSTER, Arc::new(false));
+        ctx.insert(
+            context_keys::DATA_DIR,
+            Arc::new(dir.path().to_string_lossy().into_owned()),
+        );
         assert!(plugin.init(&ctx).await.is_ok());
 
         // inner is now initialized
@@ -1402,6 +1414,49 @@ mod tests {
         // Services are accessible
         let inner = plugin.inner();
         assert_eq!(inner.dc_config.datacenter, "dc1");
+    }
+
+    #[tokio::test]
+    async fn standalone_kv_survives_plugin_restart() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().to_string_lossy().into_owned();
+        let mut ctx = batata_plugin::PluginContext::new();
+        ctx.insert(context_keys::IS_CLUSTER, Arc::new(false));
+        ctx.insert(context_keys::DATA_DIR, Arc::new(data_dir.clone()));
+
+        let new_plugin = || {
+            ConsulPlugin::from_plugin_config(ConsulPluginConfig {
+                enabled: true,
+                dc_config: ConsulDatacenterConfig::new("dc1".to_string()),
+                ..ConsulPluginConfig::default()
+            })
+        };
+
+        {
+            let plugin = new_plugin();
+            plugin.init(&ctx).await.expect("first init");
+            plugin
+                .inner()
+                .kv
+                .put("restart/key".to_string(), "durable", None)
+                .await;
+        }
+
+        let plugin = new_plugin();
+        plugin.init(&ctx).await.expect("restart init");
+        let pair = plugin
+            .inner()
+            .kv
+            .get("restart/key")
+            .expect("KV must survive a standalone restart");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(pair.value.expect("value"))
+                .expect("base64 value"),
+            b"durable"
+        );
     }
 
     #[test]
@@ -1426,7 +1481,8 @@ mod tests {
             handler.clone() as Arc<dyn batata_plugin::HealthCheckResultHandler>
         ));
 
-        let inner = plugin.build_inner_standalone(store, registry, index.clone());
+        let (db, db_dir) = crate::kv::open_temp_consul_db();
+        let inner = plugin.build_inner_standalone(store, registry, index.clone(), db, Some(db_dir));
 
         let before = inner
             .index_provider
@@ -1465,7 +1521,8 @@ mod tests {
             handler.clone() as Arc<dyn batata_plugin::HealthCheckResultHandler>
         ));
 
-        let inner = plugin.build_inner_standalone(store, registry, index);
+        let (db, db_dir) = crate::kv::open_temp_consul_db();
+        let inner = plugin.build_inner_standalone(store, registry, index, db, Some(db_dir));
 
         let session = inner
             .session
@@ -1656,8 +1713,17 @@ mod tests {
         let manager: Arc<dyn batata_common::ClusterManager> =
             Arc::new(crate::route::tests::TestClusterManager::new());
 
+        // Two live plugins need two RocksDB directories: RocksDB takes an
+        // exclusive lock on its data directory.
+        let typed_dir = tempfile::tempdir().expect("tempdir");
+        let legacy_dir = tempfile::tempdir().expect("tempdir");
+
         let mut typed_ctx = batata_plugin::PluginContext::new();
         typed_ctx.insert(context_keys::IS_CLUSTER, Arc::new(false));
+        typed_ctx.insert(
+            context_keys::DATA_DIR,
+            Arc::new(typed_dir.path().to_string_lossy().into_owned()),
+        );
         typed_ctx.insert_shared(context_keys::CLUSTER_MANAGER_TYPED, manager.clone());
         let typed = create_uninitialized_plugin();
         typed.init(&typed_ctx).await.expect("typed key must work");
@@ -1665,6 +1731,10 @@ mod tests {
 
         let mut legacy_ctx = batata_plugin::PluginContext::new();
         legacy_ctx.insert(context_keys::IS_CLUSTER, Arc::new(false));
+        legacy_ctx.insert(
+            context_keys::DATA_DIR,
+            Arc::new(legacy_dir.path().to_string_lossy().into_owned()),
+        );
         legacy_ctx.insert(context_keys::CLUSTER_MANAGER, Arc::new(manager));
         let legacy = create_uninitialized_plugin();
         legacy

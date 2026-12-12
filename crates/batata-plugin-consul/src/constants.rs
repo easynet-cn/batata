@@ -60,3 +60,23 @@ pub const CF_CONSUL_CATALOG: &str = "consul_catalog";
 // Health check configurations (persisted for restart recovery)
 /// The `CF_CONSUL_HEALTH_CHECKS` constant.
 pub const CF_CONSUL_HEALTH_CHECKS: &str = "consul_health_checks";
+
+/// Every Consul column family, shared by cluster state machines and by the
+/// standalone plugin-owned RocksDB so the two paths cannot drift apart.
+pub const CONSUL_COLUMN_FAMILIES: &[&str] = &[
+    CF_CONSUL_KV,
+    CF_CONSUL_SESSIONS,
+    CF_CONSUL_ACL,
+    CF_CONSUL_QUERIES,
+    CF_CONSUL_CONFIG_ENTRIES,
+    CF_CONSUL_CA_ROOTS,
+    CF_CONSUL_INTENTIONS,
+    CF_CONSUL_COORDINATES,
+    CF_CONSUL_PEERING,
+    CF_CONSUL_OPERATOR,
+    CF_CONSUL_EVENTS,
+    CF_CONSUL_NAMESPACES,
+    CF_CONSUL_PARTITIONS,
+    CF_CONSUL_CATALOG,
+    CF_CONSUL_HEALTH_CHECKS,
+];

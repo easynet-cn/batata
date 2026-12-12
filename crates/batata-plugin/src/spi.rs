@@ -383,6 +383,10 @@ pub mod context_keys {
     pub const DATABASE: &str = "db";
     /// `Arc<rocksdb::DB>`; present for embedded mode.
     pub const ROCKS_DB: &str = "rocks_db";
+    /// `Arc<String>`; resolved on-disk data directory (`embedded_data_dir()`).
+    /// Plugins that keep their own persistent state use this instead of
+    /// reading raw config, so `batata.home` anchoring is applied exactly once.
+    pub const DATA_DIR: &str = "data_dir";
     /// `Arc<batata_consistency::RaftNode>`; present in cluster mode.
     pub const RAFT_NODE: &str = "raft_node";
     /// Legacy `Arc<Arc<dyn ClusterManager>>` kept for older readers.

@@ -919,6 +919,11 @@ impl AppBuilder {
         // producer and the adapters cannot drift on string literals.
         let mut plugin_ctx = batata_plugin::PluginContext::new();
         plugin_ctx.insert(context_keys::IS_CLUSTER, Arc::new(is_cluster));
+        // Resolved data dir: `batata.home` anchoring already applied by the server.
+        plugin_ctx.insert(
+            context_keys::DATA_DIR,
+            Arc::new(app_state.configuration.embedded_data_dir()),
+        );
 
         // Inject storage mode and database connection for plugins that need them (e.g. Apollo)
         let storage_mode = app_state.configuration.persistence_mode();
