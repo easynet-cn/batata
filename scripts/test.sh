@@ -596,20 +596,49 @@ cmd_sdk_matrix() {
         return 1
     }
 
+    # Every cluster node must pass liveness. The old gate only probed node1,
+    # which let a cluster with a dead node2/3 proceed until the raft wait
+    # failed 60s later with no node3 logs left to inspect.
+    sdk_wait_for_all_nodes() { # timeout_secs
+        local timeout="${1:-120}" waited=0 port code ok
+        while [ "$waited" -lt "$timeout" ]; do
+            ok=1
+            for port in "${CLUSTER_NODE_PORTS[@]}"; do
+                code=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 2 \
+                    "http://127.0.0.1:${port}${LIVENESS_PATH}" 2>/dev/null || echo 000)
+                if [ "$code" != "200" ]; then ok=0; break; fi
+            done
+            [ "$ok" = "1" ] && return 0
+            sleep 2; waited=$((waited+2))
+        done
+        return 1
+    }
+
     # Wait until the Raft leader is elected and known to EVERY cluster node.
     # A fixed `sleep 8` raced with the election timeout: SDK writes landing in the
     # leaderless window were forwarded with `has to forward request to: None` and
     # failed with code=30000. Poll the additive raftReady field on /admin/core/state
     # instead, so suites only start once writes can actually be forwarded.
     sdk_wait_for_raft_ready() { # timeout_secs
-        local timeout="${1:-60}" waited=0 port body ok
+        local timeout="${1:-60}" waited=0 port body ok idx
         while [ "$waited" -lt "$timeout" ]; do
             ok=1
-            for port in "${CLUSTER_NODE_PORTS[@]}"; do
+            for idx in 0 1 2; do
+                port="${CLUSTER_NODE_PORTS[$idx]}"
                 body=$(curl -s --noproxy '*' --max-time 2 \
                     "http://127.0.0.1:${port}/nacos/v3/admin/core/state" 2>/dev/null || echo '')
+                # Keep the last observed state per node: on timeout this is the
+                # exact probe picture (ready / clusterReady / readyReasons /
+                # probe.raft.reason) that explains which node was not healthy.
+                if [ -n "${COMBO_DIAG_DIR:-}" ]; then
+                    printf '%s\n' "$body" > "${COMBO_DIAG_DIR}/node-$((idx+1))/state.last.json" 2>/dev/null || true
+                fi
                 # Result wrapper: {"code":0,...,"data":{"raftReady":"true",...}}
-                if ! printf '%s' "$body" | grep -q '"raftReady":"true"'; then
+                # Strict fields are additive; require them so a cluster with a
+                # dead member or an unready probe never passes the gate.
+                if ! printf '%s' "$body" | grep -q '"raftReady":"true"' \
+                    || ! printf '%s' "$body" | grep -q '"ready":"true"' \
+                    || ! printf '%s' "$body" | grep -q '"clusterReady":"true"'; then
                     ok=0
                     break
                 fi
@@ -658,20 +687,101 @@ cmd_sdk_matrix() {
             fi
         done
 
-        # scan_logs() still reads these fixed log paths, so a failed removal
-        # must abort instead of letting one combo's errors leak into the next.
-        for d in "${ROOT}/logs/sdk-node1" "${ROOT}/logs/sdk-node2" "${ROOT}/logs/sdk-node3"; do
-            if [ -e "$d" ]; then
+        # scan_logs() still reads these fixed log paths. They are symlinks to
+        # the run-scoped diagnostics directory so every node's stdout survives
+        # the next combo's clean_dirs() and a failed removal must abort instead
+        # of letting one combo's errors leak into the next.
+        for i in 1 2 3; do
+            d="${ROOT}/logs/sdk-node${i}"
+            if [ -L "$d" ]; then
+                rm -f "$d" || { fail "clean_dirs: 无法删除符号链接 ${d}"; return 1; }
+            elif [ -e "$d" ]; then
                 rm -rf "$d" || { fail "clean_dirs: 无法删除 ${d}"; return 1; }
-                if [ -e "$d" ]; then
-                    fail "clean_dirs: 删除后 ${d} 仍存在"
-                    return 1
-                fi
             fi
             mkdir -p "$d" || { fail "clean_dirs: 无法创建 ${d}"; return 1; }
+            if [ -n "${COMBO_DIAG_DIR:-}" ]; then
+                mkdir -p "${COMBO_DIAG_DIR}/node-${i}" || return 1
+                ln -sfn "${COMBO_DIAG_DIR}/node-${i}/stdout.log" "${d}/stdout.log" || return 1
+            fi
         done
         rm -f "${ROOT}/conf/cluster.conf" || { fail "clean_dirs: 无法清理 conf/cluster.conf"; return 1; }
         return 0
+    }
+
+    # Persistent diagnostics for the current combo. Every artefact lives under
+    # reports/sdk/<run>/<combo>/diagnostics so neither the next combo's
+    # clean_dirs() nor a SIGKILL can destroy the evidence. The fixed
+    # logs/sdk-nodeN/stdout.log paths are symlinks into this tree for the
+    # existing scan_logs() / raft_health_check.py consumers.
+    archive_diagnostics() { # <phase>
+        local phase="${1:-unknown}" dir="${COMBO_DIAG_DIR:-}" i port body
+        [ -n "$dir" ] || return 0
+        local out="${dir}/archive-${phase}"
+        mkdir -p "$out" || return 0
+
+        {
+            echo "combo=${COMBO_NAME:-unknown}"
+            echo "phase=${phase}"
+            echo "timestamp=$(date '+%Y-%m-%d %H:%M:%S')"
+            echo "commit=$(git -C "${ROOT}" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+            echo "mode=${COMBO_MODE:-unknown} platform=${COMBO_PLATFORM:-unknown}"
+            echo "pids=${SERVER_PIDS[*]:-}"
+        } > "${out}/manifest.txt" 2>/dev/null || true
+
+        [ -n "${COMBO_ARGS:-}" ] && printf '%s\n' "${COMBO_ARGS}" > "${out}/args.txt" 2>/dev/null || true
+        [ -f "${ROOT}/conf/cluster.conf" ] && cp "${ROOT}/conf/cluster.conf" "${out}/cluster.conf" 2>/dev/null || true
+        ps -Ao pid,ppid,etime,command 2>/dev/null | grep -E 'batata-server|java|mvn' | grep -v grep > "${out}/processes.txt" 2>/dev/null || true
+        lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -E ':(8848|8858|8868|8081|8082|8083|8500|8510|8520|18080|18081|17848|27848|18848|28848|18500|28500|7868)\b' > "${out}/ports.txt" 2>/dev/null || true
+
+        for i in 1 2 3; do
+            mkdir -p "${out}/node-${i}"
+            # stdout is written directly into the run-scoped tree by the
+            # symlink; copy the tail into the phase snapshot as well.
+            [ -f "${dir}/node-${i}/stdout.log" ] && \
+                tail -300 "${dir}/node-${i}/stdout.log" > "${out}/node-${i}/stdout.tail" 2>/dev/null || true
+            [ -d "${dir}/node-${i}/filelogs" ] && \
+                cp -R "${dir}/node-${i}/filelogs" "${out}/node-${i}/" 2>/dev/null || true
+            # Raft/RocksDB engine logs stay under the run-unique data dir;
+            # archive the small LOG files into the report tree too.
+            if [ -n "${COMBO_DATA_ROOT:-}" ] && [ -d "${COMBO_DATA_ROOT}/rock-n${i}" ]; then
+                find "${COMBO_DATA_ROOT}/rock-n${i}" -name LOG -o -name '*.log' 2>/dev/null \
+                    | head -20 | while IFS= read -r f; do
+                        cp "$f" "${out}/node-${i}/$(basename "$(dirname "$f")")-$(basename "$f")" 2>/dev/null || true
+                    done
+            fi
+        done
+
+        local ports=()
+        if [ "${COMBO_MODE:-}" = "cluster" ]; then
+            ports=("${CLUSTER_NODE_PORTS[@]}")
+        else
+            ports=(8848)
+        fi
+        for port in "${ports[@]}"; do
+            i=1
+            if [ "${COMBO_MODE:-}" = "cluster" ]; then
+                for idx in 0 1 2; do
+                    [ "${CLUSTER_NODE_PORTS[$idx]}" = "$port" ] && i=$((idx + 1))
+                done
+            fi
+            for path in state state/readiness state/servers cluster/health; do
+                body=$(curl -s --noproxy '*' --max-time 2 \
+                    "http://127.0.0.1:${port}/nacos/v3/admin/core/${path}" 2>/dev/null || echo '')
+                [ -n "$body" ] && printf '%s\n' "$body" > "${out}/node-${i}/$(echo "$path" | tr '/' '-').json" 2>/dev/null || true
+            done
+        done
+        log "${COMBO_NAME:-combo}: 诊断归档 ${out}"
+        return 0
+    }
+
+    print_all_node_tails() { # <lines>
+        local lines="${1:-40}" i f
+        for i in 1 2 3; do
+            f="${COMBO_DIAG_DIR:-}/node-${i}/stdout.log"
+            [ -f "$f" ] || continue
+            warn "--- node-${i} stdout (tail ${lines}) ---"
+            tail -"$lines" "$f" 2>/dev/null || true
+        done
     }
 
 
@@ -697,7 +807,7 @@ cmd_sdk_matrix() {
         local pat=' WARN| ERROR|E  *[0-9]* *//|panicked at|stack backtrace|Error: |response 500|\[FATAL\]'
         for d in "${dirs[@]}"; do
             [ -d "$d" ] || continue
-            find "$d" -maxdepth 1 -type f \( -name '*.log' -o -name 'stdout.log' \) -print0 2>/dev/null \
+            find -L "$d" -maxdepth 1 -type f \( -name '*.log' -o -name 'stdout.log' \) -print0 2>/dev/null \
                 | while IFS= read -r -d '' f; do
                     grep -nE "$pat" "$f" 2>/dev/null | sed "s|^|$(basename "$d")/$(basename "$f"):|"
                 done
@@ -710,6 +820,10 @@ cmd_sdk_matrix() {
         # the server defaults to `${HOME}/batata`, which is neither cleaned nor
         # unique; on macOS it carries `com.apple.provenance` and RocksDB's
         # `rename(IDENTITY)` can fail with EPERM.
+        # BATATA_LOG_DIR isolates the product file log per run/combo/node so
+        # three processes never append to the same rotating log.
+        mkdir -p "${COMBO_DIAG_DIR}/node-1/filelogs" || true
+        BATATA_LOG_DIR="${COMBO_DIAG_DIR}/node-1/filelogs" \
         "${BINARY}" -m standalone -d merged \
             --batata.server.main.port=8848 --batata.console.port=8081 \
             --batata.plugin.consul.enabled=true --batata.plugin.consul.port=8500 \
@@ -734,6 +848,8 @@ cmd_sdk_matrix() {
             local deploy=server
             [ "$i" -eq 0 ] && deploy=merged
             local data_arg=(--batata.persistence.embedded.data_dir="${n_dirs[$i]}")
+            mkdir -p "${COMBO_DIAG_DIR}/node-$((i+1))/filelogs" || true
+            BATATA_LOG_DIR="${COMBO_DIAG_DIR}/node-$((i+1))/filelogs" \
             "${BINARY}" "${common[@]}" -d "$deploy" \
                 --batata.server.main.port="${CLUSTER_NODE_PORTS[$i]}" \
                 --batata.console.port="${CLUSTER_CONSOLE_PORTS[$i]}" \
@@ -784,6 +900,10 @@ cmd_sdk_matrix() {
         local combo="$1" platform="$2" mode="$3"
         local suite_dir="${SDK_REPORT_DIR}/${combo}"
         mkdir -p "${suite_dir}"
+        COMBO_NAME="$combo" COMBO_MODE="$mode" COMBO_PLATFORM="$platform"
+        COMBO_DIAG_DIR="${suite_dir}/diagnostics"
+        mkdir -p "${COMBO_DIAG_DIR}" || { fail "无法创建诊断目录 ${COMBO_DIAG_DIR}"; return 1; }
+        log "${combo}: 诊断目录 ${COMBO_DIAG_DIR}"
         # Own every SDK port before starting: a foreign 127.0.0.1 listener
         # beats batata's wildcard bind and silently serves the wrong process.
         sdk_ports_clear
@@ -800,15 +920,29 @@ cmd_sdk_matrix() {
             mysql)    args+=(--batata.sql.init.platform=mysql "--db-url=mysql://root:devterry@127.0.0.1:3306/batata_sdk_test") ;;
             postgres) args+=(--batata.sql.init.platform=postgresql "--db-url=postgres://postgres:devterry@127.0.0.1:5432/batata_sdk_test") ;;
         esac
+        COMBO_ARGS="${args[*]}"
         if [ "$mode" = "standalone" ]; then
             start_standalone "${args[@]}"
         else
             start_cluster "${args[@]}"
         fi
 
-        if ! sdk_wait_for_server "http://127.0.0.1:8848${LIVENESS_PATH}" 150; then
+        # Liveness must hold for EVERY node in cluster mode. A dead node3 used
+        # to be invisible until the raft wait timed out, with its stdout already
+        # deleted by the next combo's clean_dirs().
+        if [ "$mode" = "cluster" ]; then
+            if ! sdk_wait_for_all_nodes 150; then
+                fail "${combo}: 集群节点未全部就绪"
+                archive_diagnostics "liveness-timeout"
+                print_all_node_tails 60
+                stop_servers
+                return 1
+            fi
+            ok "${combo}: 三个节点 (8848/8858/8868) 全部就绪"
+        elif ! sdk_wait_for_server "http://127.0.0.1:8848${LIVENESS_PATH}" 150; then
             fail "${combo}: 尚未就绪，日志如下"
-            tail -40 "${ROOT}/logs/sdk-node1/stdout.log"
+            archive_diagnostics "liveness-timeout"
+            print_all_node_tails 60
             stop_servers
             return 1
         fi
@@ -817,7 +951,8 @@ cmd_sdk_matrix() {
         if [ "$mode" = "cluster" ]; then
             if ! sdk_wait_for_raft_ready 60; then
                 fail "${combo}: Raft leader 未在 60s 内就绪，日志如下"
-                tail -40 "${ROOT}/logs/sdk-node1/stdout.log"
+                archive_diagnostics "raft-timeout"
+                print_all_node_tails 60
                 stop_servers
                 return 1
             fi
@@ -829,6 +964,7 @@ cmd_sdk_matrix() {
         # foreign 18080 listener turns 36 openapi cases into a fake regression.
         if ! sdk_ports_verify; then
             fail "${combo}: Apollo 端口未就绪（可能被外部进程占用）"
+            archive_diagnostics "ports-not-ready"
             stop_servers
             return 1
         fi
@@ -920,13 +1056,24 @@ cmd_sdk_matrix() {
         done < <(scan_logs)
         [ "$danger_log_scan" -eq 0 ] && ok "日志目录无异常"
 
-        stop_servers
-
-        echo -e "${CYAN}──── ${combo}: Nacos=$([ $nacos_rc -eq 0 ] && echo PASS || echo FAIL) NacosGo=$([ $nacos_go_rc -eq 0 ] && echo PASS || echo FAIL) Consul=$([ $consul_rc -eq 0 ] && echo PASS || echo FAIL) Apollo=$([ $apollo_rc -eq 0 ] && echo PASS || echo FAIL) Protocol=$([ $java_protocol_rc -eq 0 ] && [ $consul_protocol_rc -eq 0 ] && echo PASS || echo FAIL) batata-client=$([ $batata_rc -eq 0 ] && echo PASS || echo FAIL) consul-client=$([ $consul_client_rc -eq 0 ] && echo PASS || echo FAIL) maintainer=$([ $maintainer_rc -eq 0 ] && echo PASS || echo FAIL) ────${NC}"
+        local all_suites_rc=0
         [ "$nacos_rc" -eq 0 ] && [ "$nacos_go_rc" -eq 0 ] && [ "$consul_rc" -eq 0 ] && [ "$apollo_rc" -eq 0 ] \
             && [ "$java_protocol_rc" -eq 0 ] && [ "$consul_protocol_rc" -eq 0 ] \
             && [ "$batata_rc" -eq 0 ] && [ "$consul_client_rc" -eq 0 ] && [ "$maintainer_rc" -eq 0 ] \
-            && return 0 || return 1
+            || all_suites_rc=1
+
+        # Archive while the nodes are still alive: state/readiness/servers
+        # snapshots and engine logs are only available before stop_servers().
+        # Both success and suite failure are preserved so a later root-cause
+        # analysis never has to replay the whole matrix.
+        archive_diagnostics "$([ "$all_suites_rc" -eq 0 ] && echo suites-passed || echo suites-failed)"
+        if [ "$all_suites_rc" -ne 0 ]; then
+            print_all_node_tails 80
+        fi
+        stop_servers
+
+        echo -e "${CYAN}──── ${combo}: Nacos=$([ $nacos_rc -eq 0 ] && echo PASS || echo FAIL) NacosGo=$([ $nacos_go_rc -eq 0 ] && echo PASS || echo FAIL) Consul=$([ $consul_rc -eq 0 ] && echo PASS || echo FAIL) Apollo=$([ $apollo_rc -eq 0 ] && echo PASS || echo FAIL) Protocol=$([ $java_protocol_rc -eq 0 ] && [ $consul_protocol_rc -eq 0 ] && echo PASS || echo FAIL) batata-client=$([ $batata_rc -eq 0 ] && echo PASS || echo FAIL) consul-client=$([ $consul_client_rc -eq 0 ] && echo PASS || echo FAIL) maintainer=$([ $maintainer_rc -eq 0 ] && echo PASS || echo FAIL) ────${NC}"
+        return "$all_suites_rc"
     }
 
     SERVER_PIDS=()

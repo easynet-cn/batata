@@ -13,3 +13,5 @@ pub mod ops;
 pub mod route;
 /// `state` module.
 pub mod state;
+/// Strict readiness aggregation for the state endpoints.
+pub(crate) mod strict_readiness;

@@ -22,6 +22,7 @@ use crate::bincode;
 use batata_common::datetime::DateTimeExt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use openraft::BasicNode;
@@ -285,6 +286,11 @@ pub struct RaftNode {
     /// Avoids creating a new TCP/HTTP2 connection on every forwarded write.
     leader_channel: tokio::sync::Mutex<Option<LeaderChannel>>,
 
+    /// Whether the health telemetry task has been spawned. Readiness must
+    /// fail closed until this flips: without telemetry, Raft health anomalies
+    /// cannot be observed and the cluster gate would be blind.
+    health_telemetry_started: AtomicBool,
+
     /// Voter ids persisted in the state machine at construction time. Unlike
     /// `metrics()` (filled asynchronously by the engine), this is read directly
     /// from RocksDB before the store is handed to OpenRaft, so startup identity
@@ -445,6 +451,7 @@ impl RaftNode {
                 hooks,
                 write_guard: super::write_guard::new_shared_write_guard(),
                 leader_channel: tokio::sync::Mutex::new(None),
+                health_telemetry_started: AtomicBool::new(false),
                 stored_voter_ids,
                 #[cfg(any(test, feature = "test-seams"))]
                 test_forward: std::sync::RwLock::new(None),
@@ -1190,6 +1197,7 @@ impl RaftNode {
     pub fn start_health_telemetry(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         use std::sync::Weak;
 
+        self.health_telemetry_started.store(true, Ordering::Release);
         let weak: Weak<Self> = Arc::downgrade(self);
         let node_id = self.node_id;
         let mut metrics_rx = self.raft.metrics();
@@ -1497,6 +1505,14 @@ impl RaftNode {
     /// Get the commit index (using last_applied as proxy)
     pub fn commit_index(&self) -> Option<u64> {
         self.metrics().last_applied.map(|l| l.index)
+    }
+
+    /// Whether the health telemetry watch task has been started.
+    ///
+    /// Strict readiness uses this to fail closed: a cluster that reaches a
+    /// leader before telemetry is active would have no anomaly observer.
+    pub fn health_telemetry_started(&self) -> bool {
+        self.health_telemetry_started.load(Ordering::Acquire)
     }
 
     /// Check whether the Raft node is ready to serve reads.

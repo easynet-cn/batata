@@ -50,7 +50,10 @@ fn raft_state_fields(raft: Option<(bool, Option<String>, Option<u64>)>) -> Vec<(
 /// Returns server state information as a key-value map.
 /// No authentication required - matches Nacos ServerStateController behavior (no @Secured).
 #[get("")]
-async fn get_state(data: web::Data<AppState>) -> impl Responder {
+async fn get_state(
+    data: web::Data<AppState>,
+    registry: Option<web::Data<Arc<batata_core::ServerRegistry>>>,
+) -> impl Responder {
     let mut state = HashMap::new();
     state.extend(data.env_state());
     state.extend(data.config_state());
@@ -94,6 +97,14 @@ async fn get_state(data: web::Data<AppState>) -> impl Responder {
         (ready, reason, raft.leader_id())
     });
     for (key, value) in raft_state_fields(raft) {
+        state.insert(key, Some(value));
+    }
+
+    // Strict aggregate (additive). `serverStatus` keeps Nacos semantics;
+    // `ready` is the new field that requires every probe and every cluster
+    // member to be healthy. Matrix gates consume `ready` / `clusterReady`.
+    let strict = super::strict_readiness::evaluate(&data, registry.as_deref().map(|r| &**r)).await;
+    for (key, value) in strict.state_fields() {
         state.insert(key, Some(value));
     }
 
@@ -160,32 +171,29 @@ async fn liveness() -> impl Responder {
 
 /// GET /v3/admin/core/state/readiness
 ///
-/// Kubernetes-compatible readiness probe. Checks that the server is ready to accept requests.
+/// Kubernetes-compatible readiness probe. Mirrors upstream
+/// `ModuleHealthCheckerHolder.checkReadiness()`: every registered module must
+/// report ready. Batata extends the module set with raft, distro, telemetry and
+/// registered servers, and requires every cluster member to be UP. The old
+/// node-local `serverStatus` and DB checks remain as part of the aggregate, so
+/// the response is strictly stronger than before but the success shape
+/// (`"ok"`) and HTTP codes (200 / 503) stay unchanged.
 #[get("readiness")]
-async fn readiness(data: web::Data<AppState>) -> impl Responder {
-    if !data.server_status.is_up() {
-        let status = data.server_status.status().to_string();
-        return Result::<String>::http_response(
-            503,
-            error::SERVER_ERROR.code,
-            format!("server is {} now, please try again later!", status),
-            "not ready".to_string(),
-        );
-    }
+async fn readiness(
+    data: web::Data<AppState>,
+    registry: Option<web::Data<Arc<batata_core::ServerRegistry>>>,
+) -> impl Responder {
+    let strict = super::strict_readiness::evaluate(&data, registry.as_deref().map(|r| &**r)).await;
 
-    let ds = &data.console_datasource;
-    let db_ready = ds.server_readiness().await;
-
-    if db_ready {
+    if strict.ready {
         Result::<String>::http_success("ok".to_string())
     } else {
-        // 503 (not 500): the server itself is healthy but not yet able to serve traffic,
-        // which is exactly what a readiness probe must report. Matches the status used
-        // for the "not UP" branch above.
+        // 503 (not 500): the server itself is alive but not able to serve
+        // traffic yet, which is exactly what a readiness probe must report.
         Result::<String>::http_response(
             503,
             error::SERVER_ERROR.code,
-            "Server is not ready".to_string(),
+            strict.failure_message(),
             "not ready".to_string(),
         )
     }

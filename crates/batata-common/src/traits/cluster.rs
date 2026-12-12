@@ -59,6 +59,15 @@ pub trait ClusterManager: Send + Sync {
     /// Check if the cluster is healthy (majority of nodes are up)
     fn is_cluster_healthy(&self) -> bool;
 
+    /// Whether distro initial data has been fully loaded.
+    ///
+    /// Default `true` keeps standalone and console-only implementations
+    /// compatible; cluster managers override it with their live protocol
+    /// state so strict readiness can fail closed when distro is not ready.
+    fn distro_ready(&self) -> bool {
+        true
+    }
+
     /// Get the leader's address if known
     fn leader_address(&self) -> Option<String>;
 

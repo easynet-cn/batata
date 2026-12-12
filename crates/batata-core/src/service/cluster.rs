@@ -664,6 +664,16 @@ impl batata_common::ClusterManager for ServerMemberManager {
             .collect()
     }
 
+    fn distro_ready(&self) -> bool {
+        if self.is_standalone {
+            return true;
+        }
+        match self.distro_protocol.try_read() {
+            Ok(guard) => guard.as_ref().is_none_or(|dp| dp.is_initialized()),
+            Err(_) => false,
+        }
+    }
+
     fn get_member(&self, address: &str) -> Option<batata_common::ExtendedMemberInfo> {
         self.server_list
             .get(address)
