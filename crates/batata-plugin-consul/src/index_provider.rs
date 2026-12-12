@@ -6,10 +6,15 @@ use std::sync::Arc;
 ///
 /// Blocking queries only wake when the **relevant table** changes, not on
 /// any write — this is the key difference from the previous global counter.
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use anyhow::{Context, Result};
+use rocksdb::DB;
 use tokio::sync::watch;
+
+use crate::constants::{CF_CONSUL_INDEXES, CF_CONSUL_KV};
 
 /// Maximum blocking query wait time (10 minutes, consistent with Consul).
 const MAX_BLOCKING_WAIT: Duration = Duration::from_secs(600);
@@ -46,6 +51,46 @@ pub enum ConsulTable {
     Partitions,
     /// User events
     Events,
+}
+
+impl ConsulTable {
+    /// Stable key in the durable `consul_indexes` column family.
+    ///
+    /// Matches upstream Consul's `IndexEntry{Key: <table name>, Value: idx}`
+    /// rows; renaming a key would silently reset that table's watch index.
+    fn index_key(self) -> &'static str {
+        match self {
+            ConsulTable::KVS => "kvs",
+            ConsulTable::Sessions => "sessions",
+            ConsulTable::Catalog => "catalog",
+            ConsulTable::ACL => "acl",
+            ConsulTable::ConfigEntries => "config_entries",
+            ConsulTable::ConnectCA => "connect_ca",
+            ConsulTable::Coordinates => "coordinates",
+            ConsulTable::Peering => "peering",
+            ConsulTable::Operator => "operator",
+            ConsulTable::Queries => "queries",
+            ConsulTable::Namespaces => "namespaces",
+            ConsulTable::Partitions => "partitions",
+            ConsulTable::Events => "events",
+        }
+    }
+
+    const ALL: [Self; 13] = [
+        Self::KVS,
+        Self::Sessions,
+        Self::Catalog,
+        Self::ACL,
+        Self::ConfigEntries,
+        Self::ConnectCA,
+        Self::Coordinates,
+        Self::Peering,
+        Self::Operator,
+        Self::Queries,
+        Self::Namespaces,
+        Self::Partitions,
+        Self::Events,
+    ];
 }
 
 /// Per-table state: high water mark + change notification.
@@ -93,6 +138,10 @@ pub struct ConsulTableIndex {
     namespaces: Arc<TableState>,
     partitions: Arc<TableState>,
     events: Arc<TableState>,
+    /// Durable table-index store. `None` keeps the historical in-memory-only
+    /// behavior used by isolated unit tests; production code always attaches
+    /// the Consul RocksDB before serving requests.
+    persisted_db: Arc<RwLock<Option<Arc<DB>>>>,
 }
 
 impl ConsulTableIndex {
@@ -112,6 +161,7 @@ impl ConsulTableIndex {
             namespaces: Arc::new(TableState::new(1)),
             partitions: Arc::new(TableState::new(1)),
             events: Arc::new(TableState::new(1)),
+            persisted_db: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -150,18 +200,108 @@ impl ConsulTableIndex {
             .unwrap_or(1)
     }
 
+    /// Attach the persistent index table and restore all high-water marks.
+    ///
+    /// This is the startup path corresponding to upstream Consul restoring
+    /// `IndexEntry` rows from its state-store snapshot/FSM: after a full
+    /// cluster restart `X-Consul-Index` must never fall back to 1 while the
+    /// KV body still carries the old `ModifyIndex`.
+    pub fn attach_db(&self, db: Arc<DB>) -> Result<()> {
+        self.restore_from_db(&db)?;
+        let mut guard = self
+            .persisted_db
+            .write()
+            .map_err(|e| anyhow::anyhow!("index provider DB lock poisoned: {e}"))?;
+        *guard = Some(db);
+        Ok(())
+    }
+
+    /// Restore from the durable `consul_indexes` CF and repair KVS from the
+    /// largest committed `ModifyIndex` if the last index write was lost.
+    pub fn restore_from_db(&self, db: &DB) -> Result<()> {
+        let cf = db
+            .cf_handle(CF_CONSUL_INDEXES)
+            .context("Consul index column family is missing")?;
+
+        for table in ConsulTable::ALL {
+            let restored = db
+                .get_cf(cf, table.index_key().as_bytes())
+                .with_context(|| format!("reading persisted index for {}", table.index_key()))?;
+            if let Some(bytes) = restored {
+                let index = decode_index(&bytes, table)?;
+                self.observe(table, index);
+            }
+        }
+
+        // A committed FSM write may precede the durable index update on a
+        // crash. KV entries carry their authoritative ModifyIndex, so use it
+        // to advance the restored table index to at least that value.
+        if let Some(kv_cf) = db.cf_handle(CF_CONSUL_KV) {
+            for item in db
+                .iterator_cf(kv_cf, rocksdb::IteratorMode::Start)
+                .flatten()
+            {
+                let Ok(stored) = serde_json::from_slice::<serde_json::Value>(&item.1) else {
+                    continue;
+                };
+                if let Some(index) = stored
+                    .get("pair")
+                    .and_then(|pair| pair.get("ModifyIndex"))
+                    .and_then(|value| value.as_u64())
+                {
+                    self.observe(ConsulTable::KVS, index);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Advance an index without persisting. Used during restore so every
+    /// table's high-water mark is monotonic even with partially written data.
+    fn observe(&self, table: ConsulTable, candidate: u64) -> u64 {
+        if candidate == 0 {
+            return self.current_index(table);
+        }
+        let state = self.table(table);
+        let previous = state.index.fetch_max(candidate, Ordering::SeqCst);
+        let new_index = previous.max(candidate);
+        if new_index != previous {
+            let _ = state.tx.send(new_index);
+        }
+        new_index
+    }
+
+    fn persist(&self, table: ConsulTable, index: u64) {
+        let db = self
+            .persisted_db
+            .read()
+            .map_err(|e| anyhow::anyhow!("index provider DB lock poisoned: {e}"))
+            .ok()
+            .and_then(|guard| guard.clone());
+        let Some(db) = db else { return };
+        let Some(cf) = db.cf_handle(CF_CONSUL_INDEXES) else {
+            tracing::error!("Consul index column family missing; index update was not persisted");
+            return;
+        };
+        if let Err(e) = db.put_cf(cf, table.index_key().as_bytes(), index.to_be_bytes()) {
+            tracing::error!(
+                table = table.index_key(),
+                index,
+                error = %e,
+                "failed to persist Consul table index"
+            );
+        }
+    }
+
     /// Update a table's index after a successful Raft write.
     ///
     /// `raft_log_index` is the Raft log index from `write_with_index()`.
     /// Uses `fetch_max` to ensure monotonic increase (never goes backwards).
     /// Notifies all blocking queries waiting on this table.
     pub fn update(&self, table: ConsulTable, raft_log_index: u64) {
-        let state = self.table(table);
-        let new_index = state.index.fetch_max(raft_log_index, Ordering::SeqCst);
-        let new_index = new_index.max(raft_log_index);
-        // A missing receiver is not an error: nobody is waiting, and the
-        // atomic above is the source of truth for future waiters.
-        let _ = state.tx.send(new_index);
+        let new_index = self.observe(table, raft_log_index);
+        self.persist(table, new_index);
     }
 
     /// Increment a table's index locally (for standalone mode without Raft).
@@ -170,6 +310,7 @@ impl ConsulTableIndex {
         let state = self.table(table);
         let new_idx = state.index.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = state.tx.send(new_idx);
+        self.persist(table, new_idx);
         new_idx
     }
 
@@ -209,6 +350,13 @@ impl ConsulTableIndex {
     pub fn parse_wait_duration(wait_str: &str) -> Option<Duration> {
         crate::consul_meta::parse_go_duration(wait_str)
     }
+}
+
+fn decode_index(bytes: &[u8], table: ConsulTable) -> Result<u64> {
+    let array: [u8; 8] = bytes
+        .try_into()
+        .with_context(|| format!("corrupt persisted index for {}", table.index_key()))?;
+    Ok(u64::from_be_bytes(array))
 }
 
 impl Default for ConsulTableIndex {
@@ -352,5 +500,38 @@ mod tests {
 
         let reached = handle.await.unwrap();
         assert!(!reached, "KVS wait should NOT be woken by Sessions update");
+    }
+
+    #[test]
+    fn test_indexes_survive_reopen() {
+        let (db, _dir) = crate::kv::open_temp_consul_db();
+        let index = ConsulTableIndex::new();
+        index.attach_db(db.clone()).unwrap();
+
+        index.update(ConsulTable::KVS, 12345);
+        index.update(ConsulTable::Sessions, 900);
+
+        let restored = ConsulTableIndex::new();
+        restored.attach_db(db).unwrap();
+        assert_eq!(restored.current_index(ConsulTable::KVS), 12345);
+        assert_eq!(restored.current_index(ConsulTable::Sessions), 900);
+    }
+
+    #[test]
+    fn test_kvs_index_repairs_from_committed_modify_index() {
+        let (db, _dir) = crate::kv::open_temp_consul_db();
+        let cf = db.cf_handle(CF_CONSUL_KV).unwrap();
+        db.put_cf(
+            cf,
+            b"persisted/key",
+            serde_json::json!({ "pair": { "ModifyIndex": 777 } })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+
+        let restored = ConsulTableIndex::new();
+        restored.attach_db(db).unwrap();
+        assert_eq!(restored.current_index(ConsulTable::KVS), 777);
     }
 }

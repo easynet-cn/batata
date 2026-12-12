@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tracing::{error, info};
 
-use crate::constants::{CF_CONSUL_ACL, CF_CONSUL_KV, CF_CONSUL_QUERIES, CF_CONSUL_SESSIONS};
+use crate::constants::{CF_CONSUL_KV, CF_CONSUL_SESSIONS};
 use crate::raft::{ConsulRaftRequest, ConsulRaftResponse, ConsulRaftWriter};
 
 use crate::acl::{AclService, ResourceType};
@@ -466,6 +466,13 @@ impl ConsulKVService {
     pub fn with_lock_delay(mut self, lock_delay: crate::lock_delay::ConsulLockDelay) -> Self {
         self.lock_delay = lock_delay;
         self
+    }
+
+    /// Whether writes are replicated through Raft. The FSM advances the
+    /// durable table indexes on every node, so HTTP handlers must not add a
+    /// second local increment on the replicated write path.
+    pub fn is_replicated(&self) -> bool {
+        self.raft_node.is_some()
     }
 
     /// Satisfy a linearizable read guarantee when the caller requested
@@ -2111,13 +2118,10 @@ pub fn open_temp_consul_db() -> (Arc<DB>, Arc<tempfile::TempDir>) {
     db_opts.create_missing_column_families(true);
 
     let cf_opts = rocksdb::Options::default();
-    let cfs = vec![
-        rocksdb::ColumnFamilyDescriptor::new(CF_CONSUL_KV, cf_opts.clone()),
-        rocksdb::ColumnFamilyDescriptor::new(CF_CONSUL_SESSIONS, cf_opts.clone()),
-        rocksdb::ColumnFamilyDescriptor::new(CF_CONSUL_ACL, cf_opts.clone()),
-        rocksdb::ColumnFamilyDescriptor::new(CF_CONSUL_QUERIES, cf_opts.clone()),
-        rocksdb::ColumnFamilyDescriptor::new(crate::constants::CF_CONSUL_EVENTS, cf_opts),
-    ];
+    let cfs = crate::constants::CONSUL_COLUMN_FAMILIES
+        .iter()
+        .map(|name| rocksdb::ColumnFamilyDescriptor::new(*name, cf_opts.clone()))
+        .collect::<Vec<_>>();
 
     let db = DB::open_cf_descriptors(&db_opts, temp_dir.path(), cfs)
         .expect("Failed to open temp RocksDB");
@@ -2331,7 +2335,7 @@ pub async fn put_kv(
     // Only count a success after the replicated write is known to have landed;
     // `raft_write_unavailable` records the error counter for the 503 path.
     crate::api_metrics::incr_endpoint("kv_put", "success");
-    if success {
+    if success && !kv_service.is_replicated() {
         index_provider.increment(ConsulTable::KVS);
     }
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::KVS));
@@ -2381,7 +2385,7 @@ pub async fn delete_kv(
     };
     crate::api_metrics::incr_endpoint("kv_delete", "success");
 
-    if applied {
+    if applied && !kv_service.is_replicated() {
         index_provider.increment(ConsulTable::KVS);
     }
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::KVS));
@@ -2469,7 +2473,7 @@ pub async fn txn(
     if result.errors.is_some() {
         return HttpResponse::Conflict().json(result);
     }
-    if has_write {
+    if has_write && !kv_service.is_replicated() {
         index_provider.increment(ConsulTable::KVS);
     }
     HttpResponse::Ok().json(result)

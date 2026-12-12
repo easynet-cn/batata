@@ -729,6 +729,9 @@ impl ProtocolAdapterPlugin for ConsulPlugin {
             let db = crate::kv::open_persistent_consul_db(&data_dir).map_err(|e| {
                 anyhow::anyhow!("Consul standalone storage initialization failed: {}", e)
             })?;
+            consul_index_provider
+                .attach_db(db.clone())
+                .map_err(|e| anyhow::anyhow!("failed to restore Consul table indexes: {e}"))?;
             tracing::info!(
                 "Consul standalone state persisted under {}/consul",
                 data_dir
@@ -1202,6 +1205,14 @@ impl ConsulPlugin {
         // ConsulResultHandler (see `build_inner_standalone`).
         let table_index = index_provider;
 
+        // Attach durable storage before the FSM can apply any entry. This is
+        // the upstream-equivalent `index` table restore: X-Consul-Index must
+        // continue from the last committed value after a full restart.
+        let db = core_raft.db();
+        table_index
+            .attach_db(db.clone())
+            .map_err(|e| anyhow::anyhow!("failed to restore Consul table indexes: {e}"))?;
+
         // Create the plugin handler and capture its apply-hook slot before
         // the handler is moved into the Raft state machine. The slot is a
         // shared `Arc<RwLock<_>>`, so installing the concrete hook after
@@ -1220,7 +1231,6 @@ impl ConsulPlugin {
         // Create the CA service before installing the apply-back hook: the
         // hook holds a clone so it can refresh follower-side CA material from
         // RocksDB after a committed CA/intention apply.
-        let db = core_raft.db();
         let consul_writer = Arc::new(ConsulRaftWriter::new(core_raft.clone()));
         let connect_ca = ConsulConnectCAService::with_raft(db.clone(), consul_writer.clone())
             .with_datacenter(self.dc_config.datacenter.clone());

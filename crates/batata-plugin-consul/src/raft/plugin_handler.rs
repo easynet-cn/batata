@@ -20,9 +20,9 @@ use super::apply_hook::{SharedConsulApplyHook, current_apply_hook, new_shared_ho
 use super::request::{ConsulRaftRequest, ConsulRaftResponse};
 use crate::constants::{
     CF_CONSUL_ACL, CF_CONSUL_CA_ROOTS, CF_CONSUL_CATALOG, CF_CONSUL_CONFIG_ENTRIES,
-    CF_CONSUL_COORDINATES, CF_CONSUL_EVENTS, CF_CONSUL_HEALTH_CHECKS, CF_CONSUL_INTENTIONS,
-    CF_CONSUL_KV, CF_CONSUL_NAMESPACES, CF_CONSUL_OPERATOR, CF_CONSUL_PARTITIONS,
-    CF_CONSUL_PEERING, CF_CONSUL_QUERIES, CF_CONSUL_SESSIONS, ROCKS_KEY_CA_KEY,
+    CF_CONSUL_COORDINATES, CF_CONSUL_HEALTH_CHECKS, CF_CONSUL_INTENTIONS, CF_CONSUL_KV,
+    CF_CONSUL_NAMESPACES, CF_CONSUL_OPERATOR, CF_CONSUL_PARTITIONS, CF_CONSUL_PEERING,
+    CF_CONSUL_QUERIES, CF_CONSUL_SESSIONS, CONSUL_COLUMN_FAMILIES, ROCKS_KEY_CA_KEY,
 };
 use crate::index_provider::{ConsulTable, ConsulTableIndex};
 
@@ -115,23 +115,10 @@ impl RaftPluginHandler for ConsulRaftPluginHandler {
     }
 
     fn column_families(&self) -> Vec<String> {
-        vec![
-            CF_CONSUL_KV.to_string(),
-            CF_CONSUL_SESSIONS.to_string(),
-            CF_CONSUL_ACL.to_string(),
-            CF_CONSUL_QUERIES.to_string(),
-            CF_CONSUL_CONFIG_ENTRIES.to_string(),
-            CF_CONSUL_CA_ROOTS.to_string(),
-            CF_CONSUL_INTENTIONS.to_string(),
-            CF_CONSUL_COORDINATES.to_string(),
-            CF_CONSUL_PEERING.to_string(),
-            CF_CONSUL_OPERATOR.to_string(),
-            CF_CONSUL_EVENTS.to_string(),
-            CF_CONSUL_NAMESPACES.to_string(),
-            CF_CONSUL_PARTITIONS.to_string(),
-            CF_CONSUL_CATALOG.to_string(),
-            CF_CONSUL_HEALTH_CHECKS.to_string(),
-        ]
+        CONSUL_COLUMN_FAMILIES
+            .iter()
+            .map(|name| name.to_string())
+            .collect()
     }
 
     /// Every Consul CF goes into the snapshot, health checks included.
@@ -334,6 +321,14 @@ impl RaftPluginHandler for ConsulRaftPluginHandler {
                     .map_err(|e| format!("snapshot restore CF {}: {}", cf_name, e))?;
             }
         }
+
+        // Restore the in-memory watch indexes from the just-installed index
+        // table. Upstream restores `IndexEntry` rows with the rest of the FSM
+        // snapshot; without this step a follower that installs a snapshot
+        // would answer blocking queries from index 1.
+        self.table_index
+            .restore_from_db(db)
+            .map_err(|e| format!("restore Consul indexes after snapshot: {e}"))?;
 
         info!("Consul plugin snapshot installed");
         Ok(())
@@ -1608,6 +1603,71 @@ mod tests {
             *observed.lock().unwrap(),
             "hook dispatch must not hold the slot read guard"
         );
+    }
+
+    #[test]
+    fn apply_kv_put_persists_index_table_and_body_index() {
+        let (db, _dir) = open_temp_consul_db();
+        let index = ConsulTableIndex::new();
+        index.attach_db(db.clone()).unwrap();
+
+        let stored = serde_json::json!({
+            "pair": {
+                "Key": "persist/key",
+                "Value": "v",
+                "Flags": 0,
+                "CreateIndex": 1,
+                "ModifyIndex": 1,
+                "LockIndex": 0,
+                "Session": ""
+            }
+        })
+        .to_string();
+
+        let response = apply_consul_request(
+            &db,
+            &index,
+            ConsulRaftRequest::KVPut {
+                key: "persist/key".to_string(),
+                stored_kv_json: stored,
+                session_index_key: None,
+            },
+            42,
+        );
+        assert!(response.success);
+
+        let bytes = db
+            .get_cf(cf_kv(&db), b"persist/key")
+            .unwrap()
+            .expect("committed KV must exist");
+        let stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(stored["pair"]["ModifyIndex"], 42);
+
+        let restored = ConsulTableIndex::new();
+        restored.attach_db(db).unwrap();
+        assert_eq!(restored.current_index(ConsulTable::KVS), 42);
+    }
+
+    #[test]
+    fn snapshot_install_restores_table_indexes() {
+        let (db, _dir) = open_temp_consul_db();
+        let index = ConsulTableIndex::new();
+        index.attach_db(db.clone()).unwrap();
+        index.update(ConsulTable::KVS, 88);
+        index.update(ConsulTable::Catalog, 41);
+
+        let handler = ConsulRaftPluginHandler::new(index);
+        let snapshot = handler.build_snapshot(&db).expect("build snapshot");
+
+        let (follower_db, _follower_dir) = open_temp_consul_db();
+        let follower_index = ConsulTableIndex::new();
+        let follower_handler = ConsulRaftPluginHandler::new(follower_index.clone());
+        follower_handler
+            .install_snapshot(&follower_db, &snapshot)
+            .expect("install snapshot");
+
+        assert_eq!(follower_index.current_index(ConsulTable::KVS), 88);
+        assert_eq!(follower_index.current_index(ConsulTable::Catalog), 41);
     }
 
     #[test]

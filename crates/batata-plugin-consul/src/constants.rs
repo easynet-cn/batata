@@ -3,6 +3,10 @@
 //! All Consul-related column families are defined here as the single source of truth.
 //! All CFs are managed by the core Raft group via ConsulRaftPluginHandler.
 
+// State store indexes (upstream Consul's `index` table)
+/// Durable per-table high-water marks backing `X-Consul-Index`.
+pub const CF_CONSUL_INDEXES: &str = "consul_indexes";
+
 // KV and Session
 /// The `CF_CONSUL_KV` constant.
 pub const CF_CONSUL_KV: &str = "consul_kv";
@@ -64,6 +68,7 @@ pub const CF_CONSUL_HEALTH_CHECKS: &str = "consul_health_checks";
 /// Every Consul column family, shared by cluster state machines and by the
 /// standalone plugin-owned RocksDB so the two paths cannot drift apart.
 pub const CONSUL_COLUMN_FAMILIES: &[&str] = &[
+    CF_CONSUL_INDEXES,
     CF_CONSUL_KV,
     CF_CONSUL_SESSIONS,
     CF_CONSUL_ACL,
