@@ -1,0 +1,25 @@
+# Phase 0 baseline registry: upstream Nacos 3.0.3 (standalone, embedded Derby).
+# Carries network alias `nacos` so the yudao stack config is identical to batata.
+
+services:
+  nacos:
+    image: docker.io/nacos/nacos-server:v3.0.3
+    container_name: ydcompat-nacos
+    environment:
+      MODE: standalone
+      NACOS_AUTH_ENABLE: "false"
+      NACOS_AUTH_TOKEN: ${NACOS_AUTH_TOKEN:-Y29tcGF0LWJhc2VsaW5lLW9ubHktc2VjcmV0LWtleS0yMDI2}
+      NACOS_AUTH_IDENTITY_KEY: serverIdentity
+      NACOS_AUTH_IDENTITY_VALUE: ${NACOS_AUTH_IDENTITY_VALUE:-compat-baseline}
+      JVM_XMS: 256m
+      JVM_XMX: 384m
+      JVM_XMN: 128m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/8848 && </dev/tcp/127.0.0.1/9848"]
+      interval: 10s
+      timeout: 5s
+      retries: 40
+      start_period: 40s
+    networks:
+      compat:
+        aliases: [nacos]

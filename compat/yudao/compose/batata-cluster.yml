@@ -1,0 +1,134 @@
+# Batata 3-node Raft cluster overlays. Pick exactly one profile:
+#   --profile rock      each node embedded RocksDB
+#   --profile mysql     shared external MySQL + local Raft log
+#   --profile postgres  shared external PostgreSQL + local Raft log
+#
+# Node1 carries the `nacos` alias at 8848/9848. Cluster is lockstep-managed.
+# Fresh per-combo volumes prevent stale Raft votes/logs from breaking election.
+
+x-cluster-common: &cluster-common
+  environment:
+    BATATA_LOG_LEVEL: info
+    RUST_LOG: info
+  healthcheck:
+    test: ["CMD", "curl", "-sf", "http://127.0.0.1:8848/nacos/v3/admin/core/state/liveness"]
+    interval: 10s
+    timeout: 5s
+    retries: 50
+    start_period: 60s
+  networks:
+    compat:
+      aliases: []
+
+services:
+  batata-c1:
+    <<: *cluster-common
+    image: batata-compat:local
+    container_name: ydcompat-batata-c1
+    networks:
+      compat:
+        aliases: [nacos, batata-c1]
+    command:
+      - -m
+      - cluster
+      - -d
+      - merged
+      - --batata.member.list=batata-c1:8848?node_id=1,batata-c2:8858?node_id=2,batata-c3:8868?node_id=3
+      - --batata.server.main.port=8848
+      - --batata.console.port=8081
+      - --batata.persistence.embedded.data_dir=/app/data/store
+      - --batata.core.auth.enabled=false
+      - --batata.core.auth.admin.enabled=false
+      - --batata.core.auth.console.enabled=false
+      - --batata.tls.enabled=false
+    volumes:
+      - c1-data:/app/data
+
+  batata-c2:
+    <<: *cluster-common
+    image: batata-compat:local
+    container_name: ydcompat-batata-c2
+    networks:
+      compat:
+        aliases: [batata-c2]
+    command:
+      - -m
+      - cluster
+      - -d
+      - server
+      - --batata.member.list=batata-c1:8848?node_id=1,batata-c2:8858?node_id=2,batata-c3:8868?node_id=3
+      - --batata.server.main.port=8858
+      - --batata.persistence.embedded.data_dir=/app/data/store
+      - --batata.core.auth.enabled=false
+      - --batata.core.auth.admin.enabled=false
+      - --batata.core.auth.console.enabled=false
+      - --batata.tls.enabled=false
+    volumes:
+      - c2-data:/app/data
+
+  batata-c3:
+    <<: *cluster-common
+    image: batata-compat:local
+    container_name: ydcompat-batata-c3
+    networks:
+      compat:
+        aliases: [batata-c3]
+    command:
+      - -m
+      - cluster
+      - -d
+      - server
+      - --batata.member.list=batata-c1:8848?node_id=1,batata-c2:8858?node_id=2,batata-c3:8868?node_id=3
+      - --batata.server.main.port=8868
+      - --batata.persistence.embedded.data_dir=/app/data/store
+      - --batata.core.auth.enabled=false
+      - --batata.core.auth.admin.enabled=false
+      - --batata.core.auth.console.enabled=false
+      - --batata.tls.enabled=false
+    volumes:
+      - c3-data:/app/data
+
+  # --- external storage overlays (profiles add DB + override command) --------
+  batadb-mysql:
+    image: docker.io/library/mysql:8.4
+    container_name: ydcompat-batadb-mysql
+    profiles: [mysql]
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: batata
+      MYSQL_USER: batata
+      MYSQL_PASSWORD: batata
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -proot --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+      start_period: 30s
+    volumes:
+      - batadb-mysql-data:/var/lib/mysql
+    networks: [compat]
+
+  batadb-pg:
+    image: docker.io/library/postgres:18
+    container_name: ydcompat-batadb-pg
+    profiles: [postgres]
+    environment:
+      POSTGRES_DB: batata
+      POSTGRES_USER: batata
+      POSTGRES_PASSWORD: batata
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U batata -d batata"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+      start_period: 30s
+    volumes:
+      - batadb-pg-data:/var/lib/postgresql/data
+    networks: [compat]
+
+volumes:
+  c1-data:
+  c2-data:
+  c3-data:
+  batadb-mysql-data:
+  batadb-pg-data:

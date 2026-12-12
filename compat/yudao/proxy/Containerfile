@@ -1,0 +1,7 @@
+FROM docker.io/library/debian:bookworm-slim
+
+COPY compat-proxy /usr/local/bin/compat-proxy
+
+EXPOSE 8848 9848 48080
+
+ENTRYPOINT ["/usr/local/bin/compat-proxy"]

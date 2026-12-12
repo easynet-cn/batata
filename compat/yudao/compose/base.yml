@@ -1,0 +1,133 @@
+# Shared yudao-cloud stack (master-jdk25) for batata compatibility testing.
+#
+# Registry is intentionally NOT defined here. Overlay exactly one registry file:
+#   registry-nacos.yml        -> phase 0 baseline (Nacos 3.0.3)
+#   batata-standalone.yml     -> batata standalone (rock/mysql/postgres)
+#   batata-cluster.yml        -> batata 3-node Raft cluster
+#
+# All registry services carry the network alias `nacos`, so the yudao services
+# keep an identical `SPRING_CLOUD_NACOS_SERVER_ADDR=nacos:8848` across A/B.
+#
+# Interpolation inputs (see ../.env and the runner's --env-file):
+#   YUDAO_DIR       absolute path to the yudao-cloud checkout (read-only)
+#   YUDAO_SQL       ruoyi-vue-pro.sql path (defaults to $YUDAO_DIR/sql/mysql/...)
+#   REGISTRY_NS     nacos namespace (default public)
+#   REGISTRY_GROUP  nacos group (default DEFAULT_GROUP)
+#   GW_PORT         host port for the gateway (default 48080)
+
+name: yudao-compat
+
+x-common-env: &common-env
+  SPRING_PROFILES_ACTIVE: dev
+  JAVA_OPTS: ${JAVA_OPTS:--Xms256m -Xmx384m}
+  SPRING_CLOUD_NACOS_SERVER_ADDR: nacos:8848
+  SPRING_CLOUD_NACOS_DISCOVERY_NAMESPACE: ${REGISTRY_NS:-public}
+  SPRING_CLOUD_NACOS_DISCOVERY_GROUP: ${REGISTRY_GROUP:-DEFAULT_GROUP}
+  SPRING_CLOUD_NACOS_CONFIG_NAMESPACE: ${REGISTRY_NS:-public}
+  SPRING_CLOUD_NACOS_CONFIG_GROUP: ${REGISTRY_GROUP:-DEFAULT_GROUP}
+  SPRING_MAIN_LAZY_INITIALIZATION: "false"
+
+x-app-env: &app-env
+  <<: *common-env
+  SPRING_DATASOURCE_DYNAMIC_DATASOURCE_MASTER_URL: jdbc:mysql://ydb:3306/${YUDAO_DB:-yudao_compat}?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&nullCatalogMeansCurrent=true&rewriteBatchedStatements=true
+  SPRING_DATASOURCE_DYNAMIC_DATASOURCE_MASTER_USERNAME: ${YUDAO_DB_USER:-yudao}
+  SPRING_DATASOURCE_DYNAMIC_DATASOURCE_MASTER_PASSWORD: ${YUDAO_DB_PASSWORD:-Yudao@Compat2026}
+  SPRING_DATASOURCE_DYNAMIC_DATASOURCE_SLAVE_URL: jdbc:mysql://ydb:3306/${YUDAO_DB:-yudao_compat}?useSSL=false&serverTimezone=Asia/Shanghai&allowPublicKeyRetrieval=true&nullCatalogMeansCurrent=true&rewriteBatchedStatements=true
+  SPRING_DATASOURCE_DYNAMIC_DATASOURCE_SLAVE_USERNAME: ${YUDAO_DB_USER:-yudao}
+  SPRING_DATASOURCE_DYNAMIC_DATASOURCE_SLAVE_PASSWORD: ${YUDAO_DB_PASSWORD:-Yudao@Compat2026}
+  SPRING_DATA_REDIS_HOST: yredis
+  SPRING_DATA_REDIS_PORT: 6379
+  SPRING_DATA_REDIS_PASSWORD: ${YUDAO_REDIS_PASSWORD:-Redis@Compat2026}
+  XXL_JOB_ENABLED: "false"
+  YUDAO_DEMO: "false"
+
+services:
+  ydb:
+    image: docker.io/library/mysql:8.4
+    container_name: ydcompat-ydb
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    environment:
+      TZ: Asia/Shanghai
+      MYSQL_DATABASE: ${YUDAO_DB:-yudao_compat}
+      MYSQL_ROOT_PASSWORD: ${YUDAO_DB_ROOT_PASSWORD:-Root@Compat2026}
+      MYSQL_USER: ${YUDAO_DB_USER:-yudao}
+      MYSQL_PASSWORD: ${YUDAO_DB_PASSWORD:-Yudao@Compat2026}
+    volumes:
+      - ydb-data:/var/lib/mysql
+      - type: bind
+        source: ${YUDAO_SQL:-${YUDAO_DIR}/sql/mysql/ruoyi-vue-pro.sql}
+        target: /docker-entrypoint-initdb.d/01-ruoyi-vue-pro.sql
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 45s
+    networks: [compat]
+
+  yredis:
+    image: docker.io/library/redis:7.4-alpine
+    container_name: ydcompat-yredis
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${YUDAO_REDIS_PASSWORD:-Redis@Compat2026}"]
+    environment:
+      REDISCLI_AUTH: ${YUDAO_REDIS_PASSWORD:-Redis@Compat2026}
+    volumes:
+      - yredis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [compat]
+
+  gateway:
+    image: yudao-gateway:compat
+    container_name: ydcompat-gateway
+    environment:
+      <<: *common-env
+    ports:
+      - "127.0.0.1:${GW_PORT:-48080}:48080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      ydb: { condition: service_healthy }
+      yredis: { condition: service_healthy }
+    networks: [compat]
+
+  system-server:
+    image: yudao-system-server:compat
+    container_name: ydcompat-system
+    environment:
+      <<: *app-env
+      YUDAO_CAPTCHA_ENABLE: "false"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      ydb: { condition: service_healthy }
+      yredis: { condition: service_healthy }
+    networks: [compat]
+
+  infra-server:
+    image: yudao-infra-server:compat
+    container_name: ydcompat-infra
+    environment:
+      <<: *app-env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      ydb: { condition: service_healthy }
+      yredis: { condition: service_healthy }
+    networks: [compat]
+
+volumes:
+  ydb-data:
+  yredis-data:
+
+networks:
+  compat:
+    name: ydcompat-net

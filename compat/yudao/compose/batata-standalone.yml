@@ -1,0 +1,123 @@
+# Batata standalone overlays. Pick exactly one profile:
+#   --profile rock      embedded RocksDB
+#   --profile mysql     external MySQL (batata's own storage)
+#   --profile postgres  external PostgreSQL (batata's own storage)
+#
+# All three expose the `nacos` alias at 8848/9848 so the yudao stack is unchanged.
+# Auth is disabled here to isolate protocol/data-plane compatibility from auth.
+# Admin init + token channel are exercised separately by scripts/probe.sh.
+
+x-batata-common: &batata-common
+  environment:
+    BATATA_SERVER_IP: 0.0.0.0
+    BATATA_LOG_LEVEL: info
+    RUST_LOG: info
+  networks:
+    compat:
+      aliases: [nacos]
+  healthcheck:
+    test: ["CMD", "curl", "-sf", "http://127.0.0.1:8848/nacos/v3/admin/core/state/liveness"]
+    interval: 10s
+    timeout: 5s
+    retries: 40
+    start_period: 30s
+
+services:
+  batata-rock:
+    <<: *batata-common
+    image: batata-compat:local
+    container_name: ydcompat-batata
+    profiles: [rock]
+    command:
+      - -m
+      - standalone
+      - -d
+      - merged
+      - --batata.sql.init.platform=embedded
+      - --batata.persistence.embedded.data_dir=/app/data/store
+      - --batata.core.auth.enabled=false
+      - --batata.core.auth.admin.enabled=false
+      - --batata.core.auth.console.enabled=false
+      - --batata.tls.enabled=false
+    volumes:
+      - batata-rock-data:/app/data
+
+  batata-mysql:
+    <<: *batata-common
+    image: batata-compat:local
+    container_name: ydcompat-batata
+    profiles: [mysql]
+    command:
+      - -m
+      - standalone
+      - -d
+      - merged
+      - --batata.sql.init.platform=mysql
+      - --db-url=mysql://batata:batata@batadb-mysql:3306/batata
+      - --batata.core.auth.enabled=false
+      - --batata.core.auth.admin.enabled=false
+      - --batata.core.auth.console.enabled=false
+      - --batata.tls.enabled=false
+    depends_on:
+      batadb-mysql: { condition: service_healthy }
+
+  batadb-mysql:
+    image: docker.io/library/mysql:8.4
+    container_name: ydcompat-batadb-mysql
+    profiles: [mysql]
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: batata
+      MYSQL_USER: batata
+      MYSQL_PASSWORD: batata
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -proot --silent"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+      start_period: 30s
+    volumes:
+      - batata-mysql-data:/var/lib/mysql
+    networks: [compat]
+
+  batata-postgres:
+    <<: *batata-common
+    image: batata-compat:local
+    container_name: ydcompat-batata
+    profiles: [postgres]
+    command:
+      - -m
+      - standalone
+      - -d
+      - merged
+      - --batata.sql.init.platform=postgresql
+      - --db-url=postgres://batata:batata@batadb-pg:5432/batata
+      - --batata.core.auth.enabled=false
+      - --batata.core.auth.admin.enabled=false
+      - --batata.core.auth.console.enabled=false
+      - --batata.tls.enabled=false
+    depends_on:
+      batadb-pg: { condition: service_healthy }
+
+  batadb-pg:
+    image: docker.io/library/postgres:18
+    container_name: ydcompat-batadb-pg
+    profiles: [postgres]
+    environment:
+      POSTGRES_DB: batata
+      POSTGRES_USER: batata
+      POSTGRES_PASSWORD: batata
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U batata -d batata"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+      start_period: 30s
+    volumes:
+      - batata-pg-data:/var/lib/postgresql/data
+    networks: [compat]
+
+volumes:
+  batata-rock-data:
+  batata-mysql-data:
+  batata-pg-data:

@@ -1,0 +1,411 @@
+package main
+
+// Compatibility recording proxy.
+//
+// Design contract: this binary is a dumb recorder. It forwards traffic and
+// writes the most raw form it can obtain to JSONL. It does NOT parse payloads,
+// normalize fields, or redact secrets. All interpretation (protobuf wire
+// decoding, JSON field diff, dynamic-field normalization, redaction for
+// reports) lives in the offline analyzer: scripts/analyze_captures.py.
+//
+// Planes recorded:
+//   - nacos-http  : HTTP to the registry (8848 alias)
+//   - yudao-http  : HTTP to the yudao gateway (48080)
+//   - sdk-grpc    : SDK gRPC to the registry (9848), full Payload bytes
+// SERVER_GRPC/9849 is deliberately out of scope.
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
+)
+
+const maxCaptureBytes = 4 << 20
+
+var seq atomic.Uint64
+
+type capture struct {
+	mu      sync.Mutex
+	writers map[string]*os.File
+}
+
+func newCapture(dir string) (*capture, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	c := &capture{writers: map[string]*os.File{}}
+	for _, plane := range []string{"yudao-http", "nacos-http", "sdk-grpc"} {
+		p := filepath.Join(dir, plane+".jsonl")
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		if err != nil {
+			return nil, err
+		}
+		c.writers[plane] = f
+	}
+	return c, nil
+}
+
+func (c *capture) write(plane string, rec map[string]any) {
+	rec["seq"] = seq.Add(1)
+	if rec["ts"] == nil || rec["ts"] == "" {
+		rec["ts"] = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if f, ok := c.writers[plane]; ok {
+		_, _ = f.Write(append(b, '\n'))
+	}
+}
+
+func s(v string) *string { return &v }
+func i32(v int32) *int32 { return &v }
+
+// Minimal descriptor: enough for grpc-go to decode/re-encode the Payload
+// envelope. Metadata and Any.value are kept as raw bytes (unknown fields and
+// Any.value are preserved byte-for-byte by proto re-encoding).
+func nacosFileDescriptor() protoreflect.FileDescriptor {
+	optional := descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL
+	tmessage := descriptorpb.FieldDescriptorProto_TYPE_MESSAGE
+
+	metadata := &descriptorpb.DescriptorProto{Name: s("Metadata")}
+	payload := &descriptorpb.DescriptorProto{
+		Name: s("Payload"),
+		Field: []*descriptorpb.FieldDescriptorProto{
+			{
+				Name: s("metadata"), Number: i32(2), Label: optional.Enum(),
+				Type: tmessage.Enum(), TypeName: s(".Metadata"), JsonName: s("metadata"),
+			},
+			{
+				Name: s("body"), Number: i32(3), Label: optional.Enum(),
+				Type: tmessage.Enum(), TypeName: s(".google.protobuf.Any"), JsonName: s("body"),
+			},
+		},
+	}
+	method := func(name string) *descriptorpb.MethodDescriptorProto {
+		return &descriptorpb.MethodDescriptorProto{
+			Name: s(name), InputType: s(".Payload"), OutputType: s(".Payload"),
+		}
+	}
+	fdProto := &descriptorpb.FileDescriptorProto{
+		Name:        s("nacos_grpc_service.proto"),
+		Syntax:      s("proto3"),
+		Dependency:  []string{"google/protobuf/any.proto"},
+		MessageType: []*descriptorpb.DescriptorProto{metadata, payload},
+		Service: []*descriptorpb.ServiceDescriptorProto{
+			{Name: s("Request"), Method: []*descriptorpb.MethodDescriptorProto{method("request")}},
+			{Name: s("BiRequestStream"), Method: []*descriptorpb.MethodDescriptorProto{method("requestBiStream")}},
+		},
+	}
+	fd, err := protodesc.NewFile(fdProto, protoregistry.GlobalFiles)
+	if err != nil {
+		log.Fatalf("build nacos descriptor: %v", err)
+	}
+	return fd
+}
+
+func readBody(r io.Reader) ([]byte, bool) {
+	if r == nil {
+		return nil, false
+	}
+	b, err := io.ReadAll(io.LimitReader(r, maxCaptureBytes+1))
+	if err != nil {
+		return b, false
+	}
+	return b, len(b) > maxCaptureBytes
+}
+
+func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+
+func startHTTPProxy(addr, upstream, plane string, c *capture) error {
+	u, err := url.Parse("http://" + upstream)
+	if err != nil {
+		return err
+	}
+	proxy := httputil.NewSingleHostReverseProxy(u)
+	proxy.Director = func(req *http.Request) {
+		req.URL.Scheme = u.Scheme
+		req.URL.Host = u.Host
+		req.Host = u.Host
+	}
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		body, truncated := readBody(resp.Body)
+		_ = resp.Body.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(body))
+		rec := map[string]any{
+			"direction": "S2C",
+			"plane":     plane,
+			"status":    resp.StatusCode,
+			"headers":   resp.Header,
+			"body_b64":  b64(body),
+			"body_len":  len(body),
+		}
+		if truncated {
+			rec["truncated"] = true
+		}
+		c.write(plane, rec)
+		return nil
+	}
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, truncated := readBody(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		rec := map[string]any{
+			"direction": "C2S",
+			"plane":     plane,
+			"method":    r.Method,
+			"path":      r.URL.Path,
+			"query_raw": r.URL.RawQuery,
+			"headers":   r.Header,
+			"body_b64":  b64(body),
+			"body_len":  len(body),
+		}
+		if truncated {
+			rec["truncated"] = true
+		}
+		c.write(plane, rec)
+		proxy.ServeHTTP(w, r)
+	})
+	srv := &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second}
+	log.Printf("HTTP proxy %s listening on %s -> %s", plane, addr, upstream)
+	return srv.ListenAndServe()
+}
+
+type grpcProxy struct {
+	capture     *capture
+	conn        *grpc.ClientConn
+	payloadDesc protoreflect.MessageDescriptor
+}
+
+type requestService interface {
+	Request(context.Context, *dynamicpb.Message) (*dynamicpb.Message, error)
+}
+
+type biStreamService interface {
+	RequestBiStream(grpc.ServerStream) error
+}
+
+// record stores the full marshaled Payload envelope as raw bytes. No field
+// extraction, no JSON decoding, no redaction.
+func (p *grpcProxy) record(direction, method string, msg *dynamicpb.Message) {
+	raw, err := proto.Marshal(msg)
+	if err != nil {
+		p.capture.write("sdk-grpc", map[string]any{
+			"plane": "SDK_GRPC", "direction": direction, "method": method,
+			"error": "marshal: " + err.Error(),
+		})
+		return
+	}
+	p.capture.write("sdk-grpc", map[string]any{
+		"plane":       "SDK_GRPC",
+		"direction":   direction,
+		"method":      method,
+		"payload_b64": b64(raw),
+		"payload_len": len(raw),
+	})
+}
+
+func (p *grpcProxy) newPayload() *dynamicpb.Message {
+	return dynamicpb.NewMessage(p.payloadDesc)
+}
+
+func (p *grpcProxy) Request(ctx context.Context, in *dynamicpb.Message) (*dynamicpb.Message, error) {
+	p.record("C2S", "/Request/request", in)
+	out := p.newPayload()
+	if err := p.conn.Invoke(ctx, "/Request/request", in, out); err != nil {
+		p.capture.write("sdk-grpc", map[string]any{
+			"plane": "SDK_GRPC", "direction": "ERROR", "method": "/Request/request",
+			"error": err.Error(),
+		})
+		return nil, err
+	}
+	p.record("S2C", "/Request/request", out)
+	return out, nil
+}
+
+func (p *grpcProxy) RequestBiStream(stream grpc.ServerStream) error {
+	ctx := stream.Context()
+	upstream, err := p.conn.NewStream(ctx,
+		&grpc.StreamDesc{ServerStreams: true, ClientStreams: true},
+		"/BiRequestStream/requestBiStream")
+	if err != nil {
+		return err
+	}
+	const method = "/BiRequestStream/requestBiStream"
+	errCh := make(chan error, 2)
+	go func() {
+		for {
+			in := p.newPayload()
+			err := stream.RecvMsg(in)
+			if errors.Is(err, io.EOF) {
+				_ = upstream.CloseSend()
+				errCh <- nil
+				return
+			}
+			if err != nil {
+				errCh <- err
+				return
+			}
+			p.record("C2S", method, in)
+			if err := upstream.SendMsg(in); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		for {
+			out := p.newPayload()
+			err := upstream.RecvMsg(out)
+			if errors.Is(err, io.EOF) {
+				errCh <- nil
+				return
+			}
+			if err != nil {
+				errCh <- err
+				return
+			}
+			p.record("S2C", method, out)
+			if err := stream.SendMsg(out); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	for n := 0; n < 2; n++ {
+		if err := <-errCh; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func unaryHandler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := srv.(*grpcProxy).newPayload()
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(requestService).Request(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{Server: srv, FullMethod: "/Request/request"}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(requestService).Request(ctx, req.(*dynamicpb.Message))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func streamHandler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(biStreamService).RequestBiStream(stream)
+}
+
+func healthcheck() {
+	conn, err := net.DialTimeout("tcp", "127.0.0.1:8848", 2*time.Second)
+	if err != nil {
+		os.Exit(1)
+	}
+	_ = conn.Close()
+}
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "-healthcheck" {
+		healthcheck()
+		return
+	}
+	captureDir := os.Getenv("CAPTURE_DIR")
+	if captureDir == "" {
+		captureDir = "/captures"
+	}
+	c, err := newCapture(captureDir)
+	if err != nil {
+		log.Fatalf("open capture dir: %v", err)
+	}
+	registryHTTP := os.Getenv("UPSTREAM_REGISTRY_HTTP")
+	if registryHTTP == "" {
+		registryHTTP = "nacos-upstream:8848"
+	}
+	registryGRPC := os.Getenv("UPSTREAM_REGISTRY_GRPC")
+	if registryGRPC == "" {
+		registryGRPC = "nacos-upstream:9848"
+	}
+	gatewayHTTP := os.Getenv("UPSTREAM_GATEWAY_HTTP")
+	if gatewayHTTP == "" {
+		gatewayHTTP = "gateway:48080"
+	}
+
+	conn, err := grpc.NewClient(registryGRPC, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		log.Fatalf("create upstream grpc conn: %v", err)
+	}
+	defer conn.Close()
+
+	fd := nacosFileDescriptor()
+	p := &grpcProxy{
+		capture:     c,
+		conn:        conn,
+		payloadDesc: fd.Messages().ByName("Payload"),
+	}
+
+	grpcServer := grpc.NewServer()
+	grpcServer.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "Request",
+		HandlerType: (*requestService)(nil),
+		Methods: []grpc.MethodDesc{{
+			MethodName: "request",
+			Handler:    unaryHandler,
+		}},
+	}, p)
+	grpcServer.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "BiRequestStream",
+		HandlerType: (*biStreamService)(nil),
+		Streams: []grpc.StreamDesc{{
+			StreamName:    "requestBiStream",
+			Handler:       streamHandler,
+			ServerStreams: true,
+			ClientStreams: true,
+		}},
+	}, p)
+
+	go func() {
+		if err := startHTTPProxy(":8848", registryHTTP, "nacos-http", c); err != nil {
+			log.Fatalf("registry http proxy: %v", err)
+		}
+	}()
+	go func() {
+		if err := startHTTPProxy(":48080", gatewayHTTP, "yudao-http", c); err != nil {
+			log.Fatalf("yudao http proxy: %v", err)
+		}
+	}()
+	lis, err := net.Listen("tcp", ":9848")
+	if err != nil {
+		log.Fatalf("grpc proxy listen: %v", err)
+	}
+	log.Printf("SDK gRPC proxy listening on :9848 -> %s", registryGRPC)
+	if err := grpcServer.Serve(lis); err != nil {
+		log.Fatalf("grpc proxy serve: %v", err)
+	}
+}
