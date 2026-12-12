@@ -289,14 +289,25 @@ fn https_server_config(
     require_client_cert: bool,
 ) -> std::sync::Arc<rustls::ServerConfig> {
     ensure_crypto_provider();
+    // rustls 0.23.49 deprecates the implicit-default `builder()` constructors.
+    // Reuse the process-wide provider installed by `ensure_crypto_provider()`
+    // so the server verifier and the config share one crypto backend.
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .expect("crypto provider installed by ensure_crypto_provider()");
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certs.server_key_der.clone()));
-    let builder = rustls::ServerConfig::builder();
+    let builder = rustls::ServerConfig::builder_with_provider(std::sync::Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions");
     let builder = if require_client_cert {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certs.ca_cert_der.clone()).expect("CA DER");
-        let verifier = rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
-            .build()
-            .expect("client cert verifier");
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            std::sync::Arc::new(roots),
+            std::sync::Arc::clone(&provider),
+        )
+        .build()
+        .expect("client cert verifier");
         builder.with_client_cert_verifier(verifier)
     } else {
         builder.with_no_client_auth()
