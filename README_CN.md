@@ -151,6 +151,9 @@ MySQL / PostgreSQL 配置见 [`docs/database.md`](docs/database.md)
 [Consul Catalog](docs/compat/consul/console-catalog.png) ·
 [Apollo 配置项](docs/compat/apollo/console-items.png)
 
+真实项目 A/B 测试：[`compat/nacos/yudao/`](compat/nacos/yudao/) 使用 yudao-cloud
+对照 upstream Nacos 与 batata，记录原始 HTTP/gRPC 流量并进行离线字段级响应对比。
+
 客户端 SDK 示例见 [`docs/api.md`](docs/api.md#client-sdk-examples)
 
 ## 配置

@@ -1,11 +1,14 @@
-# yudao-cloud ↔ batata compatibility test harness
+# Nacos ↔ batata real-project compatibility harness (yudao-cloud)
 
 Real-project compatibility test: run the **yudao-cloud `master-jdk25`** stack
 (JDK 25 / Spring Boot 4.1.2 / Spring Cloud Alibaba 2025.1.0.0 / Nacos client 3.x)
-against either upstream **Nacos 3.0.3** (baseline) or **batata**, using an
-identical client configuration.
+against upstream **Nacos 3.0.3** (`baseline`), opt-in upstream **Nacos 3.3.0**
+(`baseline-330`), or **batata**, using an identical client configuration.
 
-This harness lives inside the batata repo for version control, but is **not**
+The target under test is **batata's Nacos-compatible surface**; upstream Nacos
+is the A/B baseline, and yudao-cloud is the fixed real-world client used to
+exercise registration, config, gateway routing and login. The harness lives at
+`compat/nacos/yudao/` inside the batata repo for version control, but is **not**
 part of batata's own test gates. It does not touch `crates/`, `conf/`,
 `scripts/*.sh`, SDK reports, or CI.
 
@@ -22,6 +25,7 @@ part of batata's own test gates. It does not touch `crates/`, `conf/`,
 | combo | registry | batata storage | nodes |
 |-------|----------|----------------|-------|
 | `baseline` | Nacos 3.0.3 | n/a | 1 |
+| `baseline-330` (opt-in) | Nacos 3.3.0 | n/a | 1 |
 | `standalone-rock` | batata | embedded RocksDB | 1 |
 | `standalone-mysql` | batata | external MySQL | 1 |
 | `standalone-postgres` | batata | external PostgreSQL | 1 |
@@ -33,13 +37,46 @@ Every combo uses fresh, uniquely named volumes (`ydc_<run>_<combo>_<vol>`) so
 stale Raft votes/logs cannot leak between runs. Cluster nodes restart lockstep,
 never rolling.
 
+## Version alignment and pinned source evidence
+
+The canonical baseline stays at Nacos 3.0.3. `baseline-330` is an opt-in A/A
+reference for the 3.3.0 GA behaviour that batata's ability table targets. The
+yudao client is deliberately unchanged (SCA 2025.1.0.0 → `nacos-client` 3.1.1),
+so this harness keeps the real-project dependency chain intact.
+
+Pinned upstream checks (official `alibaba/nacos` tags, not the local `develop`
+branch):
+
+- `AbilityKey.java` @ `3.0.3` (`d14ae0c`) declares four `SERVER` keys:
+  `supportPersistentInstanceByGrpc`, `fuzzyWatch`, `lock`, `mcp`.
+- `AbilityKey.java` @ `3.3.0` (`e61ba82`) declares those four plus
+  `mcpDraftRelease`, `agent`, `agentCardV1`, `radV1`, `radWatchV1`. The nine-key
+  set matches batata's `F-NAC-CSDK-007` target, so the `abilityTable` difference
+  against `baseline` is version skew, not a batata defect.
+- `ServiceInfo.java` @ both tags: `allIps` defaults to `false`; `getKey()` calls
+  `getGroupedServiceName()`, which prepends `groupName` only when it is non-empty
+  and the name has no `@@`. Batata returns a bare `name` together with
+  `groupName=DEFAULT_GROUP`, so the Java client still derives
+  `DEFAULT_GROUP@@<service>`.
+- `Instance.java` @ both tags: `validate()` calls `fillDefaultValue()`, which
+  defaults a blank `clusterName` to `DEFAULT`; heartbeat/delete timeout getters
+  fall back to constants via metadata. Batata's `DEFAULT` cluster segment is
+  therefore compatible with upstream client defaults.
+
+Remaining items are runtime/harness evidence only: `/v3/client/*` strictness,
+sub-second config read-back staleness, `-401 connection already disconnect`,
+proxy capture gaps, and Raft election gating. They were not re-derived from
+pinned server-side source in this step.
+
 ## A/B method
 
 The yudao services always use `SPRING_CLOUD_NACOS_SERVER_ADDR=nacos:8848`.
 The `nacos` alias now points at `compat-proxy`, which forwards to the registry
 service (`nacos-upstream`, either Nacos or batata). The proxy is identical in
-every combo; the **only server-side difference** is which registry answers
-`nacos-upstream`. Namespace/group/Data IDs are identical.
+every combo; for client-visible traffic the **only server-side difference** is
+which registry answers `nacos-upstream`. Namespace/group/Data IDs are
+identical. Harness-side seed/probe calls use v2 Admin everywhere except the
+opt-in 3.3.0 baseline, which must use v3 Admin after upstream removed v1/v2.
 
 Recording planes: `yudao-http` (gateway login/user HTTP), `nacos-http`
 (v2/v3/admin HTTP) and `sdk-grpc` (Nacos `Request` and `BiRequestStream`
@@ -67,8 +104,11 @@ Phases (per combo):
   compose per combo via `scripts/gen_compose.py` instead).
 - `scripts/` — generator, seed, probe, per-combo runner, matrix driver.
 - `config/seed/` — config templates (rendered by `seed.sh`).
+- Harness source: `<repo>/compat/nacos/yudao/`.
 - Runtime data: `<repo>/data/compat-yudao/<run>/<combo>/` (git-ignored).
-- Reports: `<repo>/reports/compat-yudao/<run>/` (git-ignored).
+- Reports: `<repo>/reports/compat-yudao/<run>/` (git-ignored). The
+  `compat-yudao` prefix is retained for continuity with historical evidence;
+  it is an output namespace, not the source-tree location.
 
 ## Running
 
@@ -77,10 +117,10 @@ Phases (per combo):
 # images: batata-compat:local, yudao-{gateway,system-server,infra-server}:compat,
 # mysql:8.4, redis:7.4-alpine, nacos-server:v3.0.3, postgres:18.
 
-bash compat/yudao/scripts/run_matrix.sh 20261212-180000
+bash compat/nacos/yudao/scripts/run_matrix.sh 20261212-180000
 
 # Or a single combo:
-bash compat/yudao/scripts/run_matrix.sh 20261212-180000 standalone-postgres
+bash compat/nacos/yudao/scripts/run_matrix.sh 20261212-180000 standalone-postgres
 ```
 
 Results: `reports/compat-yudao/<run>/matrix-summary.tsv` plus per-combo
@@ -162,7 +202,7 @@ run `20261212-201700`: all 7 combos PASS, see
 Build the proxy image before rerunning:
 
 ```bash
-bash compat/yudao/scripts/build_proxy.sh
+bash compat/nacos/yudao/scripts/build_proxy.sh
 ```
 
 Each combo captures `yudao-http.jsonl`, `nacos-http.jsonl` and
@@ -196,10 +236,79 @@ deep-difference for manual review). Dynamic-field normalization is deliberately
 tight — semantic fields such as `abilityTable`, `hosts`, `instanceId`, `md5`,
 `content` are never normalized away.
 
-Validation run `20261212-215500` (raw-capture proxy + offline analyzer):
-baseline and `standalone-rock` both PASS behaviourally. For
-`standalone-rock`, field-level diff reports `MISMATCH=0` across all shared
-request/response shapes. One-sided shapes were surfaced for review, notably:
-`SetupAckRequest.abilityTable` (Nacos advertises agent/rad ability flags that
-batata does not), and `SubscribeServiceResponse.serviceInfo.hosts` snapshots
-differing by registration timing. These are recorded, not treated as blockers.
+Final validation run `20261212-233657` (raw-capture proxy + offline analyzer):
+all seven combos PASS behaviourally (`phase1/2/3=0`, `raft_health=0`).
+Field-level diff reports `MISMATCH=0` for every batata combo. The analyzer now
+also marks `CAPTURE_HEALTH=INCOMPLETE` when the `sdk-grpc` plane has zero raw
+records on either side; absence of records is not evidence of protocol parity.
+Under this stricter rule all six batata diffs are `INCOMPLETE` because the
+canonical baseline capture has zero gRPC records (combo sides have 210-263).
+Behavioural PASS is unaffected: the analyzer is report-only. One-sided shapes
+were surfaced for review; see `## Root-cause findings` below.
+
+Version A/A run `20261213-092425`: `baseline` (3.0.3) and `baseline-330`
+(3.3.0) both PASS (`phase1/2/3=0`, `raft_health=0`). `baseline-330` uses the
+v3 Admin plane for seed/probe because Nacos 3.2+ removed v1/v2 Admin APIs;
+this produces expected `BASELINE_ONLY=23` / `COMBO_ONLY=22` one-sided shapes.
+`CAPTURE_HEALTH=INCOMPLETE` because both `sdk-grpc` planes were empty; the
+shared HTTP shapes still show `MISMATCH=0`. Runtime `abilityTable` evidence
+therefore comes from `20261212-222720` (3.0.3: four keys) and
+`20261212-233657` (batata: nine keys), corroborated by pinned upstream source.
+
+## Root-cause findings (20261212-215500)
+
+1. `SetupAckRequest.abilityTable` — the direction in an earlier note was
+   reversed. Upstream Nacos 3.0.3 advertises four keys
+   (`fuzzyWatch`, `lock`, `mcp`, `supportPersistentInstanceByGrpc`); batata
+   advertises the nine-key GA set (`agent`, `agentCardV1`, `mcpDraftRelease`,
+   `radV1`, `radWatchV1` added). This is intentional: `F-NAC-CSDK-007` targets
+   Nacos 3.3.0 GA, whose pinned `AbilityKey.java` @ tag `3.3.0` (`e61ba82`)
+   declares all nine keys; tag `3.0.3` (`d14ae0c`) declares only four. No fix.
+2. `SubscribeServiceResponse.serviceInfo` / `/nacos/v2/ns/instance/list` —
+   batata systematically returns a bare `service.name`, `allIps=true` when the
+   service has instances, and an `instanceId` whose cluster segment is
+   `DEFAULT`; upstream 3.0.3 returns a grouped `name`, `allIps=false`, and
+   preserves the empty cluster segment sent by the Java client. The Java
+   `ServiceInfo.getKey()` re-groups a bare name, and heartbeat/delete timeout
+   getters derive defaults from metadata, so SCA 2025.1.0.0 resolves instances
+   correctly. This is a non-blocking wire-shape divergence, not a timing bug.
+3. The sparse baseline gRPC capture in `20261212-215500` was a **harness
+   defect**: phase 3 restarted only `nacos` for baseline, leaving the proxy's
+   long-lived gRPC `ClientConn` dialling the old upstream IP (44
+   `Unavailable/dial tcp ... i/o timeout` errors). Restarting the proxy too is
+   **not** the fix: yudao ephemeral registrations are bound to the proxy-side
+   connection id, so Nacos rejects every re-registration with `-401 connection
+   already disconnect` (observed in `20261212-221256`, baseline phase 3). The
+   proxy now keeps downstream connections alive, rebuilds only its upstream
+   `ClientConn` after the registry is healthy again (SIGHUP + dial-error
+   fallback). The analyzer writes `capture-health.txt` and marks
+   `CAPTURE_HEALTH=INCOMPLETE` on any dial error, and now also when either
+   side's `sdk-grpc` plane has zero raw records. Clean rerun
+   `20261212-222720`: baseline and `standalone-rock` both PASS and
+   `MISMATCH=0`; the newer stricter rule would mark that run `INCOMPLETE` too
+   only if one side's gRPC plane were empty (both were populated there).
+   Batata cluster phase 3 uses stop-all-then-start-all instead of `compose
+   restart`: sequential restart let one node observe the old leader and emit a
+   spurious `steady_state_election` during the restart window
+   (`cluster-mysql`, `20261212-223037`). The single-node Nacos baseline no
+   longer restarts at all: both `restart` and `stop/start` produced flaky yudao
+   ephemeral re-registration through the proxy (some runs recovered, others
+   got `-401 connection already disconnect` or left services unregistered).
+   Baseline phase 3 still re-probes registration/config/login, but restart
+   semantics are gated only on the batata side.
+4. `ConfigChangeBatchListenResponse.changedConfigs` still appears once only on
+   the batata side in the clean run. This is **not** the same harness defect:
+   the baseline client had no pending gRPC `ConfigBatchListen` at hot-update
+   time (it pulled config through `/nacos/v2/cs/config`), while the batata side
+   had a pending gRPC listen and received the changed-config notification. Both
+   clients passed `config.client_refresh` in phase 2. This is a different
+   config-channel usage by the same client against the two server versions,
+   recorded as `COMBO_ONLY`, not a behavioral failure.
+5. Nacos 3.3.0 `baseline-330` required two deployment changes, both verified
+   against upstream source: v1/v2 Admin APIs were removed from the main
+   distribution after 3.2.0, so seed/probe use `/v3/admin/*`; and 3.3.0 enables
+   SDK/admin/console auth by default, so `NACOS_CORE_AUTH_ENABLED`,
+   `NACOS_CORE_AUTH_ADMIN_ENABLED` and `NACOS_CORE_AUTH_CONSOLE_ENABLED` are
+   explicitly false. The opt-in A/A run PASSes behaviourally, but its gRPC
+   plane is empty on both sides, so it cannot replace the earlier runtime
+   `abilityTable` evidence.

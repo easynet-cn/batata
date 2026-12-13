@@ -164,6 +164,10 @@ Console evidence: [Nacos config](docs/compat/nacos/console-config.png) ·
 [Consul catalog](docs/compat/consul/console-catalog.png) ·
 [Apollo items](docs/compat/apollo/console-items.png)
 
+Real-project A/B harness: [`compat/nacos/yudao/`](compat/nacos/yudao/) runs
+yudao-cloud against upstream Nacos and batata with raw HTTP/gRPC capture and
+offline field-level response diffing.
+
 Client SDK examples: [`docs/api.md`](docs/api.md#client-sdk-examples)
 
 ## Configuration

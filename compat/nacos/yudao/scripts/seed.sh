@@ -10,6 +10,17 @@ MARKER="${2:-v1}"
 cd "$RUN_DIR"
 
 REGISTRY_URL="http://127.0.0.1:${REGISTRY_PORT:-18848}"
+# Nacos 3.2+ removed legacy v1/v2 Admin APIs from the main distribution.
+# baseline-330 therefore seeds through the v3 Admin plane; all other combos
+# keep the v2 path so the canonical A/B evidence is unchanged.
+REGISTRY_API="${REGISTRY_API:-admin-v2}"
+if [ "$REGISTRY_API" = "admin-v3" ]; then
+  CONFIG_PATH="/nacos/v3/admin/cs/config"
+  GROUP_KEY="groupName"
+else
+  CONFIG_PATH="/nacos/v2/cs/config"
+  GROUP_KEY="group"
+fi
 # bash 3.2 (macOS default) treats "${arr[@]}" on an empty array as unbound
 # under `set -u`; only build the auth flag list when a token is present.
 AUTH_FLAGS=()
@@ -31,9 +42,9 @@ for app in gateway-server system-server infra-server; do
   # proving the config travelled through the registry's config centre.
   content=$(printf 'compat:\n  marker: %s\n  owner: batata-compat\n' "$MARKER")
   code=$(auth_curl -s -o /tmp/seed_resp_"$$" -w '%{http_code}' --noproxy '*' \
-    -X POST "${REGISTRY_URL}/nacos/v2/cs/config" \
+    -X POST "${REGISTRY_URL}${CONFIG_PATH}" \
     --data-urlencode "dataId=${id}" \
-    --data-urlencode "group=${REGISTRY_GROUP:-DEFAULT_GROUP}" \
+    --data-urlencode "${GROUP_KEY}=${REGISTRY_GROUP:-DEFAULT_GROUP}" \
     --data-urlencode "namespaceId=${REGISTRY_NS:-public}" \
     --data-urlencode "content=${content}" \
     --data-urlencode "type=yaml" || echo 000)

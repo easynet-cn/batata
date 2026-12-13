@@ -2,8 +2,8 @@
 # Build the versioned compatibility recording proxy image.
 set -euo pipefail
 
-REPO=$(cd "$(dirname "$0")/../../.." && pwd)
-SRC="$REPO/compat/yudao/proxy"
+REPO=$(cd "$(dirname "$0")/../../../../" && pwd)
+SRC="$REPO/compat/nacos/yudao/proxy"
 CTX="$REPO/data/compat-yudao/proxy-build"
 IMAGE="${PROXY_IMAGE:-batata-compat-proxy:local}"
 

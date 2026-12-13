@@ -8,8 +8,8 @@ set -uo pipefail
 COMBO="${1:?combo}"
 RUN_ID="${2:-$(date +%Y%m%d-%H%M%S)}"
 
-REPO=$(cd "$(dirname "$0")/../../.." && pwd)
-ASSETS="$REPO/compat/yudao"
+REPO=$(cd "$(dirname "$0")/../../../../" && pwd)
+ASSETS="$REPO/compat/nacos/yudao"
 SCRIPTS="$ASSETS/scripts"
 RUN_ROOT="$REPO/data/compat-yudao/${RUN_ID}"
 RUN_DIR="${RUN_ROOT}/${COMBO}"
@@ -27,6 +27,7 @@ echo "report_dir=${REPORT_DIR}"
 # Unique host ports per combo so stale sockets never collide.
 case "$COMBO" in
   baseline)            GW=48080; REG=18848 ;;
+  baseline-330)        GW=48087; REG=18855 ;;
   standalone-rock)     GW=48081; REG=18849 ;;
   standalone-mysql)    GW=48082; REG=18850 ;;
   standalone-postgres) GW=48083; REG=18851 ;;
@@ -34,6 +35,33 @@ case "$COMBO" in
   cluster-mysql)       GW=48085; REG=18853 ;;
   cluster-postgres)    GW=48086; REG=18854 ;;
 esac
+
+# Nacos 3.2+ removed v1/v2 Admin APIs from the main distribution. Only the
+# opt-in 3.3.0 baseline uses the v3 Admin plane for harness seed/probe calls.
+REGISTRY_API=admin-v2
+[ "$COMBO" = "baseline-330" ] && REGISTRY_API=admin-v3
+export REGISTRY_API
+
+count_instances() {
+  local svc="$1" body path
+  if [ "$REGISTRY_API" = "admin-v3" ]; then
+    path="/nacos/v3/admin/ns/instance/list"
+  else
+    path="/nacos/v2/ns/instance/list"
+  fi
+  body=$(curl -s --noproxy '*' --max-time 4 -G \
+    "http://127.0.0.1:${REG}${path}" \
+    --data-urlencode "serviceName=${svc}" \
+    --data-urlencode "groupName=${REGISTRY_GROUP:-DEFAULT_GROUP}" \
+    --data-urlencode "namespaceId=${REGISTRY_NS:-public}" 2>/dev/null || true)
+  printf '%s' "$body" | python3 -c 'import sys,json
+try:
+ d=json.load(sys.stdin); data=d.get("data")
+ if isinstance(data, dict): print(len(data.get("hosts") or []))
+ elif isinstance(data, list): print(len(data))
+ else: print(0)
+except Exception: print(0)' 2>/dev/null || echo 0
+}
 
 cat > "$RUN_DIR/compose.env" <<EOF
 RUN_DIR=${RUN_DIR}
@@ -57,7 +85,12 @@ down
 echo "[1/5] starting registry only ..."
 # Start just the registry container(s) first so config can be seeded before apps boot.
 reg_services=$("${COMPOSE[@]}" config --services 2>/dev/null | grep -E '^(nacos|batata|batata-c1|batadb-|compat-proxy)' | tr '\n' ' ')
+# The proxy must stay alive across the restart: yudao's ephemeral registrations
+# are bound to the proxy-side connection id. Restarting it makes upstream Nacos
+# reject every re-registration with -401 "connection already disconnect".
+registry_only=$(printf '%s\n' "$reg_services" | tr ' ' '\n' | grep -v '^compat-proxy$' | tr '\n' ' ')
 echo "registry services: ${reg_services}"
+echo "restart target: ${registry_only}"
 "${COMPOSE[@]}" up -d $reg_services 2>>"$RUN_DIR/up-registry.log" || {
   echo "REGISTRY START FAILED"; tail -40 "$RUN_DIR/up-registry.log"; exit 1; }
 
@@ -94,12 +127,7 @@ echo "[4/5] waiting for all 3 services to register (max 120s) ..."
 for i in $(seq 1 40); do
   n=0
   for svc in gateway-server system-server infra-server; do
-    cnt=$(curl -s --noproxy '*' --max-time 4 \
-      "http://127.0.0.1:${REG}/nacos/v2/ns/instance/list?serviceName=${svc}&groupName=${REGISTRY_GROUP:-DEFAULT_GROUP}&namespaceId=${REGISTRY_NS:-public}" \
-      2>/dev/null | python3 -c 'import sys,json
-try:
- d=json.load(sys.stdin); print(len((d.get("data") or {}).get("hosts") or []))
-except Exception: print(0)' 2>/dev/null || echo 0)
+    cnt=$(count_instances "$svc")
     [ "${cnt:-0}" -gt 0 ] 2>/dev/null && n=$((n+1))
   done
   [ "$n" -ge 3 ] && { echo "all services registered after ${i}x3s"; break; }
@@ -107,7 +135,8 @@ except Exception: print(0)' 2>/dev/null || echo 0)
 done
 
 echo "[5/5] running probes ..."
-KIND=batata; [ "$COMBO" = "baseline" ] && KIND=baseline
+KIND=batata
+case "$COMBO" in baseline|baseline-*) KIND=baseline ;; esac
 GW_PORT=$GW REGISTRY_PORT=$REG "$SCRIPTS/probe.sh" "$RUN_DIR" 1 "$KIND" v1 \
   | tee "$REPORT_DIR/phase1.txt"; P1=${PIPESTATUS[0]}
 
@@ -118,16 +147,35 @@ GW_PORT=$GW REGISTRY_PORT=$REG "$SCRIPTS/probe.sh" "$RUN_DIR" 2 "$KIND" v1 \
 "${COMPOSE[@]}" logs --no-color > "$RUN_DIR/logs-before-restart.txt" 2>&1 || true
 
 echo "[phase3] restarting registry lockstep ..."
-if [ "$COMBO" = "baseline" ]; then
-  "${COMPOSE[@]}" restart nacos >/dev/null 2>&1 || true
+# Only registry nodes restart. The proxy stays alive and its gRPC resolver
+# refreshes quickly (proxy/main.go), so the client sees a new upstream stream
+# without losing its connection id. Restarting the proxy caused -401
+# "connection already disconnect" on every ephemeral re-registration.
+#
+# Batata cluster uses stop-all-then-start-all instead of `restart`: compose
+# restarts services sequentially, so a node that starts first can observe the
+# old leader and later record a spurious steady_state_election during the
+# restart window (observed in cluster-mysql of 20261212-223037). Upstream
+# Nacos baselines are single nodes; stop/start there made two of the three
+# yudao services fail to re-register (20261212-224126).
+if [[ "$COMBO" == baseline* ]]; then
+  # Upstream Nacos ephemeral re-registration through the recording proxy is not
+  # deterministic (two of three services can stay absent for >120s). It is an
+  # upstream/client behaviour, not a batata signal, so upstream baselines keep
+  # their live registration and are only re-probed.
+  echo "[phase3] ${COMBO}: skip registry restart (upstream-only reference)"
 else
-  # Cluster is restarted lockstop (all nodes together), never rolling.
-  "${COMPOSE[@]}" restart $reg_services >/dev/null 2>&1 || true
+  "${COMPOSE[@]}" stop $registry_only >/dev/null 2>&1 || true
+  sleep 5
+  "${COMPOSE[@]}" start $registry_only >/dev/null 2>&1 || true
+  sleep 15
+  # Re-seed if a fresh store was created and wait for readiness again.
+  "${COMPOSE[@]}" up -d --wait $registry_only >> "$RUN_DIR/wait-restart.log" 2>&1 || true
+  # Rebuild only the proxy's upstream gRPC ClientConn AFTER the registry is
+  # healthy again. Downstream client streams stay alive.
+  "${COMPOSE[@]}" exec -T compat-proxy sh -c 'kill -HUP 1' >/dev/null 2>&1 || true
+  sleep 3
 fi
-sleep 15
-
-# Re-seed if a fresh store was created and wait for readiness again.
-"${COMPOSE[@]}" up -d --wait $reg_services >> "$RUN_DIR/wait-restart.log" 2>&1 || true
 
 # Ephemeral instances are re-registered by the client SDK after it reconnects.
 # Wait for all three before phase 3; probing immediately produces a spurious
@@ -136,12 +184,7 @@ echo "[phase3] waiting for all 3 services to re-register (max 120s) ..."
 for i in $(seq 1 40); do
   n=0
   for svc in gateway-server system-server infra-server; do
-    cnt=$(curl -s --noproxy '*' --max-time 4 \
-      "http://127.0.0.1:${REG}/nacos/v2/ns/instance/list?serviceName=${svc}&groupName=${REGISTRY_GROUP:-DEFAULT_GROUP}&namespaceId=${REGISTRY_NS:-public}" \
-      2>/dev/null | python3 -c 'import sys,json
-try:
- d=json.load(sys.stdin); print(len((d.get("data") or {}).get("hosts") or []))
-except Exception: print(0)' 2>/dev/null || echo 0)
+    cnt=$(count_instances "$svc")
     [ "${cnt:-0}" -gt 0 ] 2>/dev/null && n=$((n+1))
   done
   [ "$n" -ge 3 ] && { echo "all services re-registered after ${i}x3s"; break; }

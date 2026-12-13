@@ -22,6 +22,13 @@ docs/compat/
     └── tests.md        # 388 T-IDs
 ```
 
+Executable A/B harnesses live outside this documentation tree under
+[`compat/`](../../compat/). Currently
+[`compat/nacos/yudao/`](../../compat/nacos/yudao/) runs yudao-cloud against
+upstream Nacos and batata with raw HTTP/gRPC capture and offline response
+diffing. `docs/compat/` remains the hand-maintained inventory/tracking source
+of truth.
+
 There is **no** `bugs.md`, `_index.md` or shell-based checker; the B-ID
 scheme below is reserved for future use, and ID validation is done by
 `scripts/compat_check.py`.

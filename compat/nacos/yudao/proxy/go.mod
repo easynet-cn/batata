@@ -1,4 +1,4 @@
-module github.com/easynet-cn/batata/compat/yudao/proxy
+module github.com/easynet-cn/batata/compat/nacos/yudao/proxy
 
 go 1.24
 

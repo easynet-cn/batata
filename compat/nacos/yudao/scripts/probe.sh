@@ -16,6 +16,17 @@ cd "$RUN_DIR"
 
 REGISTRY_URL="http://127.0.0.1:${REGISTRY_PORT:-18848}"
 GW_URL="http://127.0.0.1:${GW_PORT:-48080}"
+# Nacos 3.2+ removed legacy v2 Admin APIs; opt-in 3.3.0 baselines use v3 Admin.
+REGISTRY_API="${REGISTRY_API:-admin-v2}"
+if [ "$REGISTRY_API" = "admin-v3" ]; then
+  CONFIG_PATH="/nacos/v3/admin/cs/config"
+  GROUP_KEY="groupName"
+  INSTANCE_LIST_PATH="/nacos/v3/admin/ns/instance/list"
+else
+  CONFIG_PATH="/nacos/v2/cs/config"
+  GROUP_KEY="group"
+  INSTANCE_LIST_PATH="/nacos/v2/ns/instance/list"
+fi
 NS="${REGISTRY_NS:-public}"
 GROUP="${REGISTRY_GROUP:-DEFAULT_GROUP}"
 # yudao requires the tenant-id header on admin-api requests; the seeded admin
@@ -70,7 +81,7 @@ except Exception:
 # ---- registry-side assertions ------------------------------------------------
 # V2 naming list is identical on Nacos 3 and batata; grep for service names.
 reg_instances() {
-  http "${REGISTRY_URL}/nacos/v2/ns/instance/list" \
+  http "${REGISTRY_URL}${INSTANCE_LIST_PATH}" \
     --get --data-urlencode "serviceName=$1" \
     --data-urlencode "groupName=${GROUP}" \
     --data-urlencode "namespaceId=${NS}"
@@ -79,15 +90,17 @@ reg_instances() {
 if [ "$PHASE" = "1" ] || [ "$PHASE" = "3" ]; then
   for svc in gateway-server system-server infra-server; do
     body=$(reg_instances "$svc")
-    hosts=$(printf '%s' "$body" | grep -o '"ip"' | wc -l | tr -d ' ')
-    # Metadata carries spring.cloud.nacos.discovery metadata; count any host.
-    if printf '%s' "$body" | grep -q '"hosts"'; then
-      n=$(printf '%s' "$body" | python3 -c 'import sys,json
+    # v2/v3-client list wraps hosts under data.hosts; v3 Admin uses a bare
+    # data array. Count either shape, then fall back to the raw "ip" count.
+    n=$(printf '%s' "$body" | python3 -c 'import sys,json
 try:
- d=json.load(sys.stdin); print(len((d.get("data") or {}).get("hosts") or []))
+ d=json.load(sys.stdin); data=d.get("data")
+ if isinstance(data, dict): print(len(data.get("hosts") or []))
+ elif isinstance(data, list): print(len(data))
+ else: print(0)
 except Exception: print(0)' 2>/dev/null || echo 0)
-    else
-      n="$hosts"
+    if [ "${n:-0}" -eq 0 ] 2>/dev/null; then
+      n=$(printf '%s' "$body" | grep -o '"ip"' | wc -l | tr -d ' ')
     fi
     if [ "${n:-0}" -gt 0 ] 2>/dev/null; then
       record "registration.${svc}" 1 "hosts=${n}"
@@ -158,9 +171,9 @@ if [ "$PHASE" = "2" ]; then
   # the app-side refresh is asserted via /actuator/refresh + env when available.
   new_marker="${MARKER}-hot"
   content=$(printf 'compat:\n  marker: %s\n  owner: batata-compat\n' "$new_marker")
-  upd=$(http -X POST "${REGISTRY_URL}/nacos/v2/cs/config" \
+  upd=$(http -X POST "${REGISTRY_URL}${CONFIG_PATH}" \
     --data-urlencode "dataId=gateway-server-dev.yaml" \
-    --data-urlencode "group=${GROUP}" \
+    --data-urlencode "${GROUP_KEY}=${GROUP}" \
     --data-urlencode "namespaceId=${NS}" \
     --data-urlencode "content=${content}" \
     --data-urlencode "type=yaml" || true)
@@ -168,9 +181,9 @@ if [ "$PHASE" = "2" ]; then
   # poll the registry before declaring a hot-update failure.
   served=0
   for i in $(seq 1 30); do
-    got=$(http "${REGISTRY_URL}/nacos/v2/cs/config" \
+    got=$(http "${REGISTRY_URL}${CONFIG_PATH}" \
       --get --data-urlencode "dataId=gateway-server-dev.yaml" \
-      --data-urlencode "group=${GROUP}" \
+      --data-urlencode "${GROUP_KEY}=${GROUP}" \
       --data-urlencode "namespaceId=${NS}" || true)
     if printf '%s' "$got" | grep -q "$new_marker"; then
       served=1

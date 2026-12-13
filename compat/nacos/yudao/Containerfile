@@ -1,4 +1,4 @@
-# Batata — container image for compat/yudao testing
+# Batata — container image for compat/nacos/yudao testing
 #
 # Multi-stage: compile with the full Rust toolchain, then ship a slim runtime
 # image containing only the binary and conf/.

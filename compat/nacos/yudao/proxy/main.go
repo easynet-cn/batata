@@ -27,13 +27,17 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/resolver/dns"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -197,8 +201,35 @@ func startHTTPProxy(addr, upstream, plane string, c *capture) error {
 
 type grpcProxy struct {
 	capture     *capture
+	mu          sync.RWMutex
 	conn        *grpc.ClientConn
+	target      string
 	payloadDesc protoreflect.MessageDescriptor
+}
+
+func (p *grpcProxy) getConn() *grpc.ClientConn {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.conn
+}
+
+// resetConn replaces the upstream ClientConn so the next RPC/bidi stream
+// resolves the registry address from scratch. Downstream client connections
+// are untouched; only the proxy-to-registry leg is rebuilt.
+func (p *grpcProxy) resetConn() {
+	conn, err := grpc.NewClient(p.target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		log.Printf("reset upstream grpc conn failed: %v", err)
+		return
+	}
+	p.mu.Lock()
+	old := p.conn
+	p.conn = conn
+	p.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	log.Printf("upstream grpc conn reset -> %s", p.target)
 }
 
 type requestService interface {
@@ -233,10 +264,27 @@ func (p *grpcProxy) newPayload() *dynamicpb.Message {
 	return dynamicpb.NewMessage(p.payloadDesc)
 }
 
+func isUpstreamDialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unavailable") || strings.Contains(msg, "i/o timeout") ||
+		strings.Contains(msg, "dial tcp")
+}
+
 func (p *grpcProxy) Request(ctx context.Context, in *dynamicpb.Message) (*dynamicpb.Message, error) {
 	p.record("C2S", "/Request/request", in)
 	out := p.newPayload()
-	if err := p.conn.Invoke(ctx, "/Request/request", in, out); err != nil {
+	err := p.getConn().Invoke(ctx, "/Request/request", in, out)
+	if isUpstreamDialError(err) {
+		p.resetConn()
+		retryCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		out = p.newPayload()
+		err = p.getConn().Invoke(retryCtx, "/Request/request", in, out)
+	}
+	if err != nil {
 		p.capture.write("sdk-grpc", map[string]any{
 			"plane": "SDK_GRPC", "direction": "ERROR", "method": "/Request/request",
 			"error": err.Error(),
@@ -249,7 +297,7 @@ func (p *grpcProxy) Request(ctx context.Context, in *dynamicpb.Message) (*dynami
 
 func (p *grpcProxy) RequestBiStream(stream grpc.ServerStream) error {
 	ctx := stream.Context()
-	upstream, err := p.conn.NewStream(ctx,
+	upstream, err := p.getConn().NewStream(ctx,
 		&grpc.StreamDesc{ServerStreams: true, ClientStreams: true},
 		"/BiRequestStream/requestBiStream")
 	if err != nil {
@@ -286,6 +334,9 @@ func (p *grpcProxy) RequestBiStream(stream grpc.ServerStream) error {
 				return
 			}
 			if err != nil {
+				if isUpstreamDialError(err) {
+					p.resetConn()
+				}
 				errCh <- err
 				return
 			}
@@ -357,18 +408,39 @@ func main() {
 		gatewayHTTP = "gateway:48080"
 	}
 
+	// Registry containers get a new address on restart. The default DNS
+	// refresh minimum is too slow for a lockstep restart and leaves the proxy
+	// dialling a stale pod IP; 2s keeps A/B captures complete without changing
+	// client-visible traffic.
+	dns.SetMinResolutionInterval(2 * time.Second)
+	dns.SetResolvingTimeout(2 * time.Second)
+
 	conn, err := grpc.NewClient(registryGRPC, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		log.Fatalf("create upstream grpc conn: %v", err)
 	}
-	defer conn.Close()
 
 	fd := nacosFileDescriptor()
 	p := &grpcProxy{
 		capture:     c,
 		conn:        conn,
+		target:      registryGRPC,
 		payloadDesc: fd.Messages().ByName("Payload"),
 	}
+
+	// The runner sends SIGHUP after a lockstep registry restart. Keep the
+	// downstream connections alive but rebuild only the upstream gRPC conn.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGHUP)
+	go func() {
+		for range sigCh {
+			p.resetConn()
+		}
+	}()
+	defer func() {
+		signal.Stop(sigCh)
+		_ = p.getConn().Close()
+	}()
 
 	grpcServer := grpc.NewServer()
 	grpcServer.RegisterService(&grpc.ServiceDesc{

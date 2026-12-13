@@ -3,10 +3,12 @@
 # deployment combos. Each combo runs in isolation with fresh volumes.
 #
 # Usage: run_matrix.sh [run_id] [combo ...]
-#   With no combo list, runs all seven (baseline + 6 combos) in order.
+#   With no combo list, runs the canonical seven (baseline + 6 combos).
+#   Additional opt-in baselines (for example baseline-330) may be passed
+#   explicitly; they are not part of the default gate.
 set -uo pipefail
-BASE=$(cd "$(dirname "$0")/../../.." && pwd)   # repo root
-SCRIPTS="$BASE/compat/yudao/scripts"
+BASE=$(cd "$(dirname "$0")/../../../../" && pwd)   # repo root
+SCRIPTS="$BASE/compat/nacos/yudao/scripts"
 RUN_ID="${1:-$(date +%Y%m%d-%H%M%S)}"
 shift 2>/dev/null || true
 

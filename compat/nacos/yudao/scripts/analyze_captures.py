@@ -18,6 +18,7 @@ Writes (all under <report_run_dir>/<combo>):
     response-diff.tsv          field-level verdicts
     response-diff.jsonl        full decoded left/right payloads
     response-diff-summary.txt  verdict counts
+    capture-health.txt         proxy ERROR counts (dial timeout vs cancellation)
 
 Report-only: it never changes COMBO_RESULT.
 """
@@ -372,20 +373,70 @@ def load_raw(path: Path) -> list[dict[str, Any]]:
     return out
 
 
+def classify_proxy_error(message: str) -> str:
+    low = message.lower()
+    if "dial tcp" in low or "i/o timeout" in low or "unavailable" in low:
+        return "dial_timeout"
+    if "canceled" in low or "cancelled" in low:
+        return "canceled"
+    return "other"
+
+
+def capture_error_stats(records: list[dict[str, Any]]) -> dict[str, int]:
+    """Count proxy ERROR records so an incomplete capture is never misread."""
+    stats = {"dial_timeout": 0, "canceled": 0, "other": 0}
+    for rec in records:
+        if rec.get("direction") == "ERROR":
+            stats[classify_proxy_error(str(rec.get("error", "")))] += 1
+    return stats
+
+
 def analyze(run_dir: Path, combo: str) -> dict[str, int]:
     base_caps = run_dir / "baseline" / "captures"
     combo_caps = run_dir / combo / "captures"
     out_dir = run_dir / combo
 
     per_plane: dict[str, dict[str, Any]] = {}
+    health_lines: list[str] = ["plane\tbaseline_dial_timeout\tbaseline_canceled\tbaseline_other\tcombo_dial_timeout\tcombo_canceled\tcombo_other"]
+    total_dial_timeout = 0
+    grpc_counts: dict[str, int] = {}
     for plane in PLANES:
-        base_decoded = [decode_record(r) for r in load_raw(base_caps / f"{plane}.jsonl")]
-        combo_decoded = [decode_record(r) for r in load_raw(combo_caps / f"{plane}.jsonl")]
+        base_raw = load_raw(base_caps / f"{plane}.jsonl")
+        combo_raw = load_raw(combo_caps / f"{plane}.jsonl")
+        if plane == "sdk-grpc":
+            grpc_counts = {"baseline": len(base_raw), "combo": len(combo_raw)}
+        base_decoded = [decode_record(r) for r in base_raw]
+        combo_decoded = [decode_record(r) for r in combo_raw]
         write_jsonl(out_dir / "decoded" / f"{plane}.jsonl", combo_decoded)
         per_plane[plane] = {
             "base": pair_records(base_decoded),
             "combo": pair_records(combo_decoded),
         }
+        b_err, c_err = capture_error_stats(base_raw), capture_error_stats(combo_raw)
+        total_dial_timeout += b_err["dial_timeout"] + c_err["dial_timeout"]
+        health_lines.append("\t".join([
+            plane,
+            str(b_err["dial_timeout"]), str(b_err["canceled"]), str(b_err["other"]),
+            str(c_err["dial_timeout"]), str(c_err["canceled"]), str(c_err["other"]),
+        ]))
+
+    grpc_empty = grpc_counts.get("baseline", 0) == 0 or grpc_counts.get("combo", 0) == 0
+    verdict_health = "INCOMPLETE" if total_dial_timeout or grpc_empty else "OK"
+    health_lines.append(f"CAPTURE_HEALTH={verdict_health}")
+    health_lines.append(f"sdk-grpc-raw-records\tbaseline={grpc_counts.get('baseline', 0)}\tcombo={grpc_counts.get('combo', 0)}")
+    health_lines.append(
+        "# dial_timeout means the proxy lost its upstream connection and that"
+    )
+    health_lines.append(
+        "# plane's A/B shapes are incomplete; cancellations during shutdown are expected."
+    )
+    health_lines.append(
+        "# An empty sdk-grpc plane is also INCOMPLETE: absence of records is not evidence"
+    )
+    health_lines.append(
+        "# of protocol parity. Field verdicts remain report-only either way."
+    )
+    (out_dir / "capture-health.txt").write_text("\n".join(health_lines) + "\n")
 
     counts = {"RAW_EQUAL": 0, "SEMANTIC_EQUAL": 0, "MISMATCH": 0,
               "BASELINE_ONLY": 0, "COMBO_ONLY": 0}
@@ -455,7 +506,8 @@ def analyze(run_dir: Path, combo: str) -> dict[str, int]:
                                    for c in columns) + "\n")
     write_jsonl(out_dir / "response-diff.jsonl", full)
     (out_dir / "response-diff-summary.txt").write_text(
-        f"combo={combo}\n" + "\n".join(f"{k}={v}" for k, v in counts.items()) + "\n"
+        f"combo={combo}\nCAPTURE_HEALTH={verdict_health}\n"
+        + "\n".join(f"{k}={v}" for k, v in counts.items()) + "\n"
     )
     return counts
 
