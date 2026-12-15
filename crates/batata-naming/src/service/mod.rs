@@ -807,7 +807,9 @@ mod tests {
         assert_eq!(service.name, "test-service");
         assert_eq!(service.group_name, "DEFAULT_GROUP");
         assert_eq!(service.hosts.len(), 2);
-        assert!(service.all_ips);
+        // Upstream 3.3.1 leaves allIps=false even with instances present;
+        // true would bypass the SDK's validate() empty-push protection.
+        assert!(!service.all_ips);
 
         let healthy_service =
             naming.get_service("public", "DEFAULT_GROUP", "test-service", "", true);

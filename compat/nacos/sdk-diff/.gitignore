@@ -1,0 +1,2 @@
+# Maven build output for the scenario driver (jar is rebuilt by build_images.sh)
+scenarios/target/

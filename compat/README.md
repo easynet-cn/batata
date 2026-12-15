@@ -12,7 +12,8 @@ tracking metrics.
 compat/
 ├── README.md          # This file: harness index and conventions
 └── nacos/
-    └── yudao/         # Nacos compatibility via the yudao-cloud client stack
+    ├── yudao/         # Nacos compatibility via the yudao-cloud client stack
+    └── sdk-diff/      # Nacos SDK A/B wire diff vs upstream (advisory)
 ```
 
 ## Conventions
@@ -36,3 +37,8 @@ compat/
   combos, with raw HTTP/gRPC capture and offline field-level response diffing.
   See its [README](nacos/yudao/README.md) for scope, PASS definition and
   recorded findings.
+- [`compat/nacos/sdk-diff/`](nacos/sdk-diff/) — runs a fixed set of curated
+  scenarios through the official Nacos Java SDK against upstream Nacos 3.3.x
+  and batata, with a recording proxy and offline field-level wire diff.
+  Advisory/report-only (not a CI gate). See its
+  [README](nacos/sdk-diff/README.md) for the A/B method and recorded findings.

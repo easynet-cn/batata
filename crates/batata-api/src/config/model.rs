@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::{
     grpc::Payload,
     model::CONFIG_MODULE,
-    remote::model::{Request, RequestTrait, Response, ResponseTrait, ServerRequest},
+    remote::model::{Request, RequestTrait, Response, ResponseCode, ResponseTrait, ServerRequest},
 };
 
 fn serialize_config_module<S>(_: &str, serializer: S) -> Result<S::Ok, S::Error>
@@ -649,7 +649,10 @@ pub struct ConfigQueryResponse {
     pub md5: String,
     /// The `last_modified` field.
     pub last_modified: i64,
-    /// The `is_beta` field.
+    /// The beta flag. Upstream Jackson derives the wire name `beta` from
+    /// `isBeta()` / `setBeta()`; accept `isBeta` on input for older peers but
+    /// always emit `beta` to match upstream 3.3.1.
+    #[serde(rename = "beta", alias = "isBeta")]
     pub is_beta: bool,
     /// The `tag` field.
     pub tag: Option<String>,
@@ -669,6 +672,24 @@ impl ConfigQueryResponse {
     pub fn new() -> Self {
         Self {
             response: Response::new(),
+            ..Default::default()
+        }
+    }
+
+    /// Builds a fail response with all base fields set consistently.
+    ///
+    /// Upstream `Response.isSuccess()` is computed as `resultCode == 200`, so a
+    /// fail response must carry `resultCode=500` together with `success=false`.
+    /// Centralizing this prevents individual handlers from forgetting one half.
+    pub fn fail(error_code: i32, message: impl Into<String>) -> Self {
+        Self {
+            response: Response {
+                result_code: ResponseCode::Fail.code(),
+                error_code,
+                success: false,
+                message: message.into(),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -944,6 +965,61 @@ mod tests {
     #[test]
     fn test_config_query_response_not_modified_constant() {
         assert_eq!(ConfigQueryResponse::CONFIG_NOT_MODIFIED, 304);
+    }
+
+    #[test]
+    fn config_query_fail_response_wire_contract() {
+        // Upstream 3.3.1: Response.isSuccess() is computed from resultCode,
+        // so every fail response must carry resultCode=500 + success=false.
+        // A missing config uses errorCode=300 with the exact upstream message.
+        let response = ConfigQueryResponse::fail(
+            ConfigQueryResponse::CONFIG_NOT_FOUND,
+            "config data not exist",
+        );
+        let wire = serde_json::to_value(&response).unwrap();
+
+        assert_eq!(wire["resultCode"], serde_json::json!(500));
+        assert_eq!(wire["errorCode"], serde_json::json!(300));
+        assert_eq!(wire["success"], serde_json::json!(false));
+        assert_eq!(wire["message"], serde_json::json!("config data not exist"));
+
+        // The gRPC payload body the handler actually emits must carry the
+        // same success=false semantics on the wire.
+        let payload = response.build_payload();
+        let body = payload.body.expect("response body");
+        let decoded_wire: serde_json::Value =
+            serde_json::from_slice(&body.value).expect("response body is JSON");
+        assert_eq!(decoded_wire["success"], serde_json::json!(false));
+        assert_eq!(decoded_wire["resultCode"], serde_json::json!(500));
+    }
+
+    #[test]
+    fn config_query_new_response_is_success() {
+        // Success path: a plain response stays successful (regression guard).
+        let response = ConfigQueryResponse::new();
+        let wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(wire["resultCode"], serde_json::json!(200));
+        assert_eq!(wire["success"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn config_query_response_beta_wire_name() {
+        let mut response = ConfigQueryResponse::new();
+        response.is_beta = true;
+        let wire = serde_json::to_value(&response).unwrap();
+
+        // Upstream emits `beta`, never `isBeta`.
+        assert_eq!(wire["beta"], serde_json::json!(true));
+        assert!(wire.get("isBeta").is_none());
+
+        // Input accepts both the upstream name and the legacy peer name.
+        // Build from serialized wire so every required field is present.
+        let upstream_wire = serde_json::to_string(&response).unwrap();
+        let legacy_wire = upstream_wire.replace("\"beta\"", "\"isBeta\"");
+        let from_upstream: ConfigQueryResponse = serde_json::from_str(&upstream_wire).unwrap();
+        let from_legacy: ConfigQueryResponse = serde_json::from_str(&legacy_wire).unwrap();
+        assert!(from_upstream.is_beta);
+        assert!(from_legacy.is_beta);
     }
 
     #[test]

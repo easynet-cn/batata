@@ -157,7 +157,9 @@ fn test_get_service_info() {
     assert_eq!(service.name, "test-service");
     assert_eq!(service.group_name, "DEFAULT_GROUP");
     assert_eq!(service.hosts.len(), 1); // Only healthy
-    assert!(service.all_ips); // Has instances (even unhealthy)
+    // Upstream leaves allIps=false with instances present; true bypasses
+    // the SDK's validate() empty-push protection.
+    assert!(!service.all_ips);
 }
 
 #[test]

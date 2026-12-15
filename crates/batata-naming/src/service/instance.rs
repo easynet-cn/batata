@@ -366,16 +366,14 @@ impl NamingService {
             .unwrap_or_default();
 
         // Snapshot Arc pointers to minimize outer DashMap shard lock hold time.
-        let (snapshot, has_any_instances) = match self.services.get(&service_key) {
-            Some(all_instances) => {
-                let has_any = !all_instances.is_empty();
-                let snap: Vec<Arc<Instance>> = all_instances
-                    .iter()
-                    .map(|e| Arc::clone(e.value()))
-                    .collect();
-                (snap, has_any)
-            }
-            None => (Vec::new(), false),
+        // Upstream 3.3.1 never sets ServiceInfo.allIps=true in production code;
+        // a true value would bypass the SDK's validate()/empty-push protection.
+        let snapshot: Vec<Arc<Instance>> = match self.services.get(&service_key) {
+            Some(all_instances) => all_instances
+                .iter()
+                .map(|e| Arc::clone(e.value()))
+                .collect(),
+            None => Vec::new(),
         };
         // --- outer shard lock released here ---
 
@@ -437,7 +435,7 @@ impl NamingService {
             hosts: instances,
             last_ref_time: now,
             checksum: String::new(),
-            all_ips: has_any_instances,
+            all_ips: false,
             reach_protection_threshold: protection_triggered,
             metadata: service_meta_map,
             protect_threshold: protect_threshold as f32,
@@ -487,8 +485,6 @@ impl NamingService {
             }
         }
 
-        let has_any = total > 0;
-
         let healthy_ratio = if total > 0 {
             healthy_count as f64 / total as f64
         } else {
@@ -530,7 +526,7 @@ impl NamingService {
             hosts: instances,
             last_ref_time: now,
             checksum: String::new(),
-            all_ips: has_any,
+            all_ips: false,
             reach_protection_threshold: protection_triggered,
             metadata: service_meta_map,
             protect_threshold: protect_threshold as f32,

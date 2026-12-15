@@ -398,11 +398,11 @@ impl PayloadHandler for ConfigQueryHandler {
                 Ok(finalize_config_query_response(response, &local_md5).build_payload())
             }
             Ok(None) => {
-                let mut response = ConfigQueryResponse::new();
+                let mut response = ConfigQueryResponse::fail(
+                    ConfigQueryResponse::CONFIG_NOT_FOUND,
+                    "config data not exist",
+                );
                 response.response.request_id = request_id;
-                response.response.result_code = ResponseCode::Fail.code();
-                response.response.error_code = ConfigQueryResponse::CONFIG_NOT_FOUND;
-                response.response.message = "config data not exist".to_string();
 
                 Ok(response.build_payload())
             }
