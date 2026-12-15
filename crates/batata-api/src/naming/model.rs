@@ -69,9 +69,15 @@ where
 }
 
 // Service instance information
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 /// The `Instance` struct.
+///
+/// Serialization is hand-written (see the `Serialize` impl below) so the four
+/// heartbeat/id-generator properties are emitted as computed wire fields,
+/// matching upstream's getter-only `Instance` in Nacos 3.3.1. They are derived
+/// from `metadata` on every serialization and are never stored as fields, so a
+/// client-supplied value can never make them stale.
 pub struct Instance {
     /// The `instance_id` field.
     pub instance_id: String,
@@ -94,6 +100,36 @@ pub struct Instance {
     /// The `metadata` field.
     #[serde(default, deserialize_with = "deserialize_nullable_string_map")]
     pub metadata: HashMap<String, String>,
+}
+
+/// Upstream 3.3.1 `Instance` has no setters for the four computed properties;
+/// Jackson emits them from getter-only methods on every serialization. Mirror
+/// that here: deserialize ignores these keys (the struct has no such fields),
+/// and serialize recomputes them from `metadata` with the upstream defaults.
+impl Serialize for Instance {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let mut state = serializer.serialize_struct("Instance", 14)?;
+        state.serialize_field("instanceId", &self.instance_id)?;
+        state.serialize_field("ip", &self.ip)?;
+        state.serialize_field("port", &self.port)?;
+        state.serialize_field("weight", &self.weight)?;
+        state.serialize_field("healthy", &self.healthy)?;
+        state.serialize_field("enabled", &self.enabled)?;
+        state.serialize_field("ephemeral", &self.ephemeral)?;
+        state.serialize_field("clusterName", &self.cluster_name)?;
+        state.serialize_field("serviceName", &self.service_name)?;
+        state.serialize_field("metadata", &self.metadata)?;
+        state.serialize_field("instanceHeartBeatInterval", &self.get_heartbeat_interval())?;
+        state.serialize_field("instanceHeartBeatTimeOut", &self.get_heartbeat_timeout())?;
+        state.serialize_field("ipDeleteTimeout", &self.get_ip_delete_timeout())?;
+        state.serialize_field("instanceIdGenerator", &self.get_instance_id_generator())?;
+        state.end()
+    }
 }
 
 /// Clamp weight to valid range [0.0, 10000.0], defaulting to 1.0 for negative values
@@ -1527,6 +1563,71 @@ mod tests {
     fn test_instance_id_generator_default() {
         let instance = Instance::new("127.0.0.1".to_string(), 8080);
         assert_eq!(instance.get_instance_id_generator(), "simple");
+    }
+
+    #[test]
+    fn test_instance_heartbeat_wire_contract() {
+        // Upstream 3.3.1 emits four getter-only computed properties on the
+        // wire. Verify both the default values and that they are recomputed
+        // from metadata on every serialization.
+        let instance = Instance::new("127.0.0.1".to_string(), 8080);
+        let wire = serde_json::to_value(&instance).unwrap();
+        assert_eq!(wire["instanceHeartBeatInterval"], serde_json::json!(5000));
+        assert_eq!(wire["instanceHeartBeatTimeOut"], serde_json::json!(15000));
+        assert_eq!(wire["ipDeleteTimeout"], serde_json::json!(30000));
+        assert_eq!(wire["instanceIdGenerator"], serde_json::json!("simple"));
+
+        // Getter-only: an incoming wire value must NOT become stored state;
+        // serialization always recomputes from metadata (upstream has no setters).
+        let with_wire_values = r#"{
+            "ip": "127.0.0.1", "port": 8080,
+            "instanceHeartBeatInterval": 1,
+            "instanceHeartBeatTimeOut": 2,
+            "ipDeleteTimeout": 3,
+            "instanceIdGenerator": "ignored"
+        }"#;
+        let decoded: Instance = serde_json::from_str(with_wire_values).unwrap();
+        let redecoded_wire = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(
+            redecoded_wire["instanceHeartBeatInterval"],
+            serde_json::json!(5000)
+        );
+        assert_eq!(
+            redecoded_wire["instanceHeartBeatTimeOut"],
+            serde_json::json!(15000)
+        );
+        assert_eq!(redecoded_wire["ipDeleteTimeout"], serde_json::json!(30000));
+        assert_eq!(
+            redecoded_wire["instanceIdGenerator"],
+            serde_json::json!("simple")
+        );
+    }
+
+    #[test]
+    fn test_instance_heartbeat_wire_reflects_metadata() {
+        // Computed fields must track metadata overrides, not cached input.
+        let mut instance = Instance::new("127.0.0.1".to_string(), 8080);
+        instance.metadata.insert(
+            "preserved.heart.beat.interval".to_string(),
+            "3000".to_string(),
+        );
+        instance.metadata.insert(
+            "preserved.heart.beat.timeout".to_string(),
+            "9000".to_string(),
+        );
+        instance.metadata.insert(
+            "preserved.ip.delete.timeout".to_string(),
+            "21000".to_string(),
+        );
+        instance.metadata.insert(
+            "preserved.instance.id.generator".to_string(),
+            "custom".to_string(),
+        );
+        let wire = serde_json::to_value(&instance).unwrap();
+        assert_eq!(wire["instanceHeartBeatInterval"], serde_json::json!(3000));
+        assert_eq!(wire["instanceHeartBeatTimeOut"], serde_json::json!(9000));
+        assert_eq!(wire["ipDeleteTimeout"], serde_json::json!(21000));
+        assert_eq!(wire["instanceIdGenerator"], serde_json::json!("custom"));
     }
 
     #[test]
