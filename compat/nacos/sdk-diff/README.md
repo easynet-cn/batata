@@ -112,7 +112,14 @@ Result files under `reports/compat-sdk-diff/<run>/`:
 - `batata/decoded/*.jsonl` — decoded + redacted
 - `batata/response-diff.tsv` / `.jsonl` — field-level verdicts
 - `batata/response-diff-summary.txt` — verdict counts
+- `batata/latency-summary.tsv` — advisory per-exchange latency percentiles
 - `batata/capture-health.txt` — proxy error / plane coverage
+
+Pairing is per plane and per gRPC stream, request-defined, and compatible with
+shared `ErrorResponse` branches. `COUNT_MORE` / `COUNT_LESS` report same-payload
+cardinality deltas; `MISMATCH` compares the same field shape with different
+values; `BASELINE_ONLY` / `COMBO_ONLY` are shape-only one-sided differences.
+Latency is diagnostic only and never affects a verdict.
 - `summary.txt` — scenario results + advisory diff headline
 
 ## Gate policy

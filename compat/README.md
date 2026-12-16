@@ -13,7 +13,8 @@ compat/
 ├── README.md          # This file: harness index and conventions
 └── nacos/
     ├── yudao/         # Nacos compatibility via the yudao-cloud client stack
-    └── sdk-diff/      # Nacos SDK A/B wire diff vs upstream (advisory)
+    ├── sdk-diff/      # Nacos SDK A/B wire diff vs upstream (advisory)
+    └── sdk-ab/        # Cross-language SDK behaviour + wire A/B (advisory)
 ```
 
 ## Conventions
@@ -42,3 +43,8 @@ compat/
   and batata, with a recording proxy and offline field-level wire diff.
   Advisory/report-only (not a CI gate). See its
   [README](nacos/sdk-diff/README.md) for the A/B method and recorded findings.
+- [`compat/nacos/sdk-ab/`](nacos/sdk-ab/) — runs the **unmodified** Java and Go
+  `sdk-tests` suites against upstream Nacos 3.3.1 and batata through the
+  recording proxy, producing per-case behaviour A/B, per-language wire diff,
+  and cross-language wire shape comparison. Advisory/report-only (not a CI
+  gate). See its [README](nacos/sdk-ab/README.md) for details.

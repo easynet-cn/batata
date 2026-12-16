@@ -58,8 +58,8 @@ public class NacosConfigFuzzyWatchTest {
      * CFW-000: FuzzyWatch ability is negotiated for a freshly created ConfigService.
      *
      * Migrated from the protocol suite: this uses only the SDK public API
-     * (NacosFactory.createConfigService + ConfigService.fuzzyWatch). Batata must
-     * advertise the fuzzyWatch server ability so the SDK registers the watch
+     * (NacosFactory.createConfigService + ConfigService.fuzzyWatch). Batata
+     * advertises the fuzzyWatch server ability so the SDK registers the watch
      * without throwing.
      */
     @Test

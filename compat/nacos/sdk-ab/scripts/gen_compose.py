@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Generate a self-contained podman-compose file for one sdk-ab side.
+
+Usage:
+    gen_compose.py <baseline|batata> <java|go> <out.yml>
+
+The generated stack has three services:
+    nacos         upstream Nacos 3.3.1 or batata, aliased nacos-upstream
+    compat-proxy  recording proxy, forwards 8848/9848 to nacos-upstream
+    sdk-runner    the UNMODIFIED sdk-tests suite (Java Surefire or Go test),
+                  pointed at the proxy via -Dnacos.server / NACOS_SERVER
+
+Two capture bind mounts are required at runtime:
+    CAPTURE_DIR  -> /captures   (proxy raw jsonl)
+    RESULT_DIR   -> /results    (suite results: Surefire XML or go test JSON)
+
+Registry config is intentionally identical on both sides: auth is ON, the
+admin user is bootstrapped as nacos/nacos, and admin compat is on upstream.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+BASELINE_IMAGE = "docker.io/nacos/nacos-server:v3.3.1"
+BATATA_IMAGE = "batata-compat:local"
+PROXY_IMAGE = "batata-sdk-diff-proxy:local"
+JAVA_IMAGE = "batata-sdk-ab-java:local"
+GO_IMAGE = "batata-sdk-ab-go:local"
+
+# Both sides run auth ON: auth is part of SDK behaviour, so disabling it would
+# remove login/token/gRPC auth paths from the A/B. Nacos 3.3.x splits auth into
+# three scopes using these env names (NOT the legacy nacos.core.auth.* form):
+#   NACOS_AUTH_ENABLE, NACOS_AUTH_ADMIN_ENABLE, NACOS_AUTH_CONSOLE_ENABLE.
+# The SDK-side nacos/nacos credentials are real here: each runner bootstraps
+# the admin user through /nacos/v3/auth/user/admin before starting the suite.
+AUTH_ON_ARGS = [
+    "--batata.core.auth.enabled=true",
+    "--batata.core.auth.admin.enabled=true",
+    "--batata.core.auth.console.enabled=true",
+    "--batata.core.auth.plugin.default.token.secret.key=Y29tcGF0LXNkay1hYi1zaGFyZWQtc2VjcmV0LTIwMjYtYmF0YXRhLQ==",
+    "--batata.tls.enabled=false",
+]
+
+
+def registry_baseline() -> str:
+    return f"""
+  nacos:
+    image: ${{BASELINE_IMAGE:-{BASELINE_IMAGE}}}
+    environment:
+      MODE: standalone
+      NACOS_AUTH_ENABLE: "true"
+      NACOS_AUTH_ADMIN_ENABLE: "true"
+      NACOS_AUTH_CONSOLE_ENABLE: "true"
+      NACOS_CORE_API_COMPATIBILITY_ADMIN_ENABLED: "true"
+      NACOS_AUTH_TOKEN: Y29tcGF0LXNkay1hYi1iYXNlbGluZS1rZXktMjAyNi1tdXN0LWJlLTMyYnl0ZXM=
+      NACOS_AUTH_IDENTITY_KEY: serverIdentity
+      NACOS_AUTH_IDENTITY_VALUE: compat-sdk-ab
+      JVM_XMS: 256m
+      JVM_XMX: 512m
+      JVM_XMN: 128m
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/8848 && </dev/tcp/127.0.0.1/9848"]
+      interval: 10s
+      timeout: 5s
+      retries: 45
+      start_period: 40s
+    networks:
+      sdkab:
+        aliases: [nacos-upstream]
+"""
+
+
+def registry_batata() -> str:
+    args = AUTH_ON_ARGS + ["--batata.persistence.embedded.data_dir=/app/data/store"]
+    cmd = "\n".join(f"      - {a}" for a in ["-m", "standalone", "-d", "merged"] + args)
+    return f"""
+  nacos:
+    image: ${{BATATA_IMAGE:-{BATATA_IMAGE}}}
+    environment:
+      BATATA_LOG_LEVEL: info
+      RUST_LOG: info
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8848/nacos/v3/admin/core/state/liveness"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+      start_period: 60s
+    command:
+{cmd}
+    volumes:
+      - nacos-data:/app/data
+    networks:
+      sdkab:
+        aliases: [nacos-upstream]
+"""
+
+
+def runner_java() -> str:
+    return f"""
+  sdk-runner:
+    image: ${{JAVA_IMAGE:-{JAVA_IMAGE}}}
+    environment:
+      NACOS_SERVER: compat-proxy:8848
+      NACOS_BOOTSTRAP_SERVER: nacos:8848
+      NACOS_USERNAME: nacos
+      NACOS_PASSWORD: nacos
+      NACOS_CLUSTER_NODE1: compat-proxy:8848
+      NACOS_CLUSTER_NODE2: compat-proxy:8848
+      NACOS_CLUSTER_NODE3: compat-proxy:8848
+    depends_on:
+      compat-proxy: {{ condition: service_healthy }}
+    volumes:
+      - type: bind
+        source: ${{RESULT_DIR}}
+        target: /results
+    networks:
+      - sdkab
+"""
+
+
+def runner_go() -> str:
+    return f"""
+  sdk-runner:
+    image: ${{GO_IMAGE:-{GO_IMAGE}}}
+    environment:
+      NACOS_SERVER: compat-proxy:8848
+      NACOS_BOOTSTRAP_SERVER: nacos:8848
+      NACOS_USERNAME: nacos
+      NACOS_PASSWORD: nacos
+    depends_on:
+      compat-proxy: {{ condition: service_healthy }}
+    volumes:
+      - type: bind
+        source: ${{RESULT_DIR}}
+        target: /results
+    networks:
+      - sdkab
+"""
+
+
+def build(combo: str, lang: str) -> str:
+    if combo == "baseline":
+        registry, volumes = registry_baseline(), ""
+    elif combo == "batata":
+        registry, volumes = registry_batata(), "\nvolumes:\n  nacos-data:\n"
+    else:
+        raise ValueError(f"unknown combo: {combo}")
+
+    runner = runner_java() if lang == "java" else runner_go() if lang == "go" else None
+    if runner is None:
+        raise ValueError(f"unknown lang: {lang}")
+
+    return f"""# Generated by compat/nacos/sdk-ab/scripts/gen_compose.py for {lang}/{combo}
+services:
+{registry}
+  compat-proxy:
+    image: ${{PROXY_IMAGE:-{PROXY_IMAGE}}}
+    environment:
+      UPSTREAM_REGISTRY_HTTP: nacos-upstream:8848
+      UPSTREAM_REGISTRY_GRPC: nacos-upstream:9848
+      CAPTURE_DIR: /captures
+    ports:
+      - "127.0.0.1:${{REGISTRY_PORT:-19048}}:8848"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/compat-proxy", "-healthcheck"]
+      interval: 3s
+      timeout: 2s
+      retries: 30
+      start_period: 5s
+    depends_on:
+      nacos: {{ condition: service_healthy }}
+    volumes:
+      - type: bind
+        source: ${{CAPTURE_DIR}}
+        target: /captures
+    networks:
+      - sdkab
+{runner}
+networks:
+  sdkab:
+    name: ${{COMPOSE_PROJECT_NAME:-sdkab}}-net
+{volumes}"""
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 4:
+        print(__doc__, file=sys.stderr)
+        return 2
+    combo, lang, out = argv[1], argv[2], argv[3]
+    try:
+        text = build(combo, lang)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    Path(out).write_text(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

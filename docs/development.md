@@ -151,17 +151,25 @@ from crates.io. Each published crate ships its own `README.md`, `LICENSE` and
 `CHANGELOG.md`; `batata-client` also ships `README_CN.md` and two compilable
 examples, and `batata-consul-client` ships `README_CN.md` plus one example.
 
-All four crates declare `rust-version = "1.89"`. The workspace is edition 2024
-and uses let chains, which stabilized in Rust 1.88 and are only available in the
-2024 edition, so the edition-2024 floor of 1.85 is not sufficient. The floor is
-1.89 because `batata-client` depends on `uuid` 1.29 at runtime, whose MSRV is
-1.89 (`uuid` >= 1.27 all require 1.89). `batata-consul-client` has no
-`batata-*` dependencies and its own closure only reaches 1.88 (through
+All four SDK crates declare `rust-version = "1.89"`. The workspace is edition
+2024 and uses let chains, which stabilized in Rust 1.88 and are only available
+in the 2024 edition, so the edition-2024 floor of 1.85 is not sufficient. The
+SDK floor is 1.89 because `batata-client` depends on `uuid` 1.29 at runtime,
+whose MSRV is 1.89 (`uuid` >= 1.27 all require 1.89). `batata-consul-client`
+has no `batata-*` dependencies and its own closure only reaches 1.88 (through
 `icu_provider` 2.4.0), but it declares 1.89 so the SDK line keeps one MSRV.
 Verify before publishing with
 `cargo +1.89 check -p batata-api -p batata-client -p batata-maintainer-client -p batata-consul-client`.
-Keep this in sync with the badge in the root READMEs and the SDK `Requirements`
-sections.
+Keep this in sync with the SDK MSRV badge in the root READMEs and the SDK
+`Requirements` sections.
+
+`batata-server` is built with the current stable Rust toolchain, not the SDK
+MSRV. `Containerfile` and `compat/nacos/yudao/Containerfile` both pin the
+builder to `rust:1.100.1-bookworm`, matching the host toolchain used by CI
+(`dtolnay/rust-toolchain@stable`). Server-only dependencies such as `kube`
+5.x and `sea-orm` 2.x require newer Rust than 1.89, so they are not part of
+the published SDK MSRV guarantee. Bump the container builder tag when stable
+advances; do not lower it to 1.89.
 
 **Hard rule:** a published crate must not depend on a `publish = false`
 workspace crate through a path-only dependency. `cargo package` strips `path`

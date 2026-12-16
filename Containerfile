@@ -9,17 +9,23 @@
 
 # ---------------------------------------------------------------------------
 # Stage 1 — build
-# MSRV 1.89: shared SDK floor (let chains need 1.88; uuid 1.29 needs 1.89).
+# The server builds with the current stable Rust toolchain (1.100.1, matching
+# the host and compat/nacos/yudao/Containerfile). 1.89 is only the MSRV of the
+# four published SDK crates; it is NOT the server build floor.
+# Bump this tag together with the stable toolchain used in CI.
 # ---------------------------------------------------------------------------
-FROM rust:1.89-bookworm AS builder
+FROM rust:1.100.1-bookworm AS builder
 
-# RocksDB (C++) needs a C/C++ toolchain, clang and cmake.
+# RocksDB (C++) needs a C/C++ toolchain, clang and cmake; the server-api and
+# mesh build scripts compile checked-in .proto files via tonic-prost-build.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         clang \
         libclang-dev \
         cmake \
         pkg-config \
+        protobuf-compiler \
+        libprotobuf-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src

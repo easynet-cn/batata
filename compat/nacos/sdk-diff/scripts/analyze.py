@@ -26,8 +26,11 @@ Advisory/report-only: it never changes any scenario or gate result.
 from __future__ import annotations
 
 import base64
+import gzip
 import json
+import re
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -43,10 +46,25 @@ DYNAMIC_KEYS = {
     "requestid", "connectionid", "clientip", "lastreftime",
     "seq", "ts", "timestamp", "lastmodified",
 }
+
+# Values whose *prefix* is semantic but whose generated suffix is per-run.
+# Do not add semantic content fields such as md5/content/abilityTable here.
+DYNAMIC_VALUE_KEYS = {
+    "dataid", "servicename", "namespace", "namespaceid", "tenant",
+    "group", "groupname",
+}
 SENSITIVE_KEYS = {
     "token", "accesstoken", "refreshtoken", "password", "secret", "authorization",
     "cookie", "credential", "username-password", "accesskey", "secretkey",
 }
+
+# These are test-generated identifiers/name suffixes, not protocol semantics.
+# Keeping them as literal values would make every run look like a wire change.
+_DYNAMIC_UUID = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
+_DYNAMIC_HEX_SUFFIX = re.compile(r"(?<=[A-Za-z0-9])-[0-9a-fA-F]{6,8}(?![0-9a-fA-F])")
+_DYNAMIC_LONG_DECIMAL = re.compile(r"(?<![\w.])\d{12,19}(?![\w.])")
 
 
 # ---------------------------------------------------------------------------
@@ -155,6 +173,13 @@ def decode_payload(raw: bytes) -> dict[str, Any]:
 def decode_http_body(raw: bytes) -> Any:
     if not raw:
         return ""
+    # Nacos/Batata may gzip a JSON response. Capture stays raw; interpretation
+    # happens here so gzip is not mistaken for a wire-shape difference.
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except OSError:
+            pass
     try:
         return json.loads(text(raw))
     except json.JSONDecodeError:
@@ -180,18 +205,47 @@ def redact(value: Any) -> Any:
     return value
 
 
-def normalize(value: Any) -> Any:
+def normalize_string(value: str) -> str:
+    value = _DYNAMIC_UUID.sub("<uuid>", value)
+    value = _DYNAMIC_HEX_SUFFIX.sub("-<rand>", value)
+    value = _DYNAMIC_LONG_DECIMAL.sub("<ts>", value)
+    # Test-generated names often append a single sequence number after the
+    # random/timestamp stem: ngo-basic-<ts>-13 vs ngo-basic-<ts>-15.
+    # Only strip it when the stem was already proven dynamic.
+    if any(marker in value for marker in ("<uuid>", "<rand>", "<ts>")):
+        value = re.sub(r"-\d{1,3}$", "-<n>", value)
+    return value
+
+
+_DYNAMIC_FORM_VALUE = re.compile(
+    r"(?i)([?&]?\b(dataId|serviceName|namespaceId|namespace|groupName|group)=)([^&\r\n]+)"
+)
+
+
+def normalize_form_body(value: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        return match.group(1) + normalize_string(match.group(3))
+
+    return _DYNAMIC_FORM_VALUE.sub(replace, value)
+
+
+def normalize(value: Any, key: str = "") -> Any:
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
-            out[k] = "<dynamic>" if str(k).lower() in DYNAMIC_KEYS else normalize(v)
+            name = str(k)
+            out[name] = "<dynamic>" if name.lower() in DYNAMIC_KEYS else normalize(v, name)
         return out
     if isinstance(value, list):
-        items = [normalize(v) for v in value]
+        items = [normalize(v, key) for v in value]
         try:
             return sorted(items, key=lambda v: json.dumps(v, sort_keys=True, default=str))
         except Exception:
             return items
+    if isinstance(value, str) and key.lower() in DYNAMIC_VALUE_KEYS:
+        return normalize_string(value)
+    if isinstance(value, str) and key.lower() == "body" and "=" in value:
+        return normalize_form_body(value)
     return value
 
 
@@ -214,16 +268,24 @@ def decode_record(rec: dict[str, Any]) -> dict[str, Any]:
         "seq": rec.get("seq"),
         "ts": rec.get("ts"),
     }
+    for key in ("ts_ns", "elapsed_ns", "stream_id", "phase"):
+        if key in rec:
+            out[key] = rec[key]
     if plane in ("yudao-http", "nacos-http"):
         for key in ("method", "path", "status", "truncated"):
             if key in rec:
                 out[key] = rec[key]
         if "query_raw" in rec:
             out["query"] = redact(parse_query(rec["query_raw"]))
-        if "headers" in rec:
-            out["headers"] = redact(headers_map(rec["headers"]))
+        raw_headers = headers_map(rec.get("headers", {}))
+        out["headers"] = redact(raw_headers)
         raw = safe_b64(rec.get("body_b64"))
         out["body"] = redact(decode_http_body(raw))
+        for name in ("Nacos-Request-Id", "Request-Id", "RequestId", "X-Request-Id"):
+            found = next((v for k, v in raw_headers.items() if k.lower() == name.lower()), "")
+            if found:
+                out["corr_id"] = found
+                break
     elif plane == "SDK_GRPC":
         for key in ("method", "error"):
             if key in rec:
@@ -232,6 +294,12 @@ def decode_record(rec: dict[str, Any]) -> dict[str, Any]:
         if raw:
             out.update(decode_payload(raw))
         out["headers"] = redact(out.get("headers", {}))
+    body = out.get("body")
+    if isinstance(body, dict):
+        for name in ("requestId", "request_id"):
+            if body.get(name):
+                out["corr_id"] = str(body[name])
+                break
     out["body"] = normalize(out.get("body"))
     return out
 
@@ -269,8 +337,10 @@ def safe_b64(value: Any) -> bytes:
 # ---------------------------------------------------------------------------
 # pairing + diff
 # ---------------------------------------------------------------------------
-# gRPC response types differ from their request types. Normalize both to a
-# single "exchange" identity so A/B pairing is semantic, not positional.
+# gRPC response types differ from their request types. Mapping is used only
+# for response-to-request compatibility; the exchange identity itself is
+# defined by the C2S request, never by the response. This matters because an
+# auth failure may legitimately return ErrorResponse for ConfigQueryRequest.
 GRPC_RESPONSE_TO_REQUEST = {
     "ServerCheckResponse": "ServerCheckRequest",
     "ConfigQueryResponse": "ConfigQueryRequest",
@@ -278,57 +348,190 @@ GRPC_RESPONSE_TO_REQUEST = {
     "ConfigChangeBatchListenResponse": "ConfigBatchListenRequest",
     "SubscribeServiceResponse": "SubscribeServiceRequest",
     "ServiceListResponse": "ServiceListRequest",
+    "QueryServiceResponse": "ServiceQueryRequest",
     "HealthCheckResponse": "HealthCheckRequest",
+    "ConfigPublishResponse": "ConfigPublishRequest",
+    "ConfigRemoveResponse": "ConfigRemoveRequest",
+    "BatchInstanceResponse": "BatchInstanceRequest",
+    "ConfigFuzzyWatchResponse": "ConfigFuzzyWatchRequest",
+    "NamingFuzzyWatchResponse": "NamingFuzzyWatchRequest",
+    "LockOperationResponse": "LockOperationRequest",
     "SetupAckRequest": "ConnectionSetupRequest",
-    # server push: keep distinct, do not fold into any request
-    "NotifySubscriberRequest": "NotifySubscriberRequest",
 }
 
+# Server pushes are S2C requests; their client acks are C2S responses.
+SERVER_PUSH_TYPES = {
+    "NotifySubscriberRequest",
+    "ConfigChangeNotifyRequest",
+    "ConfigFuzzyWatchChangeNotifyRequest",
+    "NamingFuzzyWatchSyncRequest",
+    "ServerReloadRequest",
+    "ConnectResetRequest",
+}
+CLIENT_ACK_TO_PUSH = {
+    "NotifySubscriberResponse": "NotifySubscriberRequest",
+    "ConfigChangeNotifyResponse": "ConfigChangeNotifyRequest",
+    "ConfigFuzzyWatchChangeNotifyResponse": "ConfigFuzzyWatchChangeNotifyRequest",
+    "NamingFuzzyWatchChangeNotifyResponse": "NamingFuzzyWatchSyncRequest",
+}
+CLIENT_ACK_TYPES = set(CLIENT_ACK_TO_PUSH)
 
-def exchange_key(rec: dict[str, Any]) -> str:
-    plane = rec.get("plane", "")
-    if plane == "sdk-grpc" or plane == "SDK_GRPC":
-        typ = rec.get("type", "") or ""
-        canonical = GRPC_RESPONSE_TO_REQUEST.get(typ, typ)
-        return f"{rec.get('method', '')}#{canonical}"
-    return f"{rec.get('method', '')} {rec.get('path', '')}"
+
+def request_type(rec: dict[str, Any]) -> str:
+    typ = rec.get("type", "") or ""
+    if typ in CLIENT_ACK_TO_PUSH:
+        return CLIENT_ACK_TO_PUSH[typ]
+    return typ
+
+
+def expected_request_type(response: dict[str, Any]) -> str:
+    typ = response.get("type", "") or ""
+    if typ in SERVER_PUSH_TYPES:
+        return typ
+    return GRPC_RESPONSE_TO_REQUEST.get(typ, typ)
+
+
+def response_branch(rec: dict[str, Any] | None) -> str:
+    if not rec:
+        return "UNMATCHED"
+    parts: list[str] = []
+    typ = rec.get("type")
+    if typ:
+        parts.append(f"type={typ}")
+    if rec.get("status") is not None:
+        parts.append(f"status={rec['status']}")
+    body = rec.get("body")
+    if isinstance(body, dict):
+        for key in ("resultCode", "errorCode", "success"):
+            if key in body:
+                parts.append(f"{key}={body[key]}")
+    return "|".join(parts) if parts else "NONE"
+
+
+def semantic_subtype(rec: dict[str, Any]) -> str:
+    """Stable subtype from semantic enum/boolean fields, not generated IDs."""
+    body = rec.get("body")
+    if isinstance(body, dict):
+        for key in ("type", "subscribe", "watchType", "operation", "action"):
+            if key in body:
+                return f"{key}={body[key]}"
+    query = rec.get("query")
+    if isinstance(query, dict) and query:
+        return "q=" + ",".join(sorted(str(k) for k in query))
+    return ""
+
+
+def exchange_identity(req: dict[str, Any] | None, resp: dict[str, Any] | None) -> str:
+    source = req if req else resp
+    source = source or {}
+    plane = source.get("plane", "")
+    method = source.get("method", "") or ""
+    if plane in ("sdk-grpc", "SDK_GRPC"):
+        typ = request_type(source)
+        sub = semantic_subtype(req or source)
+        branch = response_branch(resp)
+        return f"{method}#{typ}|sub={sub}|branch={branch}"
+    path = source.get("path", "") or ""
+    sub = semantic_subtype(req or source)
+    branch = response_branch(resp)
+    return f"{method} {path}|sub={sub}|branch={branch}"
 
 
 def pair_records(records: list[dict[str, Any]]) -> dict[str, list[tuple[dict[str, Any], dict[str, Any]]]]:
-    """Group into per-exchange ordered (request, response) queues.
+    """Pair per plane and per stream using chronological compatible matching.
 
-    gRPC unary/bidi responses are matched to their request type via
-    GRPC_RESPONSE_TO_REQUEST. Requests without a paired response are dropped
-    (heartbeats/one-way pushes); responses without a request are dropped too.
-    Grouping by exchange keeps A/B aligned even when the two servers emit a
-    different number of health probes.
+    - exchange identity is taken from the C2S request;
+    - a response branch (typed / ErrorResponse / status) is part of the key;
+    - server pushes are separate exchanges, paired with their client acks;
+    - unmatched records are kept with a synthetic empty counterpart so
+      cardinality differences remain visible.
     """
-    requests: dict[str, list[dict[str, Any]]] = {}
-    responses: dict[str, list[dict[str, Any]]] = {}
-    for rec in sorted(records, key=lambda r: r.get("seq") or 0):
-        key = exchange_key(rec)
-        direction = rec.get("direction", "")
-        if direction == "C2S":
-            requests.setdefault(key, []).append(rec)
-        elif direction == "S2C":
-            responses.setdefault(key, []).append(rec)
     grouped: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
-    if any(r.get("plane") in ("yudao-http", "nacos-http") for r in records):
-        # HTTP S2C records carry no method/path: pair by plane-local FIFO order,
-        # then bucket by the request's exchange key for A/B alignment.
-        http_reqs: list[dict[str, Any]] = []
-        http_resps: list[dict[str, Any]] = []
-        for rec in sorted(records, key=lambda r: r.get("seq") or 0):
-            if rec.get("direction") == "C2S":
-                http_reqs.append(rec)
-            elif rec.get("direction") == "S2C":
-                http_resps.append(rec)
-        for req, resp in zip(http_reqs, http_resps):
-            grouped.setdefault(exchange_key(req), []).append((req, resp))
-        return grouped
-    for key, reqs in requests.items():
-        resps = responses.get(key, [])
-        grouped[key] = list(zip(reqs, resps))
+    planes: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        planes.setdefault(rec.get("plane", ""), []).append(rec)
+
+    def add(req: dict[str, Any] | None, resp: dict[str, Any] | None) -> None:
+        key = exchange_identity(req, resp)
+        grouped.setdefault(key, []).append((req or {}, resp or {}))
+
+    for plane, items in planes.items():
+        ordered = sorted(items, key=lambda r: r.get("seq") or 0)
+        if plane in ("yudao-http", "nacos-http", "http"):
+            reqs = [r for r in ordered if r.get("direction") == "C2S"]
+            resps = [r for r in ordered if r.get("direction") == "S2C"]
+            for req, resp in zip(reqs, resps):
+                add(req, resp)
+            for req in reqs[len(resps):]:
+                add(req, None)
+            for resp in resps[len(reqs):]:
+                add(None, resp)
+            continue
+        if plane not in ("sdk-grpc", "SDK_GRPC", "grpc"):
+            continue
+
+        streams: dict[str, list[dict[str, Any]]] = {}
+        for rec in ordered:
+            stream = str(rec.get("stream_id") or rec.get("method") or "default")
+            streams.setdefault(stream, []).append(rec)
+
+        for stream_items in streams.values():
+            pending_requests: list[dict[str, Any]] = []
+            pending_pushes: list[dict[str, Any]] = []
+            for rec in stream_items:
+                direction = rec.get("direction", "")
+                typ = rec.get("type", "") or ""
+                if direction == "C2S":
+                    if typ in CLIENT_ACK_TYPES:
+                        want = CLIENT_ACK_TO_PUSH[typ]
+                        idx = next(
+                            (i for i, p in enumerate(pending_pushes)
+                             if (p.get("type") or "") == want),
+                            None,
+                        )
+                        if idx is None:
+                            add(rec, None)
+                        else:
+                            add(pending_pushes.pop(idx), rec)
+                        continue
+                    pending_requests.append(rec)
+                    continue
+                if direction != "S2C":
+                    continue
+                if typ in SERVER_PUSH_TYPES:
+                    pending_pushes.append(rec)
+                    continue
+
+                corr = rec.get("corr_id")
+                idx: int | None = None
+                if corr:
+                    idx = next(
+                        (i for i, r in enumerate(pending_requests) if r.get("corr_id") == corr),
+                        None,
+                    )
+                if idx is None:
+                    want = expected_request_type(rec)
+                    if typ == "ErrorResponse":
+                        # Generic errors do not name their request type. The
+                        # closest preceding pending request is the least
+                        # ambiguous chronological match.
+                        idx = len(pending_requests) - 1 if pending_requests else None
+                    else:
+                        idx = next(
+                            (i for i, r in enumerate(pending_requests)
+                             if request_type(r) == want),
+                            None,
+                        )
+                if idx is None and pending_requests:
+                    idx = len(pending_requests) - 1
+                if idx is None:
+                    add(None, rec)
+                else:
+                    add(pending_requests.pop(idx), rec)
+            for req in pending_requests:
+                add(req, None)
+            for push in pending_pushes:
+                add(push, None)
     return grouped
 
 
@@ -343,6 +546,25 @@ def payload_of(rec: dict[str, Any]) -> dict[str, Any]:
 def fingerprint(value: Any) -> str:
     """Stable key for a normalized payload, used for order-independent matching."""
     return json.dumps(normalize(value), sort_keys=True, default=str)
+
+
+def field_shape(value: Any) -> str:
+    """Structural signature: field paths and container kinds, never values."""
+    if isinstance(value, dict):
+        return "{" + ",".join(
+            f"{k}:{field_shape(v)}" for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+        ) + "}"
+    if isinstance(value, list):
+        return "[" + "|".join(sorted({field_shape(v) for v in value[:8]})) + "]"
+    return "leaf"
+
+
+def percentile(values: list[float], fraction: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * fraction))))
+    return ordered[idx]
 
 
 def verdict(left: Any, right: Any) -> str:
@@ -440,9 +662,14 @@ def analyze(run_dir: Path, combo: str) -> dict[str, int]:
     (out_dir / "capture-health.txt").write_text("\n".join(health_lines) + "\n")
 
     counts = {"RAW_EQUAL": 0, "SEMANTIC_EQUAL": 0, "MISMATCH": 0,
+              "COUNT_MORE": 0, "COUNT_LESS": 0,
               "BASELINE_ONLY": 0, "COMBO_ONLY": 0}
     rows: list[dict[str, str]] = []
     full: list[dict[str, Any]] = []
+    latency_rows: list[str] = [
+        "plane\texchange\tbaseline_count\tbaseline_p50_ms\tbaseline_p90_ms\tbaseline_max_ms"
+        "\tcombo_count\tcombo_p50_ms\tcombo_p90_ms\tcombo_max_ms"
+    ]
 
     # Per exchange, match payloads by normalized fingerprint (multiset), not by
     # position. The two servers emit a different number of health probes and
@@ -455,6 +682,29 @@ def analyze(run_dir: Path, combo: str) -> dict[str, int]:
         for exchange in sorted(set(base_groups) | set(combo_groups)):
             base_pairs = base_groups.get(exchange, [])
             combo_pairs = combo_groups.get(exchange, [])
+            # Latency is advisory: same exchange, paired C2S/S2C, using the
+            # proxy's monotonic elapsed_ns; never feed this into verdicts.
+            b_latency: list[float] = []
+            c_latency: list[float] = []
+            for req, resp in base_pairs:
+                if req.get("elapsed_ns") is not None and resp.get("elapsed_ns") is not None:
+                    delta_ms = (float(resp["elapsed_ns"]) - float(req["elapsed_ns"])) / 1e6
+                    if 0 <= delta_ms < 600000:
+                        b_latency.append(delta_ms)
+            for req, resp in combo_pairs:
+                if req.get("elapsed_ns") is not None and resp.get("elapsed_ns") is not None:
+                    delta_ms = (float(resp["elapsed_ns"]) - float(req["elapsed_ns"])) / 1e6
+                    if 0 <= delta_ms < 600000:
+                        c_latency.append(delta_ms)
+            if b_latency or c_latency:
+                latency_rows.append("\t".join([
+                    plane, exchange,
+                    str(len(b_latency)), f"{percentile(b_latency, .5):.2f}",
+                    f"{percentile(b_latency, .9):.2f}", f"{percentile(b_latency, 1):.2f}",
+                    str(len(c_latency)), f"{percentile(c_latency, .5):.2f}",
+                    f"{percentile(c_latency, .9):.2f}", f"{percentile(c_latency, 1):.2f}",
+                ]))
+
             for kind, idx in (("request", 0), ("response", 1)):
                 base_items = [payload_of(pair[idx]) for pair in base_pairs]
                 combo_items = [payload_of(pair[idx]) for pair in combo_pairs]
@@ -465,38 +715,77 @@ def analyze(run_dir: Path, combo: str) -> dict[str, int]:
                 for item in combo_items:
                     c_by_fp.setdefault(fingerprint(item), []).append(item)
 
+                # Same fingerprint: compare raw/normalized equality first, then
+                # report count deltas separately. A count delta means both
+                # sides emitted the same payload, just a different number of
+                # times -- usually test-path divergence, not a wire mismatch.
                 for fp in sorted(set(b_by_fp) & set(c_by_fp)):
                     b_item = b_by_fp[fp][0]
                     c_item = c_by_fp[fp][0]
+                    b_count, c_count = len(b_by_fp[fp]), len(c_by_fp[fp])
                     raw_v = "RAW_EQUAL" if b_item == c_item else "SEMANTIC_EQUAL"
+                    if b_count != c_count:
+                        raw_v = "COUNT_MORE" if b_count > c_count else "COUNT_LESS"
                     counts[raw_v] += 1
                     rows.append({
                         "plane": plane, "exchange": exchange, "kind": kind,
                         "verdict": raw_v,
                         "baseline": compact(b_item), "combo": compact(c_item),
-                        "baseline_count": str(len(b_by_fp[fp])),
-                        "combo_count": str(len(c_by_fp[fp])),
+                        "baseline_count": str(b_count), "combo_count": str(c_count),
                     })
                     full.append({
                         "plane": plane, "exchange": exchange, "kind": kind,
                         "verdict": raw_v, "baseline": b_item, "combo": c_item,
                     })
-                for fp in sorted(set(b_by_fp) - set(c_by_fp)):
-                    counts["BASELINE_ONLY"] += 1
-                    rows.append({
-                        "plane": plane, "exchange": exchange, "kind": kind,
-                        "verdict": "BASELINE_ONLY",
-                        "baseline": compact(b_by_fp[fp][0]), "combo": "",
-                        "baseline_count": str(len(b_by_fp[fp])), "combo_count": "0",
-                    })
-                for fp in sorted(set(c_by_fp) - set(b_by_fp)):
-                    counts["COMBO_ONLY"] += 1
-                    rows.append({
-                        "plane": plane, "exchange": exchange, "kind": kind,
-                        "verdict": "COMBO_ONLY",
-                        "baseline": "", "combo": compact(c_by_fp[fp][0]),
-                        "baseline_count": "0", "combo_count": str(len(c_by_fp[fp])),
-                    })
+
+                # Unpaired fingerprints: if the field shape is present on the
+                # other side this is a value-level MISMATCH; otherwise it is a
+                # shape-only difference needing review. Dynamic identifiers are
+                # normalized before fingerprinting, so generated names do not
+                # become false mismatches.
+                b_shapes: dict[str, list[str]] = {}
+                c_shapes: dict[str, list[str]] = {}
+                for fp in set(b_by_fp) - set(c_by_fp):
+                    b_shapes.setdefault(field_shape(b_by_fp[fp][0]), []).append(fp)
+                for fp in set(c_by_fp) - set(b_by_fp):
+                    c_shapes.setdefault(field_shape(c_by_fp[fp][0]), []).append(fp)
+                matched_shapes = set(b_shapes) & set(c_shapes)
+
+                for shape in sorted(matched_shapes):
+                    for b_fp, c_fp in zip(sorted(b_shapes[shape]), sorted(c_shapes[shape])):
+                        b_item, c_item = b_by_fp[b_fp][0], c_by_fp[c_fp][0]
+                        counts["MISMATCH"] += 1
+                        rows.append({
+                            "plane": plane, "exchange": exchange, "kind": kind,
+                            "verdict": "MISMATCH",
+                            "baseline": compact(b_item), "combo": compact(c_item),
+                            "baseline_count": str(len(b_by_fp[b_fp])),
+                            "combo_count": str(len(c_by_fp[c_fp])),
+                        })
+                        full.append({
+                            "plane": plane, "exchange": exchange, "kind": kind,
+                            "verdict": "MISMATCH", "baseline": b_item, "combo": c_item,
+                        })
+                for shape, fps in b_shapes.items():
+                    leftover = fps[len(c_shapes.get(shape, [])):] if shape in matched_shapes else fps
+                    for fp in sorted(leftover):
+                        counts["BASELINE_ONLY"] += 1
+                        rows.append({
+                            "plane": plane, "exchange": exchange, "kind": kind,
+                            "verdict": "BASELINE_ONLY",
+                            "baseline": compact(b_by_fp[fp][0]), "combo": "",
+                            "baseline_count": str(len(b_by_fp[fp])), "combo_count": "0",
+                        })
+                for shape, fps in c_shapes.items():
+                    leftover = fps[len(b_shapes.get(shape, [])):] if shape in matched_shapes else fps
+                    for fp in sorted(leftover):
+                        counts["COMBO_ONLY"] += 1
+                        rows.append({
+                            "plane": plane, "exchange": exchange, "kind": kind,
+                            "verdict": "COMBO_ONLY",
+                            "baseline": "", "combo": compact(c_by_fp[fp][0]),
+                            "baseline_count": "0", "combo_count": str(len(c_by_fp[fp])),
+                        })
 
     columns = ["plane", "exchange", "kind", "verdict",
                "baseline", "combo", "baseline_count", "combo_count"]
@@ -506,12 +795,14 @@ def analyze(run_dir: Path, combo: str) -> dict[str, int]:
             handle.write("\t".join(str(row.get(c, "")).replace("\t", " ").replace("\n", " ")
                                    for c in columns) + "\n")
     write_jsonl(out_dir / "response-diff.jsonl", full)
+    (out_dir / "latency-summary.tsv").write_text("\n".join(latency_rows) + "\n")
     (out_dir / "response-diff-summary.txt").write_text(
         f"combo={combo}\nCAPTURE_HEALTH={verdict_health}\n"
         + "\n".join(f"{k}={v}" for k, v in counts.items()) + "\n"
-        + "VERDICT_SCOPE=MISMATCH only counts shape-matched exchanges; "
-        "BASELINE_ONLY/COMBO_ONLY are unpaired shapes that still need review; "
-        "MISMATCH=0 does not mean the wire faces are identical.\n"
+        + "VERDICT_SCOPE=RAW_EQUAL/SEMANTIC_EQUAL/COUNT_* are exact-normalized matches; "
+        "MISMATCH compares same field shape with different values; "
+        "BASELINE_ONLY/COMBO_ONLY are shape-only differences needing review. "
+        "Latency is advisory only and never affects verdicts.\n"
     )
     return counts
 
@@ -527,9 +818,9 @@ def main(argv: list[str]) -> int:
         return 1
     counts = analyze(run_dir, combo)
     print("\n".join(f"{k}={v}" for k, v in counts.items()))
-    print("NOTE: MISMATCH counts only shape-matched exchanges; "
-          "BASELINE_ONLY/COMBO_ONLY are unpaired shapes needing review. "
-          "MISMATCH=0 does not prove identical wire faces.")
+    print("NOTE: MISMATCH compares same field shape with different values; "
+          "COUNT_* means same payload emitted a different number of times; "
+          "BASELINE_ONLY/COMBO_ONLY are shape-only differences needing review.")
     return 0
 
 

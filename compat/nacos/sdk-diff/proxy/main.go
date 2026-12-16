@@ -49,6 +49,8 @@ import (
 const maxCaptureBytes = 4 << 20
 
 var seq atomic.Uint64
+var streamSeq atomic.Uint64
+var processStart = time.Now()
 
 type capture struct {
 	mu      sync.Mutex
@@ -72,10 +74,13 @@ func newCapture(dir string) (*capture, error) {
 }
 
 func (c *capture) write(plane string, rec map[string]any) {
+	now := time.Now()
 	rec["seq"] = seq.Add(1)
 	if rec["ts"] == nil || rec["ts"] == "" {
-		rec["ts"] = time.Now().UTC().Format(time.RFC3339Nano)
+		rec["ts"] = now.UTC().Format(time.RFC3339Nano)
 	}
+	rec["ts_ns"] = now.UnixNano()
+	rec["elapsed_ns"] = now.Sub(processStart).Nanoseconds()
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return
@@ -161,6 +166,7 @@ func startHTTPProxy(addr, upstream, plane string, c *capture) error {
 		rec := map[string]any{
 			"direction": "S2C",
 			"plane":     plane,
+			"phase":     "response_read",
 			"status":    resp.StatusCode,
 			"headers":   resp.Header,
 			"body_b64":  b64(body),
@@ -178,6 +184,7 @@ func startHTTPProxy(addr, upstream, plane string, c *capture) error {
 		rec := map[string]any{
 			"direction": "C2S",
 			"plane":     plane,
+			"phase":     "request_read",
 			"method":    r.Method,
 			"path":      r.URL.Path,
 			"query_raw": r.URL.RawQuery,
@@ -235,6 +242,10 @@ type biStreamService interface {
 }
 
 func (p *grpcProxy) record(direction, method string, msg *dynamicpb.Message) {
+	p.recordWith(direction, method, msg, 0, "")
+}
+
+func (p *grpcProxy) recordWith(direction, method string, msg *dynamicpb.Message, streamID uint64, phase string) {
 	raw, err := proto.Marshal(msg)
 	if err != nil {
 		p.capture.write("sdk-grpc", map[string]any{
@@ -243,13 +254,20 @@ func (p *grpcProxy) record(direction, method string, msg *dynamicpb.Message) {
 		})
 		return
 	}
-	p.capture.write("sdk-grpc", map[string]any{
+	rec := map[string]any{
 		"plane":       "SDK_GRPC",
 		"direction":   direction,
 		"method":      method,
 		"payload_b64": b64(raw),
 		"payload_len": len(raw),
-	})
+	}
+	if streamID > 0 {
+		rec["stream_id"] = streamID
+	}
+	if phase != "" {
+		rec["phase"] = phase
+	}
+	p.capture.write("sdk-grpc", rec)
 }
 
 func (p *grpcProxy) newPayload() *dynamicpb.Message {
@@ -266,7 +284,7 @@ func isUpstreamDialError(err error) bool {
 }
 
 func (p *grpcProxy) Request(ctx context.Context, in *dynamicpb.Message) (*dynamicpb.Message, error) {
-	p.record("C2S", "/Request/request", in)
+	p.recordWith("C2S", "/Request/request", in, 0, "unary_request")
 	out := p.newPayload()
 	err := p.getConn().Invoke(ctx, "/Request/request", in, out)
 	if isUpstreamDialError(err) {
@@ -283,12 +301,13 @@ func (p *grpcProxy) Request(ctx context.Context, in *dynamicpb.Message) (*dynami
 		})
 		return nil, err
 	}
-	p.record("S2C", "/Request/request", out)
+	p.recordWith("S2C", "/Request/request", out, 0, "unary_response")
 	return out, nil
 }
 
 func (p *grpcProxy) RequestBiStream(stream grpc.ServerStream) error {
 	ctx := stream.Context()
+	streamID := streamSeq.Add(1)
 	upstream, err := p.getConn().NewStream(ctx,
 		&grpc.StreamDesc{ServerStreams: true, ClientStreams: true},
 		"/BiRequestStream/requestBiStream")
@@ -310,7 +329,7 @@ func (p *grpcProxy) RequestBiStream(stream grpc.ServerStream) error {
 				errCh <- err
 				return
 			}
-			p.record("C2S", method, in)
+			p.recordWith("C2S", method, in, streamID, "stream_request")
 			if err := upstream.SendMsg(in); err != nil {
 				errCh <- err
 				return
@@ -332,7 +351,7 @@ func (p *grpcProxy) RequestBiStream(stream grpc.ServerStream) error {
 				errCh <- err
 				return
 			}
-			p.record("S2C", method, out)
+			p.recordWith("S2C", method, out, streamID, "stream_response")
 			if err := stream.SendMsg(out); err != nil {
 				errCh <- err
 				return

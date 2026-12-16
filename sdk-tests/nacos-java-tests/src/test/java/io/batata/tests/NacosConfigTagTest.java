@@ -62,8 +62,8 @@ public class NacosConfigTagTest {
      * NCT-TAG-001: Test publish config with tag parameter
      *
      * Publishes a configuration with a custom tag via maintainer client
-     * and verifies the config can be retrieved.
-     * Disabled: Tag-based config retrieval is not yet supported in Batata.
+     * and verifies the config can be retrieved. Active and passing: batata
+     * supports tag-aware config retrieval through the maintainer API.
      */
     @Test
     @Order(1)
@@ -90,8 +90,8 @@ public class NacosConfigTagTest {
      * NCT-TAG-002: Test query config with tag filter returns tagged content
      *
      * Publishes a config with a specific tag and verifies that querying
-     * with that tag returns the tagged configuration.
-     * Disabled: Tag-based config retrieval is not yet supported in Batata.
+     * with that tag returns the tagged configuration. Active and passing:
+     * listConfigs with a configTags filter is supported in batata.
      */
     @Test
     @Order(2)
@@ -196,8 +196,7 @@ public class NacosConfigTagTest {
      * NCT-TAG-005: Test tag-based gray release
      *
      * Tests gray config publishing through the maintainer client beta endpoint.
-     *
-     * SKIPPED: Gray publish response is not parseable in Batata.
+     * Active and passing: publishBetaConfig responses are parseable in batata.
      */
     @Test
     @Order(5)

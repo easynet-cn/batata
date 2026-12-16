@@ -2,7 +2,7 @@
 
 ![Batata console demo: Nacos-compatible config/service, Consul KV/Catalog/Health, Apollo Apps/Items/Releases](docs/assets/batata-demo-en.gif)
 
-[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
+[![SDK MSRV](https://img.shields.io/badge/SDK%20MSRV-rust%201.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Build Status](https://img.shields.io/github/actions/workflow/status/easynet-cn/batata/ci.yml?branch=main)](https://github.com/easynet-cn/batata/actions)
 
