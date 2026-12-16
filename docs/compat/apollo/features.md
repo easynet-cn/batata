@@ -1,6 +1,6 @@
 # Apollo Feature Inventory
 
-Upstream baseline: **Apollo (2025)** (local `~/work/github/easynet-cn/apollo`).
+Upstream baseline: **Apollo 3.1.0** (released 2026-12-06; local `~/work/github/easynet-cn/apollo`).
 
 > Purpose & scope: track batata's Apollo **compatibility** implementation status.
 > Apollo splits into three services: **configservice** (client fetch + long polling), **adminservice** (backend write ops, Java SDK/portal backend), **portal** (aggregation + **OpenAPI v1**, used by the portal UI itself in this version). The legacy portal WebAPI is `@Deprecated` and kept only for compatibility.

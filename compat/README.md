@@ -11,6 +11,9 @@ tracking metrics.
 ```text
 compat/
 ├── README.md          # This file: harness index and conventions
+├── consul/
+│   ├── sdk-ab/        # Consul Go SDK behaviour A/B vs upstream (advisory)
+│   └── sdk-diff/      # Consul HTTP wire A/B via recording proxy (advisory)
 └── nacos/
     ├── yudao/         # Nacos compatibility via the yudao-cloud client stack
     ├── sdk-diff/      # Nacos SDK A/B wire diff vs upstream (advisory)
@@ -34,7 +37,7 @@ compat/
 ## Current harnesses
 
 - [`compat/nacos/yudao/`](nacos/yudao/) — runs yudao-cloud `master-jdk25`
-  against upstream Nacos 3.0.3 / 3.3.0 and batata across the six deployment
+  against upstream Nacos 3.3.1 and batata across the six deployment
   combos, with raw HTTP/gRPC capture and offline field-level response diffing.
   See its [README](nacos/yudao/README.md) for scope, PASS definition and
   recorded findings.
@@ -48,3 +51,11 @@ compat/
   recording proxy, producing per-case behaviour A/B, per-language wire diff,
   and cross-language wire shape comparison. Advisory/report-only (not a CI
   gate). See its [README](nacos/sdk-ab/README.md) for details.
+- [`compat/consul/sdk-ab/`](consul/sdk-ab/) — runs the **unmodified**
+  `consul-go-tests` suite against upstream Consul 2.1.1 and batata under both
+  ACL-off and ACL-on profiles, producing per-case behaviour A/B. Advisory/
+  report-only (not a CI gate). See its [README](consul/sdk-ab/README.md).
+- [`compat/consul/sdk-diff/`](consul/sdk-diff/) — runs the same suite through a
+  dumb HTTP 8500 recording proxy and diffs the captured wire with a
+  Consul-specific normalization profile. Advisory/report-only. See its
+  [README](consul/sdk-diff/README.md).

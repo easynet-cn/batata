@@ -48,6 +48,8 @@ pub mod read_consistency;
 
 /// The `acl` module.
 pub mod acl;
+/// The `acl_selector` module.
+pub mod acl_selector;
 /// The `acl_store` module.
 pub mod acl_store;
 /// The `agent` module.

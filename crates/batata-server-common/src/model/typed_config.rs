@@ -253,7 +253,7 @@ fn default_apollo_port() -> i64 {
 }
 fn default_apollo_version() -> String {
     // Current latest Apollo release: https://github.com/apolloconfig/apollo/releases
-    "2.5.1".to_string()
+    "3.1.0".to_string()
 }
 fn default_webhook_default_timeout_secs() -> i64 {
     30

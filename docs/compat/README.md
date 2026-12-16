@@ -78,7 +78,7 @@ pinned to it. The last full gate and SDK matrix below were run with the older
 not been re-run yet**. The earlier
 `reports/sdk/20261109-163544` matrix was pinned to 3.2.4 and is historical
 only. The SDK matrix gained `sdk-tests/nacos-go-tests` (official
-`nacos-sdk-go/v2` v2.3.5, 33 cases per combination) on 2026-11-28 as an
+`nacos-sdk-go/v2` v2.3.5 at the time, now pinned to v2.3.6, 33 cases per combination) on 2026-11-28 as an
 independent wire-contract probe; raw endpoint assertions were then moved from
 the SDK suites into `java-protocol-tests` / `consul-protocol-tests`
 (55 cases per combination total: 41 Java + 14 Consul) so SDK suites only
@@ -91,8 +91,10 @@ were stale. Dated files such as
 `sdk-tests/nacos-java-tests/TEST_REPORT.2026-03-19.md` are historical snapshots
 and keep their original version numbers on purpose. `scripts/compat_check.py`
 guard #10 enforces that pom, server config, k8s configmap and the inventory
-headings all declare the same target. Consul tracks `2.1.0-dev`, Apollo the
-2025 master snapshots.
+headings all declare the same target. Consul tracks the `2.1.1` stable release,
+and Apollo tracks the `3.1.0` stable release; the local upstream worktrees for
+those two protocols are newer development revisions, so they are source
+evidence only, not the declared compatibility target.
 
 ### Registered Rust client SDK gaps (2026-11-11)
 

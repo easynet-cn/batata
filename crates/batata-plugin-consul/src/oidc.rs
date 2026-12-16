@@ -594,6 +594,15 @@ impl OidcAuthenticator {
     /// - `Ok(OidcClaims)`: the extracted claims.
     /// - `Err(String)`: an error message.
     pub async fn exchange_code(&self, state_id: &str, code: &str) -> Result<OidcClaims, String> {
+        #[cfg(test)]
+        if let Some(claims) = OIDC_EXCHANGE_MOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(state_id)
+        {
+            return Ok(claims);
+        }
+
         // 1. Verify and remove the state (single use).
         let state = self.state_store.verify_and_remove(state_id).ok_or_else(|| {
             "OIDC state not found or expired. The state may have already been used or has timed out".to_string()
@@ -1369,6 +1378,12 @@ fn apply_claim_mappings(
 static OIDC_AUTHENTICATORS: LazyLock<DashMap<String, Arc<OidcAuthenticator>>> =
     LazyLock::new(DashMap::new);
 
+/// Test-only exchange mock, keyed by OIDC state. Production builds do not
+/// compile this hook, so `exchange_code` always talks to the real provider.
+#[cfg(test)]
+static OIDC_EXCHANGE_MOCK: LazyLock<std::sync::Mutex<HashMap<String, OidcClaims>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
 /// Gets or creates the OIDC authenticator for the given auth method.
 ///
 /// If not in the cache, creates a new authenticator from the auth method config and caches it.
@@ -1470,6 +1485,57 @@ pub(crate) mod test_support {
             &EncodingKey::from_rsa_der(&der),
         )
         .expect("sign test JWT")
+    }
+
+    /// Minimal OIDC auth method config that passes `OidcConfig` validation
+    /// without contacting a provider (exchange itself is mocked).
+    pub(crate) fn oidc_auth_method_config() -> Option<HashMap<String, serde_json::Value>> {
+        let mut config = HashMap::new();
+        config.insert(
+            "OIDCDiscoveryURL".to_string(),
+            serde_json::json!("http://localhost:0/.well-known/openid-configuration"),
+        );
+        config.insert(
+            "OIDCClientID".to_string(),
+            serde_json::json!("test-client-id"),
+        );
+        config.insert(
+            "AllowedRedirectURIs".to_string(),
+            serde_json::json!(["http://localhost:8500/callback"]),
+        );
+        config.insert(
+            "ClaimMappings".to_string(),
+            serde_json::json!({"svc": "service", "node": "node"}),
+        );
+        Some(config)
+    }
+
+    /// Queue processed claims for a single `/v1/acl/oidc/callback` state.
+    pub(crate) fn mock_oidc_exchange(
+        state: &str,
+        auth_method: &str,
+        claims: HashMap<String, serde_json::Value>,
+    ) {
+        OIDC_EXCHANGE_MOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                state.to_string(),
+                OidcClaims {
+                    claims,
+                    auth_method: auth_method.to_string(),
+                    client_nonce: None,
+                    meta: None,
+                },
+            );
+    }
+
+    /// Remove any queued mock for a state (test cleanup).
+    pub(crate) fn clear_oidc_exchange_mock(state: &str) {
+        OIDC_EXCHANGE_MOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(state);
     }
 }
 

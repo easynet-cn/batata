@@ -1,7 +1,7 @@
 # Shared yudao-cloud stack (master-jdk25) for batata compatibility testing.
 #
 # Registry is intentionally NOT defined here. Overlay exactly one registry file:
-#   registry-nacos.yml        -> phase 0 baseline (Nacos 3.0.3)
+#   registry-nacos.yml        -> phase 0 baseline (Nacos 3.3.1)
 #   batata-standalone.yml     -> batata standalone (rock/mysql/postgres)
 #   batata-cluster.yml        -> batata 3-node Raft cluster
 #

@@ -36,10 +36,10 @@ case "$COMBO" in
   cluster-postgres)    GW=48086; REG=18854 ;;
 esac
 
-# Nacos 3.2+ removed v1/v2 Admin APIs from the main distribution. Only the
-# opt-in 3.3.0 baseline uses the v3 Admin plane for harness seed/probe calls.
+# Nacos 3.2+ removed v1/v2 Admin APIs from the main distribution. Both active
+# baseline combos pin Nacos 3.3.1, so they use the v3 Admin plane.
 REGISTRY_API=admin-v2
-[ "$COMBO" = "baseline-330" ] && REGISTRY_API=admin-v3
+case "$COMBO" in baseline|baseline-*) REGISTRY_API=admin-v3 ;; esac
 export REGISTRY_API
 
 count_instances() {

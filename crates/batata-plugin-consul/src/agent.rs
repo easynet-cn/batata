@@ -11,7 +11,7 @@ use sysinfo::System;
 use batata_common::{ClusterManager, MemberState};
 use batata_naming::healthcheck::registry::InstanceCheckRegistry;
 
-use crate::acl::{AclService, ResourceType, canonical_agent_token_target};
+use crate::acl::{AclService, ListAclFilter, ResourceType, canonical_agent_token_target};
 use crate::check_index::ConsulCheckIndex;
 use crate::consul_meta::{ConsulResponseMeta, consul_ok};
 use crate::health::ConsulHealthService;
@@ -682,15 +682,14 @@ pub async fn list_services(
 ) -> HttpResponse {
     let namespace = dc_config.resolve_ns(&query.ns);
 
-    // Check ACL authorization for service read (list requires read on all services)
-    let authz = acl_service.authorize_request(
-        &req,
-        ResourceType::Service,
-        "",    // empty prefix means all services
-        false, // read access only
-    );
-    if !authz.allowed {
-        return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
+    // Upstream (`agent/agent_endpoint.go`) filters agent services per entry by
+    // service:read and sets X-Consul-Results-Filtered-By-ACLs when rows are
+    // removed for a non-anonymous token. A supplied invalid/expired token fails
+    // closed. Replace the previous blanket allow/deny gate.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    if list_filter.invalid_token() {
+        return HttpResponse::Forbidden()
+            .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
     }
 
     // Get all service entries from ConsulNamingStore
@@ -705,11 +704,13 @@ pub async fn list_services(
         }
     }
 
+    // ACL filtering happens BEFORE bexpr filtering (security: a caller must
+    // not be able to run expressions on data they are not allowed to see).
+    list_filter.retain_map_by(&mut services, ResourceType::Service, |_, svc| {
+        svc.service.clone()
+    });
+
     // Apply bexpr filter expression if present (?filter=)
-    // Upstream Consul: ACL filtering happens BEFORE bexpr filtering (security:
-    // prevents users from inferring properties of ACL-denied services).
-    // batata's ACL check is already done above (blanket allow/deny), so here
-    // we only apply the expression filter on the ACL-approved result set.
     if let Some(ref filter_expr) = query.filter {
         let filter_expr = filter_expr.trim();
         if !filter_expr.is_empty() {
@@ -729,13 +730,9 @@ pub async fn list_services(
         }
     }
 
-    let mut meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Catalog));
-    // Mark if ACL filtering reduced results (set when token was provided but
-    // not all services were accessible — batata currently uses blanket ACL,
-    // so this is false unless ACL denied the request entirely)
-    if !authz.allowed {
-        meta = meta.with_acl_filtered();
-    }
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Catalog),
+    ));
     consul_ok(&meta).json(services)
 }
 
@@ -1102,14 +1099,16 @@ pub async fn get_agent_members(
     _query: web::Query<AgentMembersParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    // Check ACL authorization for agent read
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
-    if !authz.allowed {
-        return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
+    // Upstream filters cluster members per entry by node:read and emits the
+    // filtered header when rows are removed for a non-anonymous token.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    if list_filter.invalid_token() {
+        return HttpResponse::Forbidden()
+            .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
     }
 
     // Get all members from ClusterManager
-    let members: Vec<AgentMember> = member_manager
+    let mut members: Vec<AgentMember> = member_manager
         .all_members_extended()
         .iter()
         .map(|m| {
@@ -1150,7 +1149,10 @@ pub async fn get_agent_members(
         })
         .collect();
 
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Catalog));
+    list_filter.retain_vec(&mut members, ResourceType::Node, |m| m.name.as_str());
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Catalog),
+    ));
     consul_ok(&meta).json(members)
 }
 

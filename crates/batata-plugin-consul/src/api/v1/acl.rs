@@ -41,8 +41,9 @@ async fn acl_login(
     acl_service: web::Data<AclService>,
     body: web::Json<LoginRequest>,
     index_provider: web::Data<ConsulIndexProvider>,
+    dc_config: web::Data<crate::model::ConsulDatacenterConfig>,
 ) -> HttpResponse {
-    crate::acl::acl_login(acl_service, body, index_provider).await
+    crate::acl::acl_login(acl_service, body, index_provider, dc_config).await
 }
 
 #[post("/logout")]
@@ -411,8 +412,9 @@ async fn oidc_callback_handler(
     acl_service: web::Data<AclService>,
     body: web::Json<OidcCallbackRequest>,
     index_provider: web::Data<ConsulIndexProvider>,
+    dc_config: web::Data<crate::model::ConsulDatacenterConfig>,
 ) -> HttpResponse {
-    crate::acl::oidc_callback(acl_service, body, index_provider).await
+    crate::acl::oidc_callback(acl_service, body, index_provider, dc_config).await
 }
 
 // ============================================================================

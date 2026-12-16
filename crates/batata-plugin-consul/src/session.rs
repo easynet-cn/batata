@@ -13,7 +13,7 @@ use tracing::{error, info};
 use crate::constants::CF_CONSUL_SESSIONS;
 use crate::raft::{ConsulRaftRequest, ConsulRaftWriter};
 
-use crate::acl::{AclService, ResourceType};
+use crate::acl::{AclService, ListAclFilter, ResourceType};
 use crate::consul_meta::{ConsulResponseMeta, consul_ok};
 use crate::index_provider::{ConsulIndexProvider, ConsulTable};
 use crate::kv::ConsulKVService;
@@ -840,17 +840,21 @@ pub async fn list_sessions(
     acl_service: web::Data<AclService>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    // Check ACL authorization for session read
-    let authz = acl_service.authorize_request(&req, ResourceType::Session, "", false);
-    if !authz.allowed {
-        return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
+    // Upstream filters sessions per entry by SessionRead(node).
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    if list_filter.invalid_token() {
+        return HttpResponse::Forbidden()
+            .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
     }
 
     // Clean up expired sessions first
     session_service.cleanup_expired();
 
-    let sessions = session_service.list_sessions();
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Sessions));
+    let mut sessions = session_service.list_sessions();
+    list_filter.retain_vec(&mut sessions, ResourceType::Session, |s| s.node.as_str());
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Sessions),
+    ));
     consul_ok(&meta).json(sessions)
 }
 
@@ -865,14 +869,18 @@ pub async fn list_node_sessions(
 ) -> HttpResponse {
     let node = path.into_inner();
 
-    // Check ACL authorization for session read
-    let authz = acl_service.authorize_request(&req, ResourceType::Session, "", false);
-    if !authz.allowed {
-        return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
+    // Upstream filters sessions per entry by SessionRead(node).
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    if list_filter.invalid_token() {
+        return HttpResponse::Forbidden()
+            .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
     }
 
-    let sessions = session_service.list_node_sessions(&node);
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Sessions));
+    let mut sessions = session_service.list_node_sessions(&node);
+    list_filter.retain_vec(&mut sessions, ResourceType::Session, |s| s.node.as_str());
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Sessions),
+    ));
     consul_ok(&meta).json(sessions)
 }
 

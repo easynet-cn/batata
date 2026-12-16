@@ -1,6 +1,14 @@
 package tests
 
 import (
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
 	"os"
 	"testing"
 	"time"
@@ -1526,6 +1534,59 @@ func TestACLBindingRuleUpdate(t *testing.T) {
 	assert.Equal(t, "updated-service", read.BindName, "Read-back bind name should reflect update")
 }
 
+// CACL-041b: Templated-policy binding rules must round-trip through the SDK,
+// and invalid rules must be rejected at the API boundary.
+func TestACLBindingRuleTemplatedPolicy(t *testing.T) {
+	client := getClient(t)
+
+	methodName := "templated-binding-method-" + randomID()
+	method := &api.ACLAuthMethod{
+		Name: methodName,
+		Type: "jwt",
+		Config: map[string]interface{}{
+			"JWTValidationPubKeys": []string{"-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA\n-----END PUBLIC KEY-----"},
+		},
+	}
+	_, _, err := client.ACL().AuthMethodCreate(method, nil)
+	require.NoError(t, err)
+	defer client.ACL().AuthMethodDelete(methodName, nil)
+
+	rule := &api.ACLBindingRule{
+		AuthMethod: methodName,
+		Selector:   `value.team == "platform"`,
+		BindType:   api.BindingRuleBindTypeTemplatedPolicy,
+		BindName:   "builtin/service",
+		BindVars:   &api.ACLTemplatedPolicyVariables{Name: "${value.team}"},
+	}
+	created, _, err := client.ACL().BindingRuleCreate(rule, nil)
+	require.NoError(t, err)
+	defer client.ACL().BindingRuleDelete(created.ID, nil)
+
+	read, _, err := client.ACL().BindingRuleRead(created.ID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, api.BindingRuleBindTypeTemplatedPolicy, read.BindType)
+	assert.Equal(t, "builtin/service", read.BindName)
+	require.NotNil(t, read.BindVars)
+	assert.Equal(t, "${value.team}", read.BindVars.Name)
+
+	invalidSelector := &api.ACLBindingRule{
+		AuthMethod: methodName,
+		BindType:   api.BindingRuleBindTypeService,
+		BindName:   "svc",
+		Selector:   `value.team =`,
+	}
+	_, _, err = client.ACL().BindingRuleCreate(invalidSelector, nil)
+	require.Error(t, err, "invalid selector must be rejected")
+
+	invalidType := &api.ACLBindingRule{
+		AuthMethod: methodName,
+		BindType:   api.BindingRuleBindType("bogus"),
+		BindName:   "svc",
+	}
+	_, _, err = client.ACL().BindingRuleCreate(invalidType, nil)
+	require.Error(t, err, "invalid bind type must be rejected")
+}
+
 // ==================== ACL Login/Logout Tests ====================
 
 // CACL-042: Test ACL login with auth method
@@ -1563,6 +1624,111 @@ func TestACLLogin(t *testing.T) {
 
 	// Cleanup: logout/delete the token
 	client.ACL().TokenDelete(loginToken.AccessorID, nil)
+}
+
+// signedTestJWT signs an RS256 JWT with a freshly generated key using only the
+// Go standard library, so the SDK suite needs no extra dependency.
+func signedTestJWT(t *testing.T, key *rsa.PrivateKey, team string) string {
+	t.Helper()
+
+	header, err := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
+	require.NoError(t, err)
+	now := time.Now().Unix()
+	claims, err := json.Marshal(map[string]interface{}{
+		"sub":  "p3a-test-user",
+		"iss":  "https://issuer.example/",
+		"team": team,
+		"iat":  now,
+		"exp":  now + 3600,
+	})
+	require.NoError(t, err)
+
+	encode := base64.RawURLEncoding.EncodeToString
+	signingInput := encode(header) + "." + encode(claims)
+	digest := sha256.Sum256([]byte(signingInput))
+	signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+	require.NoError(t, err)
+	return signingInput + "." + encode(signature)
+}
+
+// CACL-042b: P3a identity bindings must be decoded by the Go SDK.
+func TestACLLoginBindingRuleIdentities(t *testing.T) {
+	client := getClient(t)
+
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	publicDER, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	require.NoError(t, err)
+	publicPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: publicDER}))
+
+	methodName := "p3a-login-method-" + randomID()
+	method := &api.ACLAuthMethod{
+		Name: methodName,
+		Type: "jwt",
+		Config: map[string]interface{}{
+			"JWTValidationPubKeys": []string{publicPEM},
+			"JWTSupportedAlgs":     []string{"RS256"},
+			"BoundIssuer":          "https://issuer.example/",
+			"ClaimMappings":        map[string]string{"team": "team_name"},
+		},
+	}
+	_, _, err = client.ACL().AuthMethodCreate(method, nil)
+	require.NoError(t, err)
+	defer client.ACL().AuthMethodDelete(methodName, nil)
+
+	// With ACLs enabled an invalid bearer token is rejected; with ACLs disabled
+	// login is permissive and P3a identity bindings are not minted.
+	_, _, err = client.ACL().Login(&api.ACLLoginParams{
+		AuthMethod:  methodName,
+		BearerToken: "not-a-jwt",
+	}, nil)
+	if err == nil {
+		t.Skip("ACL disabled; identity bindings are only minted when ACLs are enabled")
+	}
+
+	rules := []*api.ACLBindingRule{
+		{
+			AuthMethod: methodName,
+			Selector:   `value.team_name == "platform"`,
+			BindType:   api.BindingRuleBindTypeService,
+			BindName:   "${value.team_name}",
+		},
+		{
+			AuthMethod: methodName,
+			Selector:   `value.team_name == "platform"`,
+			BindType:   api.BindingRuleBindTypeNode,
+			BindName:   "${value.team_name}",
+		},
+		{
+			AuthMethod: methodName,
+			Selector:   `value.team_name == "platform"`,
+			BindType:   api.BindingRuleBindTypeTemplatedPolicy,
+			BindName:   "builtin/service",
+			BindVars:   &api.ACLTemplatedPolicyVariables{Name: "${value.team_name}"},
+		},
+	}
+	for _, rule := range rules {
+		created, _, err := client.ACL().BindingRuleCreate(rule, nil)
+		require.NoError(t, err, "create %s binding rule", rule.BindType)
+		defer client.ACL().BindingRuleDelete(created.ID, nil)
+	}
+
+	token, _, err := client.ACL().Login(&api.ACLLoginParams{
+		AuthMethod:  methodName,
+		BearerToken: signedTestJWT(t, key, "platform"),
+	}, nil)
+	require.NoError(t, err)
+	defer client.ACL().TokenDelete(token.AccessorID, nil)
+
+	require.Len(t, token.ServiceIdentities, 1)
+	assert.Equal(t, "platform", token.ServiceIdentities[0].ServiceName)
+	require.Len(t, token.NodeIdentities, 1)
+	assert.Equal(t, "platform", token.NodeIdentities[0].NodeName)
+	assert.Equal(t, "dc1", token.NodeIdentities[0].Datacenter)
+	require.Len(t, token.TemplatedPolicies, 1)
+	assert.Equal(t, "builtin/service", token.TemplatedPolicies[0].TemplateName)
+	require.NotNil(t, token.TemplatedPolicies[0].TemplateVariables)
+	assert.Equal(t, "platform", token.TemplatedPolicies[0].TemplateVariables.Name)
 }
 
 // CACL-043: Test ACL logout

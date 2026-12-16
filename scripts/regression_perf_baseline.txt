@@ -49,11 +49,16 @@
 # perf_leader.py labels each round with (leader, write_node) and perf_paths.py
 # reports the two medians separately; PERF_WRITE_NODE selects the load target so
 # a future clean single-path capture can name which path its anchor describes.
-# Since 2026-11-22 the cold-start leader is deterministic (node 1), so cluster
-# perf defaults PERF_WRITE_NODE=2 to stay on the forwarded path this anchor
-# describes; PERF_WRITE_NODE=1 would measure leader-local and MUST NOT be
-# compared to 2735 without a same-session, four-group recapture.
-# Data rows below are unchanged and still dated 2026-11-15.
+# Cluster Config Write is path-sensitive: leader-local writes are ~7x faster
+# than follower-forwarded writes. The 2026-12-16 anchor below was captured
+# with PERF_WRITE_NODE=1 while the leader was node3 in both recorded rounds,
+# i.e. the forwarded path (same path class as the old 2735 anchor). Cold-start
+# bootstrap is deterministic (node 1), but bench_ab.py reuses cur-r1..r3 store
+# dirs across the naming and config cases, so the config case inherits raft
+# state from naming and the leader is not guaranteed to be node 1; a plain
+# PERF_WRITE_NODE=2 capture can straddle both paths and is refused by the
+# dispersion guard. Compare this anchor only against recorded rounds that
+# perf_paths.py attributes as a SINGLE_PATH forwarded write.
 #
 # The perf stage is advisory by default - it is the only stage whose result
 # depends on how busy the host is. Pass --perf-gate to make a drop block.
@@ -62,23 +67,23 @@
 # scripts/regression_perf_history.txt.
 
 # machine_id|storage|mode|case|median_rps|cv_pct|captured|bench_params
-mac1714-18t|rocks|standalone|Instance Register|138496|0.1|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|rocks|standalone|Instance Query|144870|1.6|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|rocks|standalone|Service List|173979|2.3|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|rocks|standalone|Config Write|60826|0.7|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|rocks|standalone|Config Read|162550|0.2|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|mysql|standalone|Instance Register|142138|1.6|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|mysql|standalone|Instance Query|146372|0.2|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|mysql|standalone|Service List|175379|0.1|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|mysql|standalone|Config Write|4258|0.1|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|mysql|standalone|Config Read|4230|0.1|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|postgres|standalone|Instance Register|142458|0.2|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|postgres|standalone|Instance Query|147407|0.1|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|postgres|standalone|Service List|175707|0.3|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|postgres|standalone|Config Write|5167|0.1|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|postgres|standalone|Config Read|4343|0.2|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|rocks|cluster|Instance Register|133743|0.1|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|rocks|cluster|Instance Query|146352|0.4|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|rocks|cluster|Service List|176607|0.9|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|rocks|cluster|Config Write|2735|2.9|2026-11-15|c20-t2-w8-d20s-r3
-mac1714-18t|rocks|cluster|Config Read|161160|0.7|2026-11-15|c20-t2-w8-d20s-r3
+mac1714-18t|rocks|standalone|Instance Register|138134|0.5|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|rocks|standalone|Instance Query|157017|0.0|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|rocks|standalone|Service List|170837|1.1|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|rocks|standalone|Config Write|61839|0.7|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|rocks|standalone|Config Read|163621|0.0|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|mysql|standalone|Instance Register|137282|1.0|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|mysql|standalone|Instance Query|158008|0.4|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|mysql|standalone|Service List|171921|0.8|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|mysql|standalone|Config Write|4089|0.1|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|mysql|standalone|Config Read|4122|0.1|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|postgres|standalone|Instance Register|138475|0.4|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|postgres|standalone|Instance Query|157042|0.2|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|postgres|standalone|Service List|170609|0.5|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|postgres|standalone|Config Write|5009|0.4|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|postgres|standalone|Config Read|4187|0.0|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|rocks|cluster|Instance Register|130296|0.7|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|rocks|cluster|Instance Query|157876|0.5|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|rocks|cluster|Service List|171947|2.0|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|rocks|cluster|Config Write|3266|0.9|2026-12-16|c20-t2-w8-d20s-r3
+mac1714-18t|rocks|cluster|Config Read|165020|0.2|2026-12-16|c20-t2-w8-d20s-r3

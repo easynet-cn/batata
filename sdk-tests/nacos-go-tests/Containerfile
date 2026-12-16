@@ -1,6 +1,6 @@
 # Nacos Go SDK Compatibility Tests
 #
-# Runs the official nacos-sdk-go v2.3.5 against a Batata server with the Nacos
+# Runs the official nacos-sdk-go v2.3.6 against a Batata server with the Nacos
 # protocol enabled. Addresses and credentials come from NACOS_SERVER /
 # NACOS_USERNAME / NACOS_PASSWORD (see sdk-tests/podman-compose.yml).
 #

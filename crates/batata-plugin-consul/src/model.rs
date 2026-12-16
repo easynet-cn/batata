@@ -71,7 +71,7 @@ pub struct ConsulDatacenterConfig {
     pub datacenter: String,
     /// The primary datacenter name (defaults to same as datacenter)
     pub primary_datacenter: String,
-    /// The Consul compatibility version (e.g., "1.22.5")
+    /// The Consul compatibility version (e.g., "2.1.1")
     pub consul_version: String,
     /// The Batata version (e.g., "1.0.0")
     pub batata_version: String,
@@ -100,7 +100,7 @@ impl ConsulDatacenterConfig {
         Self {
             primary_datacenter: datacenter.clone(),
             datacenter,
-            consul_version: "1.22.5".to_string(),
+            consul_version: "2.1.1".to_string(),
             batata_version: env!("CARGO_PKG_VERSION").to_string(),
             consul_port: 8500,
             grpc_port: 8502,
@@ -191,7 +191,7 @@ impl ConsulDatacenterConfig {
             .to_string()
     }
 
-    /// Consul-compatible version string (e.g., "1.22.5").
+    /// Consul-compatible version string (e.g., "2.1.1").
     ///
     /// Returns only the Consul version to ensure client/SDK compatibility —
     /// many Consul clients parse this field strictly as a semver.
@@ -222,6 +222,8 @@ pub struct ConsulPluginConfig {
     pub enabled: bool,
     /// The `acl_enabled` field.
     pub acl_enabled: bool,
+    /// Upstream-compatible `acl.default_policy` (`allow` or `deny`).
+    pub acl_default_policy: String,
     /// The `initial_management_token` field.
     pub initial_management_token: Option<String>,
     /// The `register_self` field.
@@ -251,6 +253,8 @@ impl ConsulPluginConfig {
 
         let enabled = plugin_bool(config, "batata.plugin.consul.enabled", false);
         let acl_enabled = plugin_bool(config, "batata.plugin.consul.acl.enabled", false);
+        let acl_default_policy =
+            plugin_string(config, "batata.plugin.consul.acl.default_policy", "deny");
         let initial_management_token =
             plugin_string_opt(config, "batata.plugin.consul.acl.tokens.initial_management");
         let register_self = plugin_bool(config, "batata.plugin.consul.register_self", true);
@@ -304,6 +308,7 @@ impl ConsulPluginConfig {
         Self {
             enabled,
             acl_enabled,
+            acl_default_policy,
             initial_management_token,
             register_self,
             http_workers,
@@ -320,6 +325,7 @@ impl Default for ConsulPluginConfig {
         Self {
             enabled: false,
             acl_enabled: false,
+            acl_default_policy: "deny".to_string(),
             initial_management_token: None,
             register_self: true,
             http_workers: 2,

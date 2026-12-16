@@ -2,7 +2,7 @@ module github.com/easynet-cn/batata/sdk-tests/nacos-go-tests
 
 go 1.21
 
-require github.com/nacos-group/nacos-sdk-go/v2 v2.3.5
+require github.com/nacos-group/nacos-sdk-go/v2 v2.3.6
 
 require (
 	github.com/alibabacloud-go/alibabacloud-gateway-pop v0.0.6 // indirect

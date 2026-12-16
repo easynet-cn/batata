@@ -1,6 +1,6 @@
 # Apollo Test Case Inventory
 
-Upstream baseline: **Apollo (2025)** (local `~/work/github/easynet-cn/apollo`).
+Upstream baseline: **Apollo 3.1.0** (released 2026-12-06; local `~/work/github/easynet-cn/apollo`).
 
 > Purpose: map upstream Apollo test cases to batata F-IDs for compatibility tracking.
 > Test types: `HTTP_API` (Spring Boot integration test with real HTTP calls), `SDK_CLIENT` (Java SDK client compatibility test), `INTERNAL` (Mockito unit test, not ported).

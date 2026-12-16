@@ -1,9 +1,9 @@
-# Phase 0 baseline registry: upstream Nacos 3.0.3 (standalone, embedded Derby).
+# Phase 0 baseline registry: upstream Nacos 3.3.1 (standalone, embedded Derby).
 # Carries network alias `nacos` so the yudao stack config is identical to batata.
 
 services:
   nacos:
-    image: docker.io/nacos/nacos-server:v3.0.3
+    image: docker.io/nacos/nacos-server:v3.3.1
     container_name: ydcompat-nacos
     environment:
       MODE: standalone

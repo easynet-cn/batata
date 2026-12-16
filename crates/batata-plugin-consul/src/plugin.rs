@@ -18,7 +18,7 @@ use batata_naming::healthcheck::registry::InstanceCheckConfig;
 use batata_naming::healthcheck::{deregister_monitor::DeregisterMonitor, ttl_monitor::TtlMonitor};
 use batata_plugin::{PluginStateProvider, ProtocolAdapterPlugin, context_keys};
 
-use crate::acl::AclService;
+use crate::acl::{AclService, RulePolicy};
 use crate::agent::ConsulAgentService;
 use crate::catalog::ConsulCatalogService;
 use crate::config_entry::ConsulConfigEntryService;
@@ -297,7 +297,7 @@ impl ConsulPlugin {
         let session = ConsulSessionService::with_rocks(shared_db.clone())
             .with_node_name(self.dc_config.node_name.clone())
             .with_lock_delay(lock_delay.clone());
-        let kv = ConsulKVService::with_rocks(shared_db).with_lock_delay(lock_delay);
+        let kv = ConsulKVService::with_rocks(shared_db.clone()).with_lock_delay(lock_delay);
         let check_index = Arc::new(crate::check_index::ConsulCheckIndex::new());
         let peering = Arc::new(ConsulPeeringService::new());
         let config_entry = ConsulConfigEntryService::new();
@@ -323,10 +323,13 @@ impl ConsulPlugin {
             event: ConsulEventService::new(index_provider.clone()),
             index_provider,
             acl: if self.config.acl_enabled {
-                match &self.config.initial_management_token {
-                    Some(token) => AclService::with_initial_management_token(token.clone()),
-                    None => AclService::new(),
-                }
+                let default_policy = RulePolicy::parse_default(&self.config.acl_default_policy)
+                    .unwrap_or(RulePolicy::Deny);
+                AclService::with_rocks_and_token(
+                    shared_db.clone(),
+                    self.config.initial_management_token.clone(),
+                )
+                .with_default_policy(default_policy)
             } else {
                 AclService::disabled()
             },
@@ -401,11 +404,14 @@ impl ConsulPlugin {
             )
             .with_index_provider(index_provider.clone()),
             acl: if self.config.acl_enabled {
+                let default_policy = RulePolicy::parse_default(&self.config.acl_default_policy)
+                    .unwrap_or(RulePolicy::Deny);
                 AclService::with_raft_and_token(
                     db.clone(),
                     consul_raft.clone(),
                     self.config.initial_management_token.clone(),
                 )
+                .with_default_policy(default_policy)
             } else {
                 AclService::disabled()
             },

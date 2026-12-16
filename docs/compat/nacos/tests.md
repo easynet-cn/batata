@@ -37,7 +37,7 @@ The numbers below are therefore 3.3.0 GA coverage. The earlier
 | batata suite | Cases in matrix (per combo) | Result across 6 combos | Source |
 |--------------|-----------------------------|------------------------|--------|
 | `sdk-tests/nacos-java-tests` (Java SDK 3.3.0 GA at run time) | 491 standalone / 499 cluster | re-baseline pending next full run; SDK-only fuzzyWatch ability test migrated back from the protocol suite | upstream `test/java-sdk-test` adapted |
-| `sdk-tests/nacos-go-tests` (official `nacos-sdk-go/v2` **v2.3.5**) | 33 | 198 total (expected), 0 skipped | Go SDK wire contract: config, naming, SDK auth, gray/beta/tag |
+| `sdk-tests/nacos-go-tests` (official `nacos-sdk-go/v2` **v2.3.6**) | 33 | 198 total (expected), 0 skipped | Go SDK wire contract: config, naming, SDK auth, gray/beta/tag |
 | `sdk-tests/java-protocol-tests` (non-SDK, Nacos+Apollo) | 41 | 1 skipped per combo; re-baseline pending next full run | raw Nacos RBAC/gray/gRPC/cipher-store wire checks + Apollo access-key HMAC |
 | `sdk-tests/batata-client-tests` (Rust SDK) | 125 | 750 total, 750 passed | `crates/batata-client` + `tests/` |
 | `sdk-tests/batata-maintainer-tests` (Rust maintainer SDK) | 77 | 462 total, 462 passed | `crates/batata-maintainer-client` |

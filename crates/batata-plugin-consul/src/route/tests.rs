@@ -1,4 +1,5 @@
 use batata_common::datetime::DateTimeExt;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use actix_web::{App, test, web};
@@ -19,7 +20,10 @@ use crate::connect_ca::ConsulConnectCAService;
 use crate::event::ConsulEventService;
 use crate::health::ConsulHealthService;
 use crate::kv::{ConsulKVService, KVTxnOp, TxnOp};
-use crate::oidc::test_support::{jwt_auth_method_config, signed_test_jwt};
+use crate::oidc::test_support::{
+    clear_oidc_exchange_mock, jwt_auth_method_config, mock_oidc_exchange, oidc_auth_method_config,
+    signed_test_jwt,
+};
 use crate::operator::ConsulOperatorService;
 use crate::query::ConsulQueryService;
 use crate::session::ConsulSessionService;
@@ -1078,7 +1082,7 @@ async fn test_http_agent_version() {
 
     let body: serde_json::Value = test::read_body_json(resp).await;
     let version = body["HumanVersion"].as_str().unwrap();
-    // Version should be non-empty (Consul version like "1.22.5" or Batata fallback)
+    // Version should be non-empty (Consul version like "2.1.1" or Batata fallback)
     assert!(!version.is_empty());
     // Revision field carries the Batata version for debugging
     let revision = body["Revision"].as_str().unwrap();
@@ -3940,6 +3944,93 @@ async fn test_http_oidc_callback_missing_code() {
     assert_eq!(resp.status(), 400);
 }
 
+/// `POST /v1/acl/oidc/callback` - mocked successful exchange applies binding
+/// rules and returns a token carrying all P3a identity fields.
+#[actix_web::test]
+async fn test_http_oidc_callback_applies_binding_rules() {
+    let state = "p3a-callback-state";
+    clear_oidc_exchange_mock(state);
+
+    let service = AclService::new();
+    let management_secret = bootstrap_secret(&service);
+    let app = create_test_app_with_acl(service).await;
+
+    let req = test::TestRequest::put()
+        .uri("/v1/acl/auth-method")
+        .insert_header(("X-Consul-Token", management_secret.clone()))
+        .set_json(serde_json::json!({
+            "Name": "p3a-oidc",
+            "Type": "oidc",
+            "Config": serde_json::to_value(oidc_auth_method_config().expect("oidc config"))
+                .expect("serializable config"),
+        }))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
+
+    for (bind_type, bind_name, bind_vars) in [
+        ("service", "${value.service}", None),
+        ("node", "${value.node}", None),
+        (
+            "templated-policy",
+            "builtin/service",
+            Some(serde_json::json!({"name": "${value.service}"})),
+        ),
+    ] {
+        let mut payload = serde_json::json!({
+            "AuthMethod": "p3a-oidc",
+            "Selector": "value.service matches \"^API\"",
+            "BindType": bind_type,
+            "BindName": bind_name,
+        });
+        if let Some(vars) = bind_vars {
+            payload["BindVars"] = vars;
+        }
+        let req = test::TestRequest::put()
+            .uri("/v1/acl/binding-rule")
+            .insert_header(("X-Consul-Token", management_secret.clone()))
+            .set_json(payload)
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, req).await.status(),
+            200,
+            "create {bind_type} binding rule"
+        );
+    }
+
+    mock_oidc_exchange(
+        state,
+        "p3a-oidc",
+        HashMap::from([
+            ("service".to_string(), serde_json::json!("API-Gateway")),
+            ("node".to_string(), serde_json::json!("Node-A")),
+        ]),
+    );
+
+    let req = test::TestRequest::post()
+        .uri("/v1/acl/oidc/callback")
+        .set_json(serde_json::json!({
+            "AuthMethod": "p3a-oidc",
+            "State": state,
+            "Code": "auth-code",
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200, "mocked OIDC callback should succeed");
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["ServiceIdentities"][0]["ServiceName"], "api-gateway");
+    assert_eq!(body["NodeIdentities"][0]["NodeName"], "node-a");
+    assert_eq!(body["NodeIdentities"][0]["Datacenter"], "dc1");
+    assert_eq!(
+        body["TemplatedPolicies"][0]["TemplateName"],
+        "builtin/service"
+    );
+    assert_eq!(
+        body["TemplatedPolicies"][0]["TemplateVariables"]["name"],
+        "api-gateway"
+    );
+    clear_oidc_exchange_mock(state);
+}
+
 // ========================================================================
 // Keyring HTTP Tests
 // ========================================================================
@@ -4407,6 +4498,157 @@ async fn test_http_acl_login_applies_role_binding_rule() {
     assert_eq!(roles[0]["Name"], "login-test-role");
 }
 
+/// `POST /v1/acl/login` - with ACLs enabled, a signed JWT drives selectors and
+/// all five binding types surface on the minted token.
+#[actix_web::test]
+async fn test_http_acl_login_applies_all_binding_types_when_enabled() {
+    let service = AclService::new();
+    let management_secret = bootstrap_secret(&service);
+    let app = create_test_app_with_acl(service).await;
+
+    let req = test::TestRequest::put()
+        .uri("/v1/acl/policy")
+        .insert_header(("X-Consul-Token", management_secret.clone()))
+        .set_json(serde_json::json!({
+            "Name": "platform",
+            "Rules": "service_prefix \"\" { policy = \"read\" }",
+        }))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
+
+    let req = test::TestRequest::put()
+        .uri("/v1/acl/role")
+        .insert_header(("X-Consul-Token", management_secret.clone()))
+        .set_json(serde_json::json!({"Name": "p3a-role"}))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
+
+    let config = serde_json::to_value(jwt_auth_method_config().expect("jwt config"))
+        .expect("serializable config");
+    let req = test::TestRequest::put()
+        .uri("/v1/acl/auth-method")
+        .insert_header(("X-Consul-Token", management_secret.clone()))
+        .set_json(serde_json::json!({
+            "Name": "p3a-login",
+            "Type": "jwt",
+            "Config": config,
+        }))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 200);
+
+    for (bind_type, bind_name, bind_vars) in [
+        ("policy", "${value.team_name}", None),
+        ("role", "p3a-role", None),
+        ("service", "${value.team_name}", None),
+        ("node", "${value.team_name}", None),
+        (
+            "templated-policy",
+            "builtin/service",
+            Some(serde_json::json!({"name": "${value.team_name}"})),
+        ),
+    ] {
+        let mut payload = serde_json::json!({
+            "AuthMethod": "p3a-login",
+            "Selector": "value.team_name == \"platform\"",
+            "BindType": bind_type,
+            "BindName": bind_name,
+        });
+        if let Some(vars) = bind_vars {
+            payload["BindVars"] = vars;
+        }
+        let req = test::TestRequest::put()
+            .uri("/v1/acl/binding-rule")
+            .insert_header(("X-Consul-Token", management_secret.clone()))
+            .set_json(payload)
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, req).await.status(),
+            200,
+            "create {bind_type} binding rule"
+        );
+    }
+
+    let req = test::TestRequest::post()
+        .uri("/v1/acl/login")
+        .set_json(serde_json::json!({
+            "AuthMethod": "p3a-login",
+            "BearerToken": signed_test_jwt(3600),
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200, "signed JWT login should succeed");
+    let body: serde_json::Value = test::read_body_json(resp).await;
+
+    assert!(
+        body["Policies"]
+            .as_array()
+            .is_some_and(|policies| policies.iter().any(|p| p["Name"] == "platform"))
+    );
+    assert!(
+        body["Roles"]
+            .as_array()
+            .is_some_and(|roles| roles.iter().any(|r| r["Name"] == "p3a-role"))
+    );
+    assert_eq!(body["ServiceIdentities"][0]["ServiceName"], "platform");
+    assert_eq!(body["NodeIdentities"][0]["NodeName"], "platform");
+    assert_eq!(body["NodeIdentities"][0]["Datacenter"], "dc1");
+    assert_eq!(
+        body["TemplatedPolicies"][0]["TemplateName"],
+        "builtin/service"
+    );
+    assert_eq!(
+        body["TemplatedPolicies"][0]["TemplateVariables"]["name"],
+        "platform"
+    );
+}
+
+/// Binding rules are validated at the HTTP boundary on create and update.
+#[actix_web::test]
+async fn test_http_binding_rule_validation_returns_400() {
+    let app = create_test_app().await;
+
+    let req = test::TestRequest::put()
+        .uri("/v1/acl/binding-rule")
+        .set_json(serde_json::json!({
+            "AuthMethod": "am",
+            "BindType": "bogus",
+            "BindName": "name",
+        }))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 400);
+
+    let req = test::TestRequest::put()
+        .uri("/v1/acl/binding-rule")
+        .set_json(serde_json::json!({
+            "AuthMethod": "am",
+            "BindType": "service",
+            "BindName": "${value.service}",
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200);
+    let rule: serde_json::Value = test::read_body_json(resp).await;
+    let id = rule["ID"].as_str().expect("binding rule ID");
+
+    let req = test::TestRequest::put()
+        .uri(&format!("/v1/acl/binding-rule/{id}"))
+        .set_json(serde_json::json!({
+            "AuthMethod": "am",
+            "BindType": "service",
+            "BindName": "Bad Name",
+        }))
+        .to_request();
+    assert_eq!(test::call_service(&app, req).await.status(), 400);
+
+    let req = test::TestRequest::get()
+        .uri(&format!("/v1/acl/binding-rule/{id}"))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200);
+    let after: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(after["BindName"], "${value.service}");
+}
+
 /// `POST /v1/acl/login` - login against a nonexistent auth method returns 404.
 #[actix_web::test]
 async fn test_http_acl_login_nonexistent_auth_method() {
@@ -4428,6 +4670,88 @@ fn bootstrap_secret(service: &AclService) -> String {
         .find_bootstrap_token()
         .and_then(|token| token.secret_id)
         .expect("bootstrap token should exist")
+}
+
+/// Data-level ACL filtering on KV recursive reads: a token scoped to `web/`
+/// sees only those keys, and the response carries the upstream filtered header.
+#[actix_web::test]
+async fn test_http_kv_recurse_acl_data_filtering() {
+    let service = AclService::new();
+    let mgmt = bootstrap_secret(&service);
+    let policy = service
+        .create_policy(
+            "kv-web-read",
+            "",
+            r#"key_prefix "web/" { policy = "read" }"#,
+            None,
+        )
+        .await
+        .expect("create kv policy");
+    let token = service
+        .create_token("kv-web-token", vec![policy.name], vec![], false, None)
+        .await;
+    let scoped = token.secret_id.expect("secret");
+    let app = create_test_app_with_acl(service).await;
+
+    // Seed two keys with the management token (has key:write).
+    for uri in ["/v1/kv/web/app", "/v1/kv/secret/db"] {
+        let req = test::TestRequest::put()
+            .uri(uri)
+            .insert_header(("X-Consul-Token", mgmt.clone()))
+            .set_payload("value")
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "management token must be able to write {uri}"
+        );
+    }
+
+    // Scoped token sees only `web/` keys via ?recurse.
+    let req = test::TestRequest::get()
+        .uri("/v1/kv/?recurse")
+        .insert_header(("X-Consul-Token", scoped.clone()))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get("X-Consul-Results-Filtered-By-ACLs")
+            .and_then(|v| v.to_str().ok()),
+        Some("true"),
+        "filtered header must be present when rows were removed"
+    );
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    let keys: Vec<&str> = body
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|p| p["Key"].as_str().unwrap())
+        .collect();
+    assert!(keys.contains(&"web/app"), "readable key must be present");
+    assert!(
+        !keys.iter().any(|k| k.starts_with("secret/")),
+        "denied key must be removed"
+    );
+
+    // The management token sees everything and gets no filtered header.
+    let req = test::TestRequest::get()
+        .uri("/v1/kv/?recurse")
+        .insert_header(("X-Consul-Token", mgmt))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert!(
+        resp.headers()
+            .get("X-Consul-Results-Filtered-By-ACLs")
+            .is_none()
+    );
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(
+        body.as_array().unwrap().len(),
+        2,
+        "management sees all keys"
+    );
 }
 
 async fn read_only_acl_token(service: &AclService) -> AclToken {

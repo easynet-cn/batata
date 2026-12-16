@@ -16,7 +16,7 @@ cd "$RUN_DIR"
 
 REGISTRY_URL="http://127.0.0.1:${REGISTRY_PORT:-18848}"
 GW_URL="http://127.0.0.1:${GW_PORT:-48080}"
-# Nacos 3.2+ removed legacy v2 Admin APIs; opt-in 3.3.0 baselines use v3 Admin.
+# Nacos 3.2+ removed legacy v2 Admin APIs; the active 3.3.1 baseline uses v3 Admin.
 REGISTRY_API="${REGISTRY_API:-admin-v2}"
 if [ "$REGISTRY_API" = "admin-v3" ]; then
   CONFIG_PATH="/nacos/v3/admin/cs/config"

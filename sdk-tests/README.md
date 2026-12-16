@@ -53,7 +53,7 @@ sdk-tests/
 │       ├── ApolloConfigItemTest.java         # Config item CRUD (6 tests)
 │       └── ApolloConfigReleaseTest.java      # Config release & client (5 tests)
 ├── nacos-go-tests/            # Official Nacos Go SDK tests (33 tests)
-│   ├── go.mod                 # nacos-sdk-go/v2 v2.3.5 pinned
+│   ├── go.mod                 # nacos-sdk-go/v2 v2.3.6 pinned
 │   ├── config_wire_test.go    # Config publish/get/CAS/tag/beta/namespace
 │   ├── config_subscribe_test.go # Listener + gray-label connection setup
 │   ├── naming_wire_test.go    # Register/batch/subscribe/select/isolation

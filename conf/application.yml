@@ -658,7 +658,7 @@ batata.otel.export_timeout_secs: 10
 
 batata.plugin.consul.enabled: false
 batata.plugin.consul.port: 8500
-batata.plugin.consul.version: 1.22.5
+batata.plugin.consul.version: 2.1.1
 batata.plugin.consul.datacenter: dc1
 #batata.plugin.consul.primary_datacenter: dc1
 # Node name for this agent (defaults to system hostname if not set, like Consul's -node flag)
@@ -683,7 +683,7 @@ batata.plugin.apollo.enabled: false
 # Apollo HTTP server port (default: 8080, same as Apollo's default port)
 batata.plugin.apollo.port: 8080
 # Supported Apollo version, exposed via /v3/admin/core/state as `apollo_version`
-batata.plugin.apollo.version: 2.5.1
+batata.plugin.apollo.version: 3.1.0
 # Apollo HTTP workers (0 = auto-detect based on CPU cores)
 #batata.plugin.apollo.http.workers: 0
 

@@ -6,6 +6,7 @@ use batata_common::datetime::DateTimeExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::sync::Mutex;
 use std::sync::RwLock;
 
 use actix_web::{HttpRequest, HttpResponse, web};
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
+use crate::acl_selector::{SelectorContext, matches_selector, validate_selector};
 use crate::acl_store::AclStore;
 use crate::consul_meta::{ConsulResponseMeta, consul_ok};
 use crate::index_provider::{ConsulIndexProvider, ConsulTable};
@@ -29,6 +31,10 @@ pub const X_CONSUL_TOKEN: &str = "X-Consul-Token";
 pub const CONSUL_TOKEN_QUERY: &str = "token";
 /// Well-known accessor ID for the bootstrap management token
 pub const BOOTSTRAP_ACCESSOR_ID: &str = "00000000-0000-0000-0000-000000000001";
+/// Well-known accessor ID for Consul's anonymous token.
+pub const ANONYMOUS_ACCESSOR_ID: &str = "00000000-0000-0000-0000-000000000002";
+/// Well-known secret ID for Consul's anonymous token.
+pub const ANONYMOUS_SECRET: &str = "anonymous";
 /// Placeholder returned instead of secrets when the caller lacks `acl:write`.
 /// Matches upstream `aclfilter.RedactedToken`.
 pub const ACL_REDACTED_SECRET: &str = "<hidden>";
@@ -134,6 +140,15 @@ pub struct AclToken {
     pub policies: Vec<PolicyLink>,
     /// The `roles` field.
     pub roles: Vec<RoleLink>,
+    /// Service identities granted by auth-method binding rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_identities: Option<Vec<ServiceIdentity>>,
+    /// Node identities granted by auth-method binding rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_identities: Option<Vec<NodeIdentity>>,
+    /// Templated policies granted by auth-method binding rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub templated_policies: Option<Vec<TemplatedPolicyLink>>,
     /// The `local` field.
     pub local: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -273,7 +288,11 @@ pub struct AuthMethod {
     pub namespace: Option<String>,
 }
 
-/// Parsed ACL rules for authorization checks
+/// Parsed ACL rules for authorization checks.
+///
+/// Exact and prefix rules are kept in the same vec but tagged by
+/// `ResourceRule::exact`; authorization follows Consul's two-level semantics:
+/// merge all policies per rule key, then prefer exact over longest prefix.
 #[derive(Clone, Debug, Default)]
 pub struct ParsedRules {
     /// The `agent_rules` field.
@@ -288,9 +307,25 @@ pub struct ParsedRules {
     pub session_rules: Vec<ResourceRule>,
     /// The `query_rules` field.
     pub query_rules: Vec<ResourceRule>,
+    /// The `event_rules` field.
+    pub event_rules: Vec<ResourceRule>,
+    /// The `identity_rules` field.
+    pub identity_rules: Vec<ResourceRule>,
+    /// Scalar `operator = "..."`.
+    pub operator_rules: Vec<ResourceRule>,
+    /// Scalar `keyring = "..."`.
+    pub keyring_rules: Vec<ResourceRule>,
+    /// Scalar `mesh = "..."`.
+    pub mesh_rules: Vec<ResourceRule>,
+    /// Scalar `peering = "..."`.
+    pub peering_rules: Vec<ResourceRule>,
+    /// Scalar `namespace = "..."`.
+    pub namespace_rules: Vec<ResourceRule>,
     /// ACL administration rules (`acl = "write"` / `acl = "read"`).
     /// Guards `/v1/acl/**` control-plane endpoints.
     pub acl_rules: Vec<ResourceRule>,
+    /// Policy strings that are not valid Consul access levels.
+    pub invalid_policy_values: Vec<String>,
 }
 
 /// Single resource rule
@@ -304,39 +339,83 @@ pub struct ResourceRule {
     pub exact: bool,
 }
 
-/// Rule policy type
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Rule policy type, matching upstream Consul's four access levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RulePolicy {
-    /// The `Read` variant.
-    Read,
-    /// The `Write` variant.
-    Write,
-    /// The `Deny` variant.
+    /// Explicit denial; wins over other policies on the same rule key.
     Deny,
+    /// Read-only access.
+    Read,
+    /// Read + list access (Consul's `list` policy).
+    List,
+    /// Read + list + write access.
+    Write,
+}
+
+impl RulePolicy {
+    /// Parse an access level using upstream's exact vocabulary.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "deny" => Ok(Self::Deny),
+            "read" => Ok(Self::Read),
+            "list" => Ok(Self::List),
+            "write" => Ok(Self::Write),
+            other => Err(format!("{:?} is not a valid access level", other)),
+        }
+    }
+
+    /// Parse the configurable default policy (`allow` maps to full access).
+    pub fn parse_default(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "allow" => Ok(Self::Write),
+            "deny" => Ok(Self::Deny),
+            other => Self::parse(other),
+        }
+    }
+
+    /// Upstream precedence among two rules with the same key:
+    /// `deny > write > list > read`.
+    pub fn precedence(self) -> u8 {
+        match self {
+            Self::Deny => 4,
+            Self::Write => 3,
+            Self::List => 2,
+            Self::Read => 1,
+        }
+    }
+
+    /// Choose the winning policy for one rule key across all linked policies.
+    pub fn stronger(self, other: Self) -> Self {
+        if self.precedence() >= other.precedence() {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// Read access is granted by read, list and write.
+    pub fn allows_read(self) -> bool {
+        matches!(self, Self::Read | Self::List | Self::Write)
+    }
+
+    /// List access is granted by list and write.
+    pub fn allows_list(self) -> bool {
+        matches!(self, Self::List | Self::Write)
+    }
+
+    /// Write access is granted only by write.
+    pub fn allows_write(self) -> bool {
+        matches!(self, Self::Write)
+    }
 }
 
 impl std::str::FromStr for RulePolicy {
     type Err = std::convert::Infallible;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(match s.to_lowercase().as_str() {
-            "read" => RulePolicy::Read,
-            "write" => RulePolicy::Write,
-            "deny" => RulePolicy::Deny,
-            _ => RulePolicy::Deny,
-        })
-    }
-}
-
-impl RulePolicy {
-    /// The `allows_read` method.
-    pub fn allows_read(&self) -> bool {
-        matches!(self, RulePolicy::Read | RulePolicy::Write)
-    }
-
-    /// The `allows_write` method.
-    pub fn allows_write(&self) -> bool {
-        matches!(self, RulePolicy::Write)
+        // Lenient fallback preserves callers that historically treated an
+        // unknown policy as deny; rule validation uses `parse()` to reject it.
+        Ok(Self::parse(s).unwrap_or(Self::Deny))
     }
 }
 
@@ -359,6 +438,10 @@ pub enum ResourceType {
     Session,
     /// The `Query` variant.
     Query,
+    /// The `Event` variant.
+    Event,
+    /// The `Identity` variant.
+    Identity,
     /// The `Namespace` variant.
     Namespace,
     /// The `Peering` variant.
@@ -367,6 +450,17 @@ pub enum ResourceType {
     Mesh,
     /// ACL control-plane administration (token/policy/role CRUD).
     Acl,
+}
+
+/// Access level required by an operation, mirroring upstream AccessLevel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccessLevel {
+    /// Read a single object.
+    Read,
+    /// List objects (implies read).
+    List,
+    /// Create/update/delete.
+    Write,
 }
 
 /// ACL authorization result
@@ -396,6 +490,162 @@ impl AuthzResult {
     }
 }
 
+/// Per-request ACL filter for Consul list endpoints.
+///
+/// Upstream Consul enforces ACLs per result element on list endpoints (see
+/// `agent/structs/aclfilter/filter.go`): each node/service/key/session/check is
+/// kept only when the resolved token has `Read` access to that specific name.
+/// When at least one element is dropped, the HTTP layer emits
+/// `X-Consul-Results-Filtered-By-ACLs: true`; the header is suppressed for
+/// anonymous requests (`maskResultsFilteredByACLs` in `agent/consul/rpc.go`).
+///
+/// This replaces the previous blanket allow/deny gate on list endpoints, so a
+/// token that may read only a subset no longer receives 403 for the whole
+/// request — it receives the subset it is allowed to see.
+pub struct ListAclFilter<'a> {
+    acl: &'a AclService,
+    enabled: bool,
+    token: Option<AclToken>,
+    removed: bool,
+    anonymous: bool,
+    invalid: bool,
+}
+
+impl<'a> ListAclFilter<'a> {
+    /// Resolve the request token once and build a per-element filter.
+    ///
+    /// Token precedence matches [`AclService::resolve_request_token`]. When no
+    /// token is supplied the anonymous token is used, mirroring upstream's
+    /// `ResolveToken("")`. An explicitly supplied but unknown/expired token is
+    /// flagged invalid so callers can fail closed with 403.
+    pub fn new(acl: &'a AclService, req: &HttpRequest) -> Self {
+        if !acl.is_enabled() {
+            return Self {
+                acl,
+                enabled: false,
+                token: None,
+                removed: false,
+                anonymous: false,
+                invalid: false,
+            };
+        }
+        let supplied = AclService::extract_token(req)
+            .or_else(|| acl.agent_token("default").filter(|t| !t.is_empty()));
+        let token = match &supplied {
+            Some(secret) => acl.get_token(secret),
+            None => acl.get_token(ANONYMOUS_SECRET),
+        };
+        let invalid = supplied.is_some() && token.is_none();
+        let anonymous = token
+            .as_ref()
+            .map(|t| {
+                t.accessor_id == ANONYMOUS_ACCESSOR_ID
+                    || t.secret_id.as_deref() == Some(ANONYMOUS_SECRET)
+            })
+            .unwrap_or(true);
+        Self {
+            acl,
+            enabled: true,
+            token,
+            removed: false,
+            anonymous,
+            invalid,
+        }
+    }
+
+    /// True when an explicitly supplied token is unknown or expired; list
+    /// handlers must reject such requests with 403 (upstream ResolveToken error).
+    pub fn invalid_token(&self) -> bool {
+        self.invalid
+    }
+
+    /// True when per-element ACL filtering is active.
+    pub fn active(&self) -> bool {
+        self.enabled
+    }
+
+    /// Check `Read` access for a single result element.
+    pub fn allows(&self, resource: ResourceType, name: &str) -> bool {
+        self.allows_at(resource, name, AccessLevel::Read)
+    }
+
+    /// Check an explicit access level for a single result element. Used by
+    /// endpoints whose filter semantics differ from plain read (e.g. upstream
+    /// prepared-query filtering checks `acl:write` for management tokens).
+    pub fn allows_at(&self, resource: ResourceType, name: &str, access: AccessLevel) -> bool {
+        if !self.enabled {
+            return true;
+        }
+        match &self.token {
+            Some(token) => {
+                self.acl
+                    .authorize_with_level(token, resource, name, access)
+                    .allowed
+            }
+            None => false,
+        }
+    }
+
+    /// Retain vector elements the token may read, tracking whether any were
+    /// dropped so the response header can be set.
+    pub fn retain_vec<T, F>(&mut self, items: &mut Vec<T>, resource: ResourceType, name: F)
+    where
+        F: Fn(&T) -> &str,
+    {
+        if !self.enabled {
+            return;
+        }
+        let before = items.len();
+        items.retain(|item| self.allows(resource.clone(), name(item)));
+        if items.len() < before {
+            self.removed = true;
+        }
+    }
+
+    /// Record that at least one element was removed by a caller-driven filter
+    /// (for endpoints whose result shape is not handled by `retain_vec`/`retain_map`).
+    pub fn mark_removed(&mut self) {
+        self.removed = true;
+    }
+
+    /// Retain hash-map entries the token may read (map key = resource name).
+    pub fn retain_map<V>(&mut self, items: &mut HashMap<String, V>, resource: ResourceType) {
+        self.retain_map_by(items, resource, |name, _| name.to_string());
+    }
+
+    /// Retain hash-map entries by a resource name derived from key/value.
+    /// Used when the map key is not the ACL resource name (e.g. agent services
+    /// are keyed by service ID but authorized by service name).
+    pub fn retain_map_by<V, F>(
+        &mut self,
+        items: &mut HashMap<String, V>,
+        resource: ResourceType,
+        name: F,
+    ) where
+        F: Fn(&str, &V) -> String,
+    {
+        if !self.enabled {
+            return;
+        }
+        let before = items.len();
+        items.retain(|k, v| self.allows(resource.clone(), &name(k, v)));
+        if items.len() < before {
+            self.removed = true;
+        }
+    }
+
+    /// Apply upstream filtered-results header semantics to response metadata.
+    /// The header is emitted only when ACLs are active, rows were actually
+    /// removed, and the request token is not anonymous.
+    pub fn finish(self, meta: ConsulResponseMeta) -> ConsulResponseMeta {
+        if self.enabled && self.removed && !self.anonymous {
+            meta.with_acl_filtered()
+        } else {
+            meta
+        }
+    }
+}
+
 /// ACL Service for managing tokens and policies.
 ///
 /// Storage is handled by `AclStore`:
@@ -414,6 +664,8 @@ pub struct AclService {
     /// Wrapped in `Arc` so clones of the service (actix `web::Data`, Raft
     /// helpers) share the same values as the authorization path.
     agent_tokens: Arc<RwLock<HashMap<String, String>>>,
+    /// Serializes first-bootstrap creation across request handlers.
+    bootstrap_lock: Arc<Mutex<()>>,
 }
 
 impl Default for AclService {
@@ -426,12 +678,13 @@ impl AclService {
     /// The `new` associated function.
     pub fn new() -> Self {
         let store = AclStore::memory();
-        let mut svc = Self {
+        let svc = Self {
             enabled: true,
             default_policy: RulePolicy::Deny,
             store,
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
+            bootstrap_lock: Arc::new(Mutex::new(())),
         };
         svc.init_bootstrap(None);
         svc
@@ -441,12 +694,13 @@ impl AclService {
     /// Similar to Consul's `acl.tokens.initial_management` config.
     pub fn with_initial_management_token(token: String) -> Self {
         let store = AclStore::memory();
-        let mut svc = Self {
+        let svc = Self {
             enabled: true,
             default_policy: RulePolicy::Deny,
             store,
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
+            bootstrap_lock: Arc::new(Mutex::new(())),
         };
         svc.init_bootstrap(Some(token));
         svc
@@ -460,7 +714,32 @@ impl AclService {
             store: AclStore::memory(),
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
+            bootstrap_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Override `default_policy`, matching upstream `acl.default_policy`.
+    pub fn with_default_policy(mut self, policy: RulePolicy) -> Self {
+        self.default_policy = policy;
+        self
+    }
+
+    /// Create an enabled ACL service that has not been bootstrapped yet.
+    ///
+    /// Upstream only creates the management token on the first
+    /// `PUT /v1/acl/bootstrap` unless `initial_management` is configured.
+    pub fn unbootstrapped() -> Self {
+        let store = AclStore::memory();
+        let svc = Self {
+            enabled: true,
+            default_policy: RulePolicy::Deny,
+            store,
+            raft_node: None,
+            agent_tokens: Arc::new(RwLock::new(HashMap::new())),
+            bootstrap_lock: Arc::new(Mutex::new(())),
+        };
+        svc.ensure_anonymous_token();
+        svc
     }
 
     /// Create an enabled ACL service with RocksDB as single source of truth.
@@ -477,17 +756,20 @@ impl AclService {
         // Check if bootstrap token already exists in RocksDB
         let loaded_bootstrap = store.has_token_by_accessor(BOOTSTRAP_ACCESSOR_ID);
 
-        let mut svc = Self {
+        let svc = Self {
             enabled: true,
             default_policy: RulePolicy::Deny,
             store,
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
+            bootstrap_lock: Arc::new(Mutex::new(())),
         };
 
-        // Only create bootstrap token/policy if not already in RocksDB
-        if !loaded_bootstrap {
-            svc.init_bootstrap(initial_management_token);
+        svc.ensure_anonymous_token();
+        // Only create the management token eagerly when an operator supplied
+        // `initial_management`; otherwise the first bootstrap request mints it.
+        if !loaded_bootstrap && let Some(token) = initial_management_token {
+            svc.init_bootstrap(Some(token));
         }
 
         let counts = svc.store_counts();
@@ -559,7 +841,89 @@ impl AclService {
             .cloned()
     }
 
-    fn init_bootstrap(&mut self, initial_management_token: Option<String>) {
+    /// Ensure Consul's anonymous token exists. It carries no policies, so
+    /// unauthenticated requests still fall through to `default_policy`.
+    pub fn ensure_anonymous_token(&self) {
+        if self.store.has_token_by_accessor(ANONYMOUS_ACCESSOR_ID) {
+            return;
+        }
+        let now = batata_common::datetime::Utc::now().to_rfc3339();
+        let token = AclToken {
+            accessor_id: ANONYMOUS_ACCESSOR_ID.to_string(),
+            secret_id: Some(ANONYMOUS_SECRET.to_string()),
+            description: "Anonymous Token".to_string(),
+            policies: vec![],
+            roles: vec![],
+            service_identities: None,
+            node_identities: None,
+            templated_policies: None,
+            local: false,
+            expiration_time: None,
+            expiration_ttl: None,
+            create_time: now.clone(),
+            modify_time: now,
+        };
+        self.store.put_token(ANONYMOUS_SECRET, &token);
+    }
+
+    /// Create the initial management token, or return the persisted one.
+    /// Serialized so concurrent bootstrap requests cannot mint two tokens.
+    pub async fn ensure_bootstrap(&self) -> Option<AclToken> {
+        if let Some(token) = self.find_bootstrap_token() {
+            return Some(token);
+        }
+        if !self.enabled {
+            return None;
+        }
+        let created = {
+            let _guard = self
+                .bootstrap_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(token) = self.find_bootstrap_token() {
+                return Some(token);
+            }
+            self.init_bootstrap(None);
+            self.find_bootstrap_token()
+        };
+        if let Some(token) = &created {
+            self.replicate_bootstrap(token).await;
+        }
+        created
+    }
+
+    /// Replicate the lazily created management policy/token so followers can
+    /// authenticate with the returned SecretID immediately.
+    async fn replicate_bootstrap(&self, token: &AclToken) {
+        let Some(raft) = &self.raft_node else {
+            return;
+        };
+        if let Some(policy) = self.get_policy("global-management") {
+            let policy_json = serde_json::to_string(&policy).unwrap_or_default();
+            if let Err(e) = raft
+                .write(ConsulRaftRequest::ACLPolicySet {
+                    id: policy.id.clone(),
+                    policy_json,
+                })
+                .await
+            {
+                error!("Raft ACL bootstrap policy replication failed: {}", e);
+            }
+        }
+        let token_json = serde_json::to_string(token).unwrap_or_default();
+        if let Err(e) = raft
+            .write(ConsulRaftRequest::ACLTokenSet {
+                accessor_id: token.accessor_id.clone(),
+                token_json,
+            })
+            .await
+        {
+            error!("Raft ACL bootstrap token replication failed: {}", e);
+        }
+    }
+
+    fn init_bootstrap(&self, initial_management_token: Option<String>) {
+        self.ensure_anonymous_token();
         // Create global-management policy
         let mgmt_policy = AclPolicy {
             id: "00000000-0000-0000-0000-000000000001".to_string(),
@@ -573,6 +937,13 @@ node_prefix "" { policy = "write" }
 service_prefix "" { policy = "write" }
 session_prefix "" { policy = "write" }
 query_prefix "" { policy = "write" }
+event_prefix "" { policy = "write" }
+identity_prefix "" { policy = "write" }
+namespace = "write"
+operator = "write"
+keyring = "write"
+mesh = "write"
+peering = "write"
 "#
             .to_string(),
             datacenters: None,
@@ -599,6 +970,9 @@ query_prefix "" { policy = "write" }
                 name: "global-management".to_string(),
             }],
             roles: vec![],
+            service_identities: None,
+            node_identities: None,
+            templated_policies: None,
             local: false,
             expiration_time: None,
             expiration_ttl: None,
@@ -679,12 +1053,39 @@ query_prefix "" { policy = "write" }
         Some(token)
     }
 
-    /// Create a new token
+    /// Create a new token without auth-method identity bindings.
     pub async fn create_token(
         &self,
         description: &str,
         policies: Vec<String>,
         roles: Vec<String>,
+        local: bool,
+        expiration_ttl: Option<&str>,
+    ) -> AclToken {
+        self.create_token_with_bindings(
+            description,
+            policies,
+            roles,
+            None,
+            None,
+            None,
+            local,
+            expiration_ttl,
+        )
+        .await
+    }
+
+    /// Create a token with policy, role, service/node identity and templated
+    /// policy bindings produced by an auth-method login.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_token_with_bindings(
+        &self,
+        description: &str,
+        policies: Vec<String>,
+        roles: Vec<String>,
+        service_identities: Option<Vec<ServiceIdentity>>,
+        node_identities: Option<Vec<NodeIdentity>>,
+        templated_policies: Option<Vec<TemplatedPolicyLink>>,
         local: bool,
         expiration_ttl: Option<&str>,
     ) -> AclToken {
@@ -736,6 +1137,9 @@ query_prefix "" { policy = "write" }
             description: description.to_string(),
             policies: policy_links,
             roles: role_links,
+            service_identities: service_identities.filter(|ids| !ids.is_empty()),
+            node_identities: node_identities.filter(|ids| !ids.is_empty()),
+            templated_policies: templated_policies.filter(|links| !links.is_empty()),
             local,
             expiration_time,
             expiration_ttl: expiration_ttl_nanos,
@@ -816,6 +1220,9 @@ query_prefix "" { policy = "write" }
         rules: &str,
         datacenters: Option<Vec<String>>,
     ) -> Result<AclPolicy, String> {
+        // Upstream validates HCL rules before persisting a policy.
+        self.validate_rules(rules)?;
+
         // Consul enforces unique policy names
         if self.store.policy_name_exists(name) {
             return Err(format!(
@@ -1211,55 +1618,85 @@ query_prefix "" { policy = "write" }
         self.store.list_auth_methods()
     }
 
+    /// Read a double-quoted value at `i`, advancing past the closing quote.
+    fn read_quoted(cleaned: &str, bytes: &[u8], i: &mut usize) -> Option<String> {
+        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+        if *i >= bytes.len() || bytes[*i] != b'"' {
+            return None;
+        }
+        *i += 1;
+        let start = *i;
+        while *i < bytes.len() && bytes[*i] != b'"' {
+            *i += 1;
+        }
+        if *i >= bytes.len() {
+            return None;
+        }
+        let value = cleaned[start..*i].to_string();
+        *i += 1;
+        Some(value)
+    }
+
+    /// Extract `policy = "value"` from a rule block body.
+    fn extract_policy(body: &str) -> Option<&str> {
+        let at = body.find("policy")? + "policy".len();
+        let rest = body.get(at..)?;
+        let eq = rest.find('=')?;
+        let value = rest.get(eq + 1..)?.trim_start();
+        value.strip_prefix('"')?.split('"').next()
+    }
+
+    /// Route a parsed rule to its resource bucket.
+    fn push_rule(parsed: &mut ParsedRules, ident: &str, rule: ResourceRule) {
+        match ident {
+            "agent" => parsed.agent_rules.push(rule),
+            "key" => parsed.key_rules.push(rule),
+            "node" => parsed.node_rules.push(rule),
+            "service" => parsed.service_rules.push(rule),
+            "session" => parsed.session_rules.push(rule),
+            "query" => parsed.query_rules.push(rule),
+            "event" => parsed.event_rules.push(rule),
+            "identity" => parsed.identity_rules.push(rule),
+            "operator" => parsed.operator_rules.push(rule),
+            "keyring" => parsed.keyring_rules.push(rule),
+            "mesh" => parsed.mesh_rules.push(rule),
+            "peering" => parsed.peering_rules.push(rule),
+            "namespace" => parsed.namespace_rules.push(rule),
+            "acl" => parsed.acl_rules.push(rule),
+            _ => {}
+        }
+    }
+
     /// Parse policy rules into structured format.
-    /// Supports both single-line and multi-line Consul HCL blocks:
-    ///   service "web" { policy = "write" }
-    ///   service_prefix "" {
-    ///     policy = "read"
-    ///   }
+    ///
+    /// Supports Consul's brace blocks (`service "web" { policy = "write" }`)
+    /// and global scalar rules (`acl = "write"`, `operator = "read"`, ...).
+    /// Invalid access levels are recorded in `invalid_policy_values` so policy
+    /// creation can reject them like upstream `PolicyRules.Validate()`.
     pub fn parse_rules(&self, rules: &str) -> ParsedRules {
         let mut parsed = ParsedRules::default();
 
-        // Upstream Consul expresses ACL administration as a bare `acl = "write"`
-        // / `acl = "read"` scalar (see agent/consul/acl_endpoint_test.go), not a
-        // brace block. Parse that form separately before the block scanner.
-        for line in rules.lines() {
-            let line = line.trim();
-            if let Some(value) = line.strip_prefix("acl") {
-                let value = value.trim_start().strip_prefix('=').map(str::trim_start);
-                if let Some(value) = value {
-                    let policy = value
-                        .trim_matches('"')
-                        .parse::<RulePolicy>()
-                        .unwrap_or(RulePolicy::Deny);
-                    if policy != RulePolicy::Deny {
-                        parsed.acl_rules.push(ResourceRule {
-                            prefix: String::new(),
-                            policy,
-                            exact: true,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Strip line comments and collapse to a stream for brace matching.
+        // Strip comments while preserving quoted names.
         let cleaned: String = rules
             .lines()
-            .map(|l| {
-                let l = l.trim();
-                // Bare `acl = "write"` scalars were parsed above. Leaving them
-                // in the block stream makes the scanner treat the quote around
-                // the value as a block name and swallow every following block.
-                let is_acl_scalar = l
-                    .strip_prefix("acl")
-                    .and_then(|rest| rest.trim_start().strip_prefix('='))
-                    .is_some();
-                if l.starts_with('#') || is_acl_scalar {
-                    ""
-                } else {
-                    l
+            .map(|line| {
+                let mut out = String::new();
+                let mut in_string = false;
+                let mut prev = '\0';
+                for ch in line.chars() {
+                    if ch == '"' {
+                        in_string = !in_string;
+                        out.push(ch);
+                    } else if !in_string && (ch == '#' || (ch == '/' && prev == '/')) {
+                        break;
+                    } else {
+                        out.push(ch);
+                    }
+                    prev = ch;
                 }
+                out
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -1268,7 +1705,6 @@ query_prefix "" { policy = "write" }
         let mut i = 0;
 
         while i < bytes.len() {
-            // Skip whitespace and newlines.
             while i < bytes.len() && (bytes[i] as char).is_whitespace() {
                 i += 1;
             }
@@ -1276,48 +1712,63 @@ query_prefix "" { policy = "write" }
                 break;
             }
 
-            // Read an identifier (resource type), possibly ending with "_prefix".
             let ident_start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if i == ident_start {
-                // Unexpected character; advance to avoid infinite loop.
+            if i == ident_start || i >= bytes.len() {
                 i += 1;
                 continue;
             }
             let ident = &cleaned[ident_start..i];
 
-            // Skip whitespace before the name (quoted string).
             while i < bytes.len() && (bytes[i] as char).is_whitespace() {
                 i += 1;
             }
 
-            // Extract the quoted name.
-            let mut prefix = String::new();
-            if i < bytes.len() && bytes[i] == b'"' {
+            // Global scalar rule: `acl = "write"` / `keyring = "read"` / ...
+            if i < bytes.len() && bytes[i] == b'=' {
                 i += 1;
-                let name_start = i;
-                while i < bytes.len() && bytes[i] != b'"' {
-                    i += 1;
+                let Some(value) = Self::read_quoted(&cleaned, bytes, &mut i) else {
+                    parsed
+                        .invalid_policy_values
+                        .push("<missing policy>".to_string());
+                    continue;
+                };
+                let policy = match RulePolicy::parse(&value) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        parsed.invalid_policy_values.push(value);
+                        RulePolicy::Deny
+                    }
+                };
+                if policy == RulePolicy::List {
+                    // Upstream only allows `list` on key_prefix rules.
+                    parsed.invalid_policy_values.push("list".to_string());
                 }
-                if i < bytes.len() {
-                    prefix = cleaned[name_start..i].to_string();
-                    i += 1; // closing quote
-                }
-            }
-
-            // Skip whitespace before '{'
-            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-                i += 1;
-            }
-
-            if i >= bytes.len() || bytes[i] != b'{' {
+                Self::push_rule(
+                    &mut parsed,
+                    ident,
+                    ResourceRule {
+                        prefix: String::new(),
+                        policy,
+                        exact: true,
+                    },
+                );
                 continue;
             }
-            i += 1; // opening brace
 
-            // Find matching closing brace.
+            let prefix = Self::read_quoted(&cleaned, bytes, &mut i).unwrap_or_default();
+
+            while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'{' {
+                i += 1;
+                continue;
+            }
+            i += 1;
+
             let body_start = i;
             let mut depth = 1;
             while i < bytes.len() && depth > 0 {
@@ -1332,50 +1783,59 @@ query_prefix "" { policy = "write" }
             }
             let body = &cleaned[body_start..i];
             if i < bytes.len() {
-                i += 1; // closing brace
+                i += 1;
             }
 
-            // Parse policy from body: look for `policy = "value"`.
-            let policy = body
-                .split('=')
-                .nth(1)
-                .map(|v| v.trim().trim_matches('"').to_string())
-                .and_then(|p| p.parse::<RulePolicy>().ok())
-                .unwrap_or(RulePolicy::Deny);
-
-            // Determine resource type and whether exact or prefix match.
-            let (resource_type, exact) = if let Some(rt) = ident.strip_suffix("_prefix") {
-                (rt, false)
-            } else {
-                (ident, true)
-            };
-
-            let rule = ResourceRule {
-                prefix,
-                policy,
-                exact,
-            };
-
-            match resource_type {
-                "agent" => parsed.agent_rules.push(rule),
-                "key" => parsed.key_rules.push(rule),
-                "node" => parsed.node_rules.push(rule),
-                "service" => parsed.service_rules.push(rule),
-                "session" => parsed.session_rules.push(rule),
-                "query" => parsed.query_rules.push(rule),
-                "namespace" | "operator" | "keyring" | "peering" | "mesh" => {
-                    // Global resources are stored as key rules for now (single global match).
-                    // They use the resource name as the key and exact match.
-                    parsed.key_rules.push(rule);
+            let policy = match Self::extract_policy(body) {
+                Some(value) => match RulePolicy::parse(value) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        parsed.invalid_policy_values.push(value.to_string());
+                        RulePolicy::Deny
+                    }
+                },
+                None => {
+                    parsed
+                        .invalid_policy_values
+                        .push("<missing policy>".to_string());
+                    RulePolicy::Deny
                 }
-                _ => {}
+            };
+
+            let (resource_type, exact) = match ident.strip_suffix("_prefix") {
+                Some(rt) => (rt, false),
+                None => (ident, true),
+            };
+            if policy == RulePolicy::List && !(resource_type == "key" && !exact) {
+                parsed.invalid_policy_values.push("list".to_string());
             }
+            Self::push_rule(
+                &mut parsed,
+                resource_type,
+                ResourceRule {
+                    prefix,
+                    policy,
+                    exact,
+                },
+            );
         }
 
         parsed
     }
 
-    /// Check authorization for a resource
+    /// Reject rules upstream would reject (invalid access level or missing policy).
+    pub fn validate_rules(&self, rules: &str) -> Result<(), String> {
+        let parsed = self.parse_rules(rules);
+        match parsed.invalid_policy_values.first() {
+            Some(value) => Err(format!(
+                "Invalid ACL rules: {:?} is not a valid access level",
+                value
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Check authorization for a resource (read or write).
     pub fn authorize(
         &self,
         token: &AclToken,
@@ -1383,11 +1843,55 @@ query_prefix "" { policy = "write" }
         resource_name: &str,
         write: bool,
     ) -> AuthzResult {
+        let access = if write {
+            AccessLevel::Write
+        } else {
+            AccessLevel::Read
+        };
+        self.authorize_with_level(token, resource_type, resource_name, access)
+    }
+
+    /// Merge all linked policies for one rule key, then select exact over
+    /// longest prefix, matching upstream `policy_merger.go` + `getPolicy`.
+    fn effective_policy(rules: &[ResourceRule], resource_name: &str) -> Option<RulePolicy> {
+        let mut exact: Option<RulePolicy> = None;
+        let mut prefix: Option<RulePolicy> = None;
+        let mut prefix_len = 0usize;
+
+        for rule in rules {
+            if rule.exact {
+                if rule.prefix == resource_name {
+                    exact = Some(exact.map_or(rule.policy, |p| p.stronger(rule.policy)));
+                }
+            } else if resource_name.starts_with(&rule.prefix) {
+                if rule.prefix.len() > prefix_len {
+                    prefix_len = rule.prefix.len();
+                    prefix = Some(rule.policy);
+                } else if rule.prefix.len() == prefix_len {
+                    prefix = Some(prefix.map_or(rule.policy, |p| p.stronger(rule.policy)));
+                }
+            }
+        }
+
+        exact.or(prefix)
+    }
+
+    /// Check authorization for a resource at a specific access level.
+    pub fn authorize_with_level(
+        &self,
+        token: &AclToken,
+        resource_type: ResourceType,
+        resource_name: &str,
+        access: AccessLevel,
+    ) -> AuthzResult {
         if !self.enabled {
             return AuthzResult::allowed();
         }
+        if Self::is_token_expired(token) {
+            return AuthzResult::denied("ACL token expired");
+        }
 
-        // Collect all rules: token's direct policies + role policies + identity implicit rules.
+        // Collect all rules: token policies + role policies + identity rules.
         let mut all_rules = ParsedRules::default();
 
         for policy_link in &token.policies {
@@ -1399,105 +1903,65 @@ query_prefix "" { policy = "write" }
                 for policy_link in &role.policies {
                     self.append_policy_rules(&policy_link.id, &mut all_rules);
                 }
-                // Service identity implicit rules.
-                if let Some(service_ids) = &role.service_identities {
-                    for si in service_ids {
-                        // service "<name>" { policy = "write" }
-                        all_rules.service_rules.push(ResourceRule {
-                            prefix: si.service_name.clone(),
-                            policy: RulePolicy::Write,
-                            exact: true,
-                        });
-                        // service_prefix "" { policy = "read" }
-                        all_rules.service_rules.push(ResourceRule {
-                            prefix: String::new(),
-                            policy: RulePolicy::Read,
-                            exact: false,
-                        });
-                    }
-                }
-                // Node identity implicit rules.
-                if let Some(node_ids) = &role.node_identities {
-                    for ni in node_ids {
-                        // node "<name>" { policy = "write" }
-                        all_rules.node_rules.push(ResourceRule {
-                            prefix: ni.node_name.clone(),
-                            policy: RulePolicy::Write,
-                            exact: true,
-                        });
-                        // node_prefix "" { policy = "read" }
-                        all_rules.node_rules.push(ResourceRule {
-                            prefix: String::new(),
-                            policy: RulePolicy::Read,
-                            exact: false,
-                        });
-                        // service_prefix "" { policy = "read" }
-                        all_rules.service_rules.push(ResourceRule {
-                            prefix: String::new(),
-                            policy: RulePolicy::Read,
-                            exact: false,
-                        });
-                    }
-                }
+                Self::append_identity_rules(
+                    &mut all_rules,
+                    role.service_identities.as_deref(),
+                    role.node_identities.as_deref(),
+                );
             }
         }
 
-        // Select rules based on resource type
-        let rules = match resource_type {
-            ResourceType::Agent | ResourceType::Operator | ResourceType::Keyring => {
-                &all_rules.agent_rules
+        Self::append_identity_rules(
+            &mut all_rules,
+            token.service_identities.as_deref(),
+            token.node_identities.as_deref(),
+        );
+        for link in token.templated_policies.iter().flatten() {
+            if let Some(parsed) = render_templated_policy_rules(self, link) {
+                append_parsed_rules(&parsed, &mut all_rules);
             }
+        }
+
+        let rules = match resource_type {
+            ResourceType::Agent => &all_rules.agent_rules,
             ResourceType::Key => &all_rules.key_rules,
             ResourceType::Node => &all_rules.node_rules,
             ResourceType::Service => &all_rules.service_rules,
             ResourceType::Session => &all_rules.session_rules,
             ResourceType::Query => &all_rules.query_rules,
-            ResourceType::Namespace | ResourceType::Peering | ResourceType::Mesh => {
-                &all_rules.key_rules
-            }
+            ResourceType::Event => &all_rules.event_rules,
+            ResourceType::Identity => &all_rules.identity_rules,
+            ResourceType::Operator => &all_rules.operator_rules,
+            ResourceType::Keyring => &all_rules.keyring_rules,
+            ResourceType::Mesh => &all_rules.mesh_rules,
+            ResourceType::Peering => &all_rules.peering_rules,
+            ResourceType::Namespace => &all_rules.namespace_rules,
             ResourceType::Acl => &all_rules.acl_rules,
         };
 
-        // Find the best matching rule: exact match takes precedence over prefix match.
-        let mut exact_match: Option<&ResourceRule> = None;
-        let mut prefix_match: Option<&ResourceRule> = None;
-        let mut best_prefix_len = 0;
+        // Global resources have no name segment upstream; their scalar rules
+        // are stored with an empty key and must match regardless of the
+        // placeholder passed by callers.
+        let rule_name = match resource_type {
+            ResourceType::Operator
+            | ResourceType::Keyring
+            | ResourceType::Mesh
+            | ResourceType::Peering
+            | ResourceType::Namespace
+            | ResourceType::Acl => "",
+            _ => resource_name,
+        };
+        let policy = Self::effective_policy(rules, rule_name).unwrap_or(self.default_policy);
+        let granted = match access {
+            AccessLevel::Read => policy.allows_read(),
+            AccessLevel::List => policy.allows_list(),
+            AccessLevel::Write => policy.allows_write(),
+        };
 
-        for rule in rules {
-            if rule.exact {
-                if rule.prefix == resource_name {
-                    exact_match = Some(rule);
-                }
-            } else if resource_name.starts_with(&rule.prefix)
-                && rule.prefix.len() >= best_prefix_len
-            {
-                prefix_match = Some(rule);
-                best_prefix_len = rule.prefix.len();
-            }
-        }
-
-        let matched = exact_match.or(prefix_match);
-
-        // Check authorization
-        if let Some(rule) = matched {
-            if write {
-                if rule.policy.allows_write() {
-                    AuthzResult::allowed()
-                } else {
-                    AuthzResult::denied("Permission denied: write access required")
-                }
-            } else if rule.policy.allows_read() {
-                AuthzResult::allowed()
-            } else {
-                AuthzResult::denied("Permission denied: read access required")
-            }
+        if granted {
+            AuthzResult::allowed()
         } else {
-            // No matching rule, use default policy
-            if self.default_policy.allows_write() || (!write && self.default_policy.allows_read()) {
-                AuthzResult::allowed()
-            } else {
-                AuthzResult::denied("Permission denied: no matching ACL rule")
-            }
+            AuthzResult::denied(&format!("Permission denied: {:?} access required", access))
         }
     }
 
@@ -1517,7 +1981,52 @@ query_prefix "" { policy = "write" }
             all_rules.service_rules.extend(parsed.service_rules);
             all_rules.session_rules.extend(parsed.session_rules);
             all_rules.query_rules.extend(parsed.query_rules);
+            all_rules.event_rules.extend(parsed.event_rules);
+            all_rules.identity_rules.extend(parsed.identity_rules);
+            all_rules.operator_rules.extend(parsed.operator_rules);
+            all_rules.keyring_rules.extend(parsed.keyring_rules);
+            all_rules.mesh_rules.extend(parsed.mesh_rules);
+            all_rules.peering_rules.extend(parsed.peering_rules);
+            all_rules.namespace_rules.extend(parsed.namespace_rules);
             all_rules.acl_rules.extend(parsed.acl_rules);
+        }
+    }
+
+    /// Expand service/node identities into the same rules upstream grants to
+    /// identity-bound tokens: write on the identity itself and read elsewhere.
+    fn append_identity_rules(
+        all_rules: &mut ParsedRules,
+        service_ids: Option<&[ServiceIdentity]>,
+        node_ids: Option<&[NodeIdentity]>,
+    ) {
+        for identity in service_ids.unwrap_or_default() {
+            all_rules.service_rules.push(ResourceRule {
+                prefix: identity.service_name.clone(),
+                policy: RulePolicy::Write,
+                exact: true,
+            });
+            all_rules.service_rules.push(ResourceRule {
+                prefix: String::new(),
+                policy: RulePolicy::Read,
+                exact: false,
+            });
+        }
+        for identity in node_ids.unwrap_or_default() {
+            all_rules.node_rules.push(ResourceRule {
+                prefix: identity.node_name.clone(),
+                policy: RulePolicy::Write,
+                exact: true,
+            });
+            all_rules.node_rules.push(ResourceRule {
+                prefix: String::new(),
+                policy: RulePolicy::Read,
+                exact: false,
+            });
+            all_rules.service_rules.push(ResourceRule {
+                prefix: String::new(),
+                policy: RulePolicy::Read,
+                exact: false,
+            });
         }
     }
 
@@ -1533,21 +2042,9 @@ query_prefix "" { policy = "write" }
             return AuthzResult::allowed();
         }
 
-        // Consul's `default` agent token (`PUT /v1/agent/token/default`) is the
-        // identity used when a request carries no explicit token. Only fall back
-        // when the endpoint has explicitly configured one; otherwise the legacy
-        // "no token -> deny" behavior is unchanged.
-        let secret_id = match Self::extract_token(req) {
+        let token = match self.resolve_request_token(req) {
             Some(t) => t,
-            None => match self.agent_token("default") {
-                Some(t) if !t.is_empty() => t,
-                _ => return AuthzResult::denied("ACL token required"),
-            },
-        };
-
-        let token = match self.get_token(&secret_id) {
-            Some(t) => t,
-            None => return AuthzResult::denied("ACL token not found or invalid"),
+            None => return AuthzResult::denied("ACL token required, not found, or expired"),
         };
 
         self.authorize(&token, resource_type, resource_name, write)
@@ -1614,6 +2111,69 @@ query_prefix "" { policy = "write" }
     }
 }
 
+/// Merge parsed rules into the accumulated rule set.
+fn append_parsed_rules(parsed: &ParsedRules, all_rules: &mut ParsedRules) {
+    all_rules
+        .agent_rules
+        .extend(parsed.agent_rules.iter().cloned());
+    all_rules.key_rules.extend(parsed.key_rules.iter().cloned());
+    all_rules
+        .node_rules
+        .extend(parsed.node_rules.iter().cloned());
+    all_rules
+        .service_rules
+        .extend(parsed.service_rules.iter().cloned());
+    all_rules
+        .session_rules
+        .extend(parsed.session_rules.iter().cloned());
+    all_rules
+        .query_rules
+        .extend(parsed.query_rules.iter().cloned());
+    all_rules
+        .event_rules
+        .extend(parsed.event_rules.iter().cloned());
+    all_rules
+        .identity_rules
+        .extend(parsed.identity_rules.iter().cloned());
+    all_rules
+        .operator_rules
+        .extend(parsed.operator_rules.iter().cloned());
+    all_rules
+        .keyring_rules
+        .extend(parsed.keyring_rules.iter().cloned());
+    all_rules
+        .mesh_rules
+        .extend(parsed.mesh_rules.iter().cloned());
+    all_rules
+        .peering_rules
+        .extend(parsed.peering_rules.iter().cloned());
+    all_rules
+        .namespace_rules
+        .extend(parsed.namespace_rules.iter().cloned());
+    all_rules.acl_rules.extend(parsed.acl_rules.iter().cloned());
+}
+
+/// Render a templated policy link back into rules and parse them.
+///
+/// Upstream stores the template name and variables on the token, not the
+/// rendered rules. Re-rendering on authorization keeps the wire shape exact
+/// while still enforcing the generated policy.
+fn render_templated_policy_rules(
+    service: &AclService,
+    link: &TemplatedPolicyLink,
+) -> Option<ParsedRules> {
+    let (_, schema, template, _) = builtin_templates()
+        .into_iter()
+        .find(|(name, _, _, _)| *name == link.template_name)?;
+    let variables = link
+        .template_variables
+        .clone()
+        .unwrap_or(TemplatedPolicyVariables { name: None });
+    validate_template_variables(&link.template_name, schema, &variables).ok()?;
+    let rules = render_template(template, variables.name.as_deref());
+    Some(service.parse_rules(&rules))
+}
+
 // ============================================================================
 // ACL Bootstrap Response
 // ============================================================================
@@ -1675,6 +2235,15 @@ pub struct LoginResponse {
     pub policies: Vec<PolicyLink>,
     /// The `roles` field.
     pub roles: Vec<RoleLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The `service_identities` field.
+    pub service_identities: Option<Vec<ServiceIdentity>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The `node_identities` field.
+    pub node_identities: Option<Vec<NodeIdentity>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The `templated_policies` field.
+    pub templated_policies: Option<Vec<TemplatedPolicyLink>>,
     /// The `local` field.
     pub local: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1987,13 +2556,10 @@ pub async fn acl_bootstrap(
         ));
     }
 
-    // NOTE: In a real implementation, init_bootstrap would need &mut self.
-    // Since we're behind web::Data (Arc), we can't mutate here.
-    // The bootstrap should have been initialized at startup.
-    // For now, we just check if the token exists.
-
+    // First bootstrap mints the management token lazily, matching upstream
+    // when `acl.tokens.initial_management` is not configured.
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
-    if let Some(token) = acl_service.find_bootstrap_token() {
+    if let Some(token) = acl_service.ensure_bootstrap().await {
         let response = BootstrapResponse {
             id: token.accessor_id.clone(),
             accessor_id: token.accessor_id,
@@ -2010,12 +2576,23 @@ pub async fn acl_bootstrap(
     }
 }
 
+/// Bindings resolved from an auth method's matching binding rules.
+#[derive(Debug, Default)]
+struct LoginBindings {
+    policies: Vec<String>,
+    roles: Vec<String>,
+    service_identities: Vec<ServiceIdentity>,
+    node_identities: Vec<NodeIdentity>,
+    templated_policies: Vec<TemplatedPolicyLink>,
+}
+
 /// POST /v1/acl/login
 /// Login with an auth method to get a token
 pub async fn acl_login(
     acl_service: web::Data<AclService>,
     body: web::Json<LoginRequest>,
     index_provider: web::Data<ConsulIndexProvider>,
+    dc_config: web::Data<ConsulDatacenterConfig>,
 ) -> HttpResponse {
     // Check if auth method exists
     let auth_method = match acl_service.get_auth_method(&body.auth_method) {
@@ -2059,11 +2636,16 @@ pub async fn acl_login(
         HashMap::new()
     };
 
-    // Apply binding rules: map the auth method's rules to policies and roles.
-    // With ACLs on, use the verified claims so selectors are honoured. With
-    // ACLs off, retain the legacy "all binding rules apply" compatibility path.
-    let (policy_identifiers, role_identifiers) = if acl_service.is_enabled() {
-        apply_oidc_binding_rules(acl_service.as_ref(), &body.auth_method, &claims)
+    // Apply binding rules: map the auth method's rules to all five upstream
+    // binding types. With ACLs on, verified claims drive selectors and `${...}`
+    // interpolation. With ACLs off, retain the legacy compatibility path.
+    let bindings = if acl_service.is_enabled() {
+        apply_oidc_binding_rules(
+            acl_service.as_ref(),
+            &auth_method,
+            &claims,
+            &dc_config.datacenter,
+        )
     } else {
         let mut policies = Vec::new();
         let mut roles = Vec::new();
@@ -2105,17 +2687,24 @@ pub async fn acl_login(
                 _ => {}
             }
         }
-        (policies, roles)
+        LoginBindings {
+            policies,
+            roles,
+            ..Default::default()
+        }
     };
 
-    // Mint through create_token so cluster mode replicates the token via Raft
-    // and the auth method's max_token_ttl is applied uniformly.
+    // Mint through create_token_with_bindings so cluster mode replicates the
+    // token via Raft and the auth method's max_token_ttl is applied uniformly.
     let description = format!("Login token via {}", body.auth_method);
     let token = acl_service
-        .create_token(
+        .create_token_with_bindings(
             &description,
-            policy_identifiers,
-            role_identifiers,
+            bindings.policies,
+            bindings.roles,
+            Some(bindings.service_identities),
+            Some(bindings.node_identities),
+            Some(bindings.templated_policies),
             auth_method.token_locality.as_deref() == Some("local"),
             auth_method.max_token_ttl.as_deref(),
         )
@@ -2127,6 +2716,9 @@ pub async fn acl_login(
         description: token.description.clone(),
         policies: token.policies.clone(),
         roles: token.roles.clone(),
+        service_identities: token.service_identities.clone(),
+        node_identities: token.node_identities.clone(),
+        templated_policies: token.templated_policies.clone(),
         local: token.local,
         auth_method: Some(body.auth_method.clone()),
         expiration_time: token.expiration_time.clone(),
@@ -2289,6 +2881,9 @@ pub async fn create_policy(
         Ok(policy) => {
             let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
             consul_ok(&meta).json(policy)
+        }
+        Err(e) if e.starts_with("Invalid ACL rules") => {
+            HttpResponse::BadRequest().consul_error(ConsulError::new(&e))
         }
         Err(e) => HttpResponse::InternalServerError().consul_error(ConsulError::new(&e)),
     }
@@ -2668,6 +3263,24 @@ pub struct TemplatedPolicyVariables {
     pub name: Option<String>,
 }
 
+/// Templated policy attached to a token by a binding rule.
+///
+/// Mirrors Consul's `api.ACLTemplatedPolicy` wire fields. Rules are rendered on
+/// demand from the built-in template, so no synthetic policy needs to be
+/// persisted in the policy store.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct TemplatedPolicyLink {
+    /// The `template_name` field.
+    pub template_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The `template_variables` field.
+    pub template_variables: Option<TemplatedPolicyVariables>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The `datacenters` field.
+    pub datacenters: Option<Vec<String>>,
+}
+
 /// Synthetic policy — matches the `ACLPolicy` returned by Consul's preview
 /// endpoint. Only the fields populated by `SyntheticPolicy()` are included.
 #[derive(Clone, Debug, Serialize)]
@@ -2921,9 +3534,17 @@ impl AclService {
     }
 
     /// Update an existing policy
-    pub async fn update_policy(&self, id: &str, update: PolicyUpdateRequest) -> Option<AclPolicy> {
+    pub async fn update_policy(
+        &self,
+        id: &str,
+        update: PolicyUpdateRequest,
+    ) -> Result<AclPolicy, String> {
+        self.validate_rules(&update.rules)?;
         let now = batata_common::datetime::Utc::now().to_rfc3339();
-        let mut policy = self.store.get_policy(id)?;
+        let mut policy = self
+            .store
+            .get_policy(id)
+            .ok_or_else(|| format!("Policy not found: {}", id))?;
 
         let old_name = policy.name.clone();
         policy.name = update.name;
@@ -2963,7 +3584,7 @@ impl AclService {
                 _ => {}
             }
         }
-        Some(policy)
+        Ok(policy)
     }
 
     /// Create a binding rule
@@ -3104,8 +3725,9 @@ pub async fn update_policy(
     let id = path.into_inner();
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
     match acl_service.update_policy(&id, body.into_inner()).await {
-        Some(policy) => consul_ok(&meta).json(policy),
-        None => HttpResponse::NotFound().consul_error("Policy not found"),
+        Ok(policy) => consul_ok(&meta).json(policy),
+        Err(e) if e.starts_with("Policy not found") => HttpResponse::NotFound().consul_error(&e),
+        Err(e) => HttpResponse::BadRequest().consul_error(&e),
     }
 }
 
@@ -3168,13 +3790,70 @@ pub async fn list_binding_rules(
     consul_ok(&meta).json(acl_service.list_binding_rules())
 }
 
+/// Validate a binding rule at the API boundary, mirroring upstream
+/// `auth.IsValidBindingRule` and `BindingRule.Validate`.
+fn validate_binding_rule_request(req: &BindingRuleRequest) -> Result<(), String> {
+    let bind_type = req.bind_type.trim();
+    if !matches!(
+        bind_type,
+        "policy" | "role" | "service" | "node" | "templated-policy"
+    ) {
+        return Err(format!("invalid BindType {bind_type:?}"));
+    }
+    if req.bind_name.trim().is_empty() {
+        return Err("BindName must not be empty".to_string());
+    }
+    // Upstream `auth.IsValidBindingRule` interpolates `${...}` with fake
+    // projected variables ("fake") before checking the computed name.
+    let fake_vars = fake_projected_vars(
+        std::iter::once(req.bind_name.as_str())
+            .chain(req.selector.as_deref())
+            .chain(
+                req.bind_vars
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|vars| vars.values().map(String::as_str)),
+            ),
+    );
+    if matches!(bind_type, "service" | "node") {
+        let name = interpolate_hil(&req.bind_name, &fake_vars)
+            .map_err(|error| format!("invalid {} identity name: {}", bind_type, error))?;
+        if !is_valid_identity_name(&name) {
+            return Err(format!("invalid {} identity name: {}", bind_type, name));
+        }
+    }
+    if let Some(selector) = req.selector.as_deref() {
+        validate_selector(selector)?;
+    }
+    if bind_type == "templated-policy" {
+        let name = req
+            .bind_vars
+            .as_ref()
+            .and_then(|vars| vars.get("name"))
+            .map(|value| interpolate_hil(value, &fake_vars))
+            .transpose()?;
+        let variables = TemplatedPolicyVariables { name };
+        let schema = builtin_templates()
+            .into_iter()
+            .find(|(name, _, _, _)| *name == req.bind_name)
+            .map(|(_, schema, _, _)| schema)
+            .ok_or_else(|| format!("templated policy {:?} does not exist", req.bind_name))?;
+        validate_template_variables(&req.bind_name, schema, &variables)?;
+    }
+    Ok(())
+}
+
 /// PUT /v1/acl/binding-rule - Create binding rule
 pub async fn create_binding_rule(
     acl_service: web::Data<AclService>,
     body: web::Json<BindingRuleRequest>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let rule = acl_service.create_binding_rule(body.into_inner()).await;
+    let request = body.into_inner();
+    if let Err(error) = validate_binding_rule_request(&request) {
+        return HttpResponse::BadRequest().consul_error(error);
+    }
+    let rule = acl_service.create_binding_rule(request).await;
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
     consul_ok(&meta).json(rule)
 }
@@ -3201,11 +3880,12 @@ pub async fn update_binding_rule(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     let id = path.into_inner();
+    let request = body.into_inner();
+    if let Err(error) = validate_binding_rule_request(&request) {
+        return HttpResponse::BadRequest().consul_error(error);
+    }
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
-    match acl_service
-        .update_binding_rule(&id, body.into_inner())
-        .await
-    {
+    match acl_service.update_binding_rule(&id, request).await {
         Some(rule) => consul_ok(&meta).json(rule),
         None => HttpResponse::NotFound().consul_error("Binding rule not found"),
     }
@@ -3546,6 +4226,7 @@ pub async fn oidc_callback(
     acl_service: web::Data<AclService>,
     body: web::Json<OidcCallbackRequest>,
     index_provider: web::Data<ConsulIndexProvider>,
+    dc_config: web::Data<ConsulDatacenterConfig>,
 ) -> HttpResponse {
     // Validate required fields.
     if body.state.is_empty() {
@@ -3607,9 +4288,13 @@ pub async fn oidc_callback(
         return HttpResponse::BadRequest().consul_error("Client nonce mismatch");
     }
 
-    // Apply binding rules to determine policies and roles.
-    let (policies, roles) =
-        apply_oidc_binding_rules(&acl_service, &body.auth_method, &oidc_claims.claims);
+    // Apply the same binding rules as direct JWT login.
+    let bindings = apply_oidc_binding_rules(
+        &acl_service,
+        &auth_method,
+        &oidc_claims.claims,
+        &dc_config.datacenter,
+    );
 
     // Compute the token expiry time.
     let expiration_ttl = auth_method.max_token_ttl.as_deref();
@@ -3619,10 +4304,13 @@ pub async fn oidc_callback(
 
     // Create the ACL token.
     let token = acl_service
-        .create_token(
+        .create_token_with_bindings(
             &format!("OIDC token via {}", body.auth_method),
-            policies,
-            roles,
+            bindings.policies,
+            bindings.roles,
+            Some(bindings.service_identities),
+            Some(bindings.node_identities),
+            Some(bindings.templated_policies),
             local,
             expiration_ttl,
         )
@@ -3632,127 +4320,173 @@ pub async fn oidc_callback(
     consul_ok(&meta).json(token)
 }
 
-/// Applies OIDC binding rules to determine the policies and roles to grant based on the claims.
+/// Applies auth-method binding rules to build all upstream binding types.
 ///
-/// Iterates over all binding rules of the given auth method; for each rule:
-/// - If the selector is `None` or empty, it matches everything.
-/// - Otherwise, attempt a simple evaluation of the selector expression.
-///
-/// Returns the two lists `(policies, roles)`.
+/// Mirrors `agent/consul/auth/binder.go`: selectors are evaluated against
+/// `value.*` / `list.*` selectable fields, `BindName` is interpolated with
+/// projected claim variables (lowercased HIL), and service/node identities
+/// and templated policies are attached to the minted token.
 fn apply_oidc_binding_rules(
     acl_service: &AclService,
-    auth_method: &str,
+    auth_method: &AuthMethod,
     claims: &HashMap<String, serde_json::Value>,
-) -> (Vec<String>, Vec<String>) {
-    let mut policies = Vec::new();
-    let mut roles = Vec::new();
+    datacenter: &str,
+) -> LoginBindings {
+    let mut bindings = LoginBindings::default();
+    let context = SelectorContext::from_claims(claims, &auth_method.config);
+    let projected_vars = context.projected_vars();
 
-    // Get all binding rules for this auth method.
-    let rules: Vec<BindingRule> = acl_service
+    let rules = acl_service
         .list_binding_rules()
         .into_iter()
-        .filter(|r| r.auth_method == auth_method)
-        .collect();
+        .filter(|rule| rule.auth_method == auth_method.name);
 
-    for rule in &rules {
-        // Evaluate the selector.
-        let matched = if rule.selector.as_ref().is_none_or(|s| s.is_empty()) {
-            // No selector, matches everything.
-            true
+    for rule in rules {
+        if !matches_selector(rule.selector.as_deref(), &context) {
+            continue;
+        }
+
+        // Upstream interpolates BindName for policy/role/service/node, but
+        // templated-policy uses the literal template name and interpolates
+        // only its `name` variable.
+        let bind_name = if rule.bind_type == "templated-policy" {
+            rule.bind_name.clone()
         } else {
-            // Has a selector, attempt a simple evaluation.
-            evaluate_binding_rule_selector(rule.selector.as_deref().unwrap_or(""), claims)
+            match interpolate_hil(&rule.bind_name, &projected_vars) {
+                Ok(name) => name,
+                Err(error) => {
+                    warn!(
+                        binding_rule = %rule.id,
+                        error = %error,
+                        "ACL binding rule BindName interpolation failed, skipping"
+                    );
+                    continue;
+                }
+            }
         };
 
-        if matched {
-            match rule.bind_type.as_str() {
-                "policy" => {
-                    policies.push(rule.bind_name.clone());
-                }
-                "role" => {
-                    roles.push(rule.bind_name.clone());
-                }
-                // Other types such as service and node-identity are not handled yet.
-                _ => {
-                    debug!(
-                        "OIDC binding rule bind_type '{}' not supported, skipping",
-                        rule.bind_type
-                    );
-                }
-            }
-        }
-    }
-
-    (policies, roles)
-}
-
-/// Simply evaluates a binding rule selector expression.
-///
-/// Supported formats:
-/// - `key == "value"` - string equality comparison.
-/// - `key in ["a", "b"]` - list containment check.
-///
-/// Unsupported formats return false.
-fn evaluate_binding_rule_selector(
-    selector: &str,
-    claims: &HashMap<String, serde_json::Value>,
-) -> bool {
-    let selector = selector.trim();
-
-    // Try to parse the `key == "value"` format.
-    if let Some(eq_pos) = selector.find("==") {
-        let key = selector[..eq_pos].trim();
-        let value_str = selector[eq_pos + 2..].trim();
-
-        // Strip the quotes.
-        let value = value_str.trim_matches('"');
-
-        if let Some(claim_value) = claims.get(key) {
-            // String comparison.
-            if let Some(s) = claim_value.as_str() {
-                return s == value;
-            }
-            // String comparison for other types.
-            return claim_value.to_string().trim_matches('"') == value;
-        }
-        return false;
-    }
-
-    // Try to parse the `key in [...]` format.
-    if let Some(in_pos) = selector.find(" in ") {
-        let key = selector[..in_pos].trim();
-        let list_str = selector[in_pos + 4..].trim();
-
-        // Parse the list.
-        let list_str = list_str.trim_start_matches('[').trim_end_matches(']');
-        let values: Vec<&str> = list_str
-            .split(',')
-            .map(|v| v.trim().trim_matches('"'))
-            .collect();
-
-        if let Some(claim_value) = claims.get(key) {
-            // If the claim is an array, check for intersection.
-            if let Some(arr) = claim_value.as_array() {
-                return arr.iter().any(|v| {
-                    if let Some(s) = v.as_str() {
-                        values.contains(&s)
+        match rule.bind_type.as_str() {
+            "policy" => {
+                if let Some(policy) = acl_service.get_policy(&bind_name) {
+                    bindings.policies.push(if policy.id.is_empty() {
+                        policy.name
                     } else {
-                        let s = v.to_string();
-                        let trimmed = s.trim_matches('"');
-                        values.contains(&trimmed)
-                    }
+                        policy.id
+                    });
+                }
+            }
+            "role" => {
+                if let Some(role) = acl_service.get_role(&bind_name) {
+                    bindings.roles.push(if role.id.is_empty() {
+                        role.name
+                    } else {
+                        role.id
+                    });
+                }
+            }
+            "service" if is_valid_identity_name(&bind_name) => {
+                bindings.service_identities.push(ServiceIdentity {
+                    service_name: bind_name,
+                    datacenters: None,
                 });
             }
-            // If the claim is a string, check whether it is in the list.
-            if let Some(s) = claim_value.as_str() {
-                return values.contains(&s);
+            "node" if is_valid_identity_name(&bind_name) => {
+                bindings.node_identities.push(NodeIdentity {
+                    node_name: bind_name,
+                    datacenter: datacenter.to_string(),
+                });
+            }
+            "templated-policy" => {
+                let variable = rule
+                    .bind_vars
+                    .as_ref()
+                    .and_then(|vars| vars.get("name"))
+                    .map(|name| interpolate_hil(name, &projected_vars))
+                    .transpose();
+                let name = match variable {
+                    Ok(name) => name,
+                    Err(error) => {
+                        warn!(
+                            binding_rule = %rule.id,
+                            error = %error,
+                            "ACL binding rule BindVars interpolation failed, skipping"
+                        );
+                        continue;
+                    }
+                };
+                let variables = TemplatedPolicyVariables { name };
+                let schema = builtin_templates()
+                    .into_iter()
+                    .find(|(template, _, _, _)| *template == bind_name)
+                    .map(|(_, schema, _, _)| schema);
+                if let Some(schema) = schema
+                    && validate_template_variables(&bind_name, schema, &variables).is_ok()
+                {
+                    bindings.templated_policies.push(TemplatedPolicyLink {
+                        template_name: bind_name,
+                        template_variables: Some(variables),
+                        datacenters: None,
+                    });
+                }
+            }
+            other => {
+                debug!(
+                    "OIDC binding rule bind_type '{}' is invalid, skipping",
+                    other
+                );
             }
         }
-        return false;
     }
 
-    // Unsupported format, does not match.
-    false
+    bindings
+}
+
+/// Upstream `template.InterpolateHIL` with `lowercase = true`: only `${name}`
+/// variables from the identity's projected vars are substituted.
+fn interpolate_hil(input: &str, vars: &HashMap<String, String>) -> Result<String, String> {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let end = after
+            .find('}')
+            .ok_or_else(|| format!("unterminated interpolation in bind name: {input:?}"))?;
+        let name = &after[..end];
+        let value = vars
+            .get(name)
+            .ok_or_else(|| format!("unknown interpolation variable: {name}"))?;
+        output.push_str(&value.to_lowercase());
+        rest = &after[end + 1..];
+    }
+    output.push_str(rest);
+    Ok(output)
+}
+
+/// Build upstream-style fake projected variables for binding-rule validation.
+/// Every `${name}` found in the rule is mapped to `"fake"`, mirroring
+/// `auth.IsValidBindingRule`'s `fakeVarMap`.
+fn fake_projected_vars<'a>(inputs: impl Iterator<Item = &'a str>) -> HashMap<String, String> {
+    let mut vars = HashMap::new();
+    for input in inputs {
+        let mut rest = input;
+        while let Some(start) = rest.find("${") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else {
+                break;
+            };
+            vars.insert(after[..end].to_string(), "fake".to_string());
+            rest = &after[end + 1..];
+        }
+    }
+    vars
+}
+
+fn is_valid_identity_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
 }
 
 #[cfg(test)]
@@ -4635,5 +5369,751 @@ service_prefix "web" { policy = "read" }
                 .authorize_request(&plain, ResourceType::Agent, "", true)
                 .allowed
         );
+    }
+
+    #[test]
+    fn test_list_policy_grants_read_and_list_but_not_write() {
+        let service = AclService::new();
+        let policy = service.parse_rules(r#"key_prefix "app/" { policy = "list" }"#);
+        assert!(
+            service
+                .validate_rules(r#"key_prefix "app/" { policy = "list" }"#)
+                .is_ok()
+        );
+        assert!(policy.key_rules[0].policy == RulePolicy::List);
+
+        // Build a token directly so no policy needs to be persisted.
+        let token = AclToken {
+            secret_id: Some("list-token".to_string()),
+            ..Default::default()
+        };
+        // Inject rules through a persisted policy so authorize() can find them.
+        let stored = service
+            .store
+            .get_policy("global-management")
+            .expect("management policy");
+        let mut list_policy = stored.clone();
+        list_policy.id = "list-policy".to_string();
+        list_policy.name = "list-policy".to_string();
+        list_policy.rules = r#"key_prefix "app/" { policy = "list" }"#.to_string();
+        service.store.put_policy(&list_policy);
+        let token = AclToken {
+            policies: vec![PolicyLink {
+                id: list_policy.id,
+                name: list_policy.name,
+            }],
+            ..token
+        };
+
+        assert!(
+            service
+                .authorize_with_level(&token, ResourceType::Key, "app/config", AccessLevel::Read)
+                .allowed
+        );
+        assert!(
+            service
+                .authorize_with_level(&token, ResourceType::Key, "app/config", AccessLevel::List)
+                .allowed
+        );
+        assert!(
+            !service
+                .authorize_with_level(&token, ResourceType::Key, "app/config", AccessLevel::Write)
+                .allowed
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multi_policy_merge_deny_wins_and_exact_beats_prefix() {
+        let service = AclService::new();
+        let deny = service
+            .create_policy(
+                "deny-app",
+                "",
+                r#"key_prefix "app/" { policy = "deny" }"#,
+                None,
+            )
+            .await
+            .expect("deny policy");
+        let allow = service
+            .create_policy(
+                "allow-exact",
+                "",
+                r#"key "app/db" { policy = "write" }"#,
+                None,
+            )
+            .await
+            .expect("allow policy");
+        let token = service
+            .create_token(
+                "merged",
+                vec![deny.name, allow.name.clone()],
+                vec![],
+                false,
+                None,
+            )
+            .await;
+
+        // Prefix deny applies where no exact rule exists.
+        assert!(
+            !service
+                .authorize(&token, ResourceType::Key, "app/other", true)
+                .allowed
+        );
+        // A more specific exact allow wins over the broader prefix deny.
+        assert!(
+            service
+                .authorize(&token, ResourceType::Key, "app/db", true)
+                .allowed
+        );
+
+        // Deny on the same rule key wins across linked policies.
+        let deny_exact = service
+            .create_policy(
+                "deny-exact",
+                "",
+                r#"key "app/db" { policy = "deny" }"#,
+                None,
+            )
+            .await
+            .expect("deny exact policy");
+        let token2 = service
+            .create_token(
+                "merged-deny",
+                vec![allow.name, deny_exact.name],
+                vec![],
+                false,
+                None,
+            )
+            .await;
+        assert!(
+            !service
+                .authorize(&token2, ResourceType::Key, "app/db", true)
+                .allowed
+        );
+    }
+
+    #[test]
+    fn test_global_scalar_rules_are_enforced() {
+        let service = AclService::new();
+        let policy = AclPolicy {
+            id: "global-scalar".to_string(),
+            name: "global-scalar".to_string(),
+            description: String::new(),
+            rules: "operator = \"read\"\nkeyring = \"write\"\n".to_string(),
+            datacenters: None,
+            create_time: String::new(),
+            modify_time: String::new(),
+        };
+        service.store.put_policy(&policy);
+        let token = AclToken {
+            policies: vec![PolicyLink {
+                id: policy.id,
+                name: policy.name,
+            }],
+            ..Default::default()
+        };
+
+        assert!(
+            service
+                .authorize(&token, ResourceType::Operator, "", false)
+                .allowed
+        );
+        assert!(
+            !service
+                .authorize(&token, ResourceType::Operator, "", true)
+                .allowed
+        );
+        assert!(
+            service
+                .authorize(&token, ResourceType::Keyring, "", true)
+                .allowed
+        );
+    }
+
+    #[tokio::test]
+    async fn test_invalid_access_level_is_rejected() {
+        let service = AclService::new();
+        assert!(
+            service
+                .validate_rules(r#"key_prefix "" { policy = "bogus" }"#)
+                .is_err()
+        );
+        assert!(
+            service
+                .create_policy("bad", "", r#"key_prefix "" { policy = "bogus" }"#, None)
+                .await
+                .is_err()
+        );
+        assert!(
+            service
+                .create_policy("good", "", r#"key_prefix "" { policy = "list" }"#, None)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lazy_bootstrap_and_anonymous_token() {
+        let service = AclService::unbootstrapped();
+        assert!(!service.is_bootstrapped());
+        assert!(service.store.get_token(ANONYMOUS_SECRET).is_some());
+
+        let first = service.ensure_bootstrap().await.expect("first bootstrap");
+        let second = service.ensure_bootstrap().await.expect("second bootstrap");
+        assert_eq!(first.accessor_id, BOOTSTRAP_ACCESSOR_ID);
+        assert_eq!(first.secret_id, second.secret_id);
+        assert!(service.is_bootstrapped());
+    }
+
+    #[test]
+    fn test_default_policy_allow() {
+        let service = AclService::new().with_default_policy(RulePolicy::Write);
+        let token = AclToken::default();
+        assert!(
+            service
+                .authorize(&token, ResourceType::Key, "anything", true)
+                .allowed
+        );
+    }
+
+    fn req_with_token(secret: &str) -> HttpRequest {
+        actix_web::test::TestRequest::default()
+            .insert_header((X_CONSUL_TOKEN, secret))
+            .to_http_request()
+    }
+
+    fn req_without_token() -> HttpRequest {
+        actix_web::test::TestRequest::default().to_http_request()
+    }
+
+    #[tokio::test]
+    async fn test_list_filter_disabled_allows_everything_without_header() {
+        let service = AclService::disabled();
+        let req = req_without_token();
+        let mut f = ListAclFilter::new(&service, &req);
+        assert!(!f.active(), "disabled ACL must not filter");
+        assert!(f.allows(ResourceType::Key, "any/key"));
+        let mut items = vec!["a".to_string(), "b".to_string()];
+        f.retain_vec(&mut items, ResourceType::Key, |s| s.as_str());
+        assert_eq!(items, vec!["a", "b"]);
+        let meta = f.finish(ConsulResponseMeta::new(10));
+        assert!(
+            !meta.filtered_by_acls,
+            "disabled ACL must not set filtered header"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_filter_scoped_token_filters_per_entry_and_sets_header() {
+        let service = AclService::new();
+        let policy = service
+            .create_policy(
+                "web-reader",
+                "",
+                r#"key_prefix "web/" { policy = "read" }"#,
+                None,
+            )
+            .await
+            .expect("create policy");
+        let token = service
+            .create_token("web-token", vec![policy.name], vec![], false, None)
+            .await;
+        let secret = token.secret_id.clone().expect("secret");
+        let req = req_with_token(&secret);
+
+        let mut f = ListAclFilter::new(&service, &req);
+        assert!(f.active());
+        assert!(
+            !f.invalid_token(),
+            "valid token must not be flagged invalid"
+        );
+        assert!(
+            f.allows(ResourceType::Key, "web/app"),
+            "scoped prefix must be readable"
+        );
+        assert!(
+            !f.allows(ResourceType::Key, "other/secret"),
+            "out-of-scope key must be denied"
+        );
+
+        let mut items = vec!["web/app".to_string(), "other/secret".to_string()];
+        f.retain_vec(&mut items, ResourceType::Key, |s| s.as_str());
+        assert_eq!(items, vec!["web/app"], "out-of-scope entry must be removed");
+        let meta = f.finish(ConsulResponseMeta::new(10));
+        assert!(
+            meta.filtered_by_acls,
+            "non-anonymous token with removed rows must set header"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_filter_anonymous_filters_but_suppresses_header() {
+        let service = AclService::new();
+        // Give anonymous read on web/ so some rows survive; default deny drops others.
+        let policy = service
+            .create_policy(
+                "anon-web",
+                "",
+                r#"key_prefix "web/" { policy = "read" }"#,
+                None,
+            )
+            .await
+            .expect("create policy");
+        {
+            let mut anon = service
+                .get_token(ANONYMOUS_SECRET)
+                .expect("anonymous token");
+            anon.policies.push(crate::acl::PolicyLink {
+                id: policy.id.clone(),
+                name: policy.name.clone(),
+            });
+            service.store().put_token(ANONYMOUS_SECRET, &anon);
+            TOKEN_CACHE.invalidate(ANONYMOUS_SECRET);
+        }
+        let req = req_with_token(ANONYMOUS_SECRET);
+        let mut f = ListAclFilter::new(&service, &req);
+        let mut items = vec!["web/app".to_string(), "other/secret".to_string()];
+        f.retain_vec(&mut items, ResourceType::Key, |s| s.as_str());
+        assert_eq!(
+            items,
+            vec!["web/app"],
+            "anonymous filter must still drop out-of-scope rows"
+        );
+        let meta = f.finish(ConsulResponseMeta::new(10));
+        assert!(
+            !meta.filtered_by_acls,
+            "upstream suppresses filtered header for anonymous token"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_list_filter_invalid_token_fails_closed() {
+        let service = AclService::new();
+        let req = req_with_token("does-not-exist");
+        let mut f = ListAclFilter::new(&service, &req);
+        assert!(
+            f.invalid_token(),
+            "unknown supplied token must be flagged invalid"
+        );
+        assert!(
+            !f.allows(ResourceType::Key, "web/app"),
+            "invalid token must deny every entry"
+        );
+        let mut items = vec!["web/app".to_string()];
+        f.retain_vec(&mut items, ResourceType::Key, |s| s.as_str());
+        assert!(items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_list_filter_retain_map_by_value_name() {
+        let service = AclService::new();
+        let policy = service
+            .create_policy(
+                "svc-reader",
+                "",
+                r#"service_prefix "web" { policy = "read" }"#,
+                None,
+            )
+            .await
+            .expect("create policy");
+        let token = service
+            .create_token("svc-token", vec![policy.name], vec![], false, None)
+            .await;
+        let secret = token.secret_id.clone().expect("secret");
+        let req = req_with_token(&secret);
+
+        let mut f = ListAclFilter::new(&service, &req);
+        let mut map = std::collections::HashMap::new();
+        map.insert("svc-1".to_string(), "web-api".to_string());
+        map.insert("svc-2".to_string(), "db-primary".to_string());
+        f.retain_map_by(&mut map, ResourceType::Service, |_, svc| svc.clone());
+        assert_eq!(
+            map.len(),
+            1,
+            "map key is service ID, filter must use service name value"
+        );
+        assert!(map.contains_key("svc-1"));
+    }
+
+    #[test]
+    fn test_interpolate_hil_lowercases_and_rejects_unknown_variable() {
+        let mut vars = HashMap::new();
+        vars.insert("value.service".to_string(), "API-Gateway".to_string());
+        assert_eq!(
+            interpolate_hil("svc-${value.service}", &vars).expect("interpolation"),
+            "svc-api-gateway"
+        );
+        assert_eq!(
+            interpolate_hil("plain", &vars).expect("plain name"),
+            "plain"
+        );
+        assert!(interpolate_hil("${value.unknown}", &vars).is_err());
+        assert!(interpolate_hil("${value.service", &vars).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_binding_rules_grant_identity_and_templated_policy() {
+        let service = AclService::new();
+        let config = HashMap::from([(
+            "ClaimMappings".to_string(),
+            serde_json::json!({"svc": "service", "team": "team"}),
+        )]);
+        let method = service
+            .create_auth_method("oidc", "jwt", None, None, None, None, Some(config))
+            .await;
+
+        for (bind_type, bind_name, bind_vars) in [
+            ("service", "${value.service}", None),
+            ("node", "${value.team}", None),
+            (
+                "templated-policy",
+                "builtin/service",
+                Some(HashMap::from([(
+                    "name".to_string(),
+                    "${value.service}".to_string(),
+                )])),
+            ),
+        ] {
+            let request = BindingRuleRequest {
+                description: None,
+                auth_method: method.name.clone(),
+                selector: Some(
+                    "value.service == \"Payments\" and \"platform\" in list.teams".to_string(),
+                ),
+                bind_type: bind_type.to_string(),
+                bind_name: bind_name.to_string(),
+                bind_vars,
+            };
+            service.create_binding_rule(request).await;
+        }
+
+        let claims = HashMap::from([
+            ("service".to_string(), serde_json::json!("Payments")),
+            ("team".to_string(), serde_json::json!("Platform")),
+            ("teams".to_string(), serde_json::json!(["platform"])),
+        ]);
+        let bindings = apply_oidc_binding_rules(&service, &method, &claims, "dc1");
+
+        assert_eq!(bindings.service_identities.len(), 1);
+        assert_eq!(
+            bindings.service_identities[0].service_name, "payments",
+            "BindName interpolation must lowercase projected claim values"
+        );
+        assert_eq!(bindings.node_identities.len(), 1);
+        assert_eq!(bindings.node_identities[0].node_name, "platform");
+        assert_eq!(bindings.node_identities[0].datacenter, "dc1");
+        assert_eq!(bindings.templated_policies.len(), 1);
+        assert_eq!(
+            bindings.templated_policies[0].template_name,
+            "builtin/service"
+        );
+        assert_eq!(
+            bindings.templated_policies[0]
+                .template_variables
+                .as_ref()
+                .and_then(|variables| variables.name.as_deref()),
+            Some("payments")
+        );
+
+        let token = service
+            .create_token_with_bindings(
+                "login",
+                bindings.policies,
+                bindings.roles,
+                Some(bindings.service_identities),
+                Some(bindings.node_identities),
+                Some(bindings.templated_policies),
+                false,
+                None,
+            )
+            .await;
+
+        assert!(
+            service
+                .authorize_with_level(
+                    &token,
+                    ResourceType::Service,
+                    "payments",
+                    AccessLevel::Write
+                )
+                .allowed,
+            "service identity grants write on its own service"
+        );
+        assert!(
+            service
+                .authorize_with_level(&token, ResourceType::Service, "other", AccessLevel::Read)
+                .allowed,
+            "templated policy grants catalog-wide service read"
+        );
+        assert!(
+            !service
+                .authorize_with_level(&token, ResourceType::Service, "other", AccessLevel::Write)
+                .allowed,
+            "service identity must not grant write on other services"
+        );
+        assert!(
+            !service
+                .authorize_with_level(&token, ResourceType::Key, "app/config", AccessLevel::Read)
+                .allowed,
+            "ACL default policy still denies unrelated resources"
+        );
+    }
+
+    #[test]
+    fn test_binding_rule_validation_rejects_invalid_rules() {
+        let valid = BindingRuleRequest {
+            description: None,
+            auth_method: "oidc".to_string(),
+            selector: Some("value.env == \"prod\"".to_string()),
+            bind_type: "service".to_string(),
+            bind_name: "${value.service}".to_string(),
+            bind_vars: None,
+        };
+        assert!(validate_binding_rule_request(&valid).is_ok());
+
+        let mut invalid = valid.clone();
+        invalid.bind_type = "bogus".to_string();
+        assert!(validate_binding_rule_request(&invalid).is_err());
+
+        let mut invalid = valid.clone();
+        invalid.selector = Some("value.env =".to_string());
+        assert!(validate_binding_rule_request(&invalid).is_err());
+
+        let mut invalid = valid.clone();
+        invalid.bind_name = "Bad Name".to_string();
+        assert!(validate_binding_rule_request(&invalid).is_err());
+
+        let mut invalid = valid.clone();
+        invalid.bind_type = "templated-policy".to_string();
+        invalid.bind_name = "builtin/nope".to_string();
+        assert!(validate_binding_rule_request(&invalid).is_err());
+
+        let mut invalid = BindingRuleRequest {
+            bind_type: "templated-policy".to_string(),
+            bind_name: "builtin/service".to_string(),
+            bind_vars: None,
+            ..valid
+        };
+        assert!(
+            validate_binding_rule_request(&invalid).is_err(),
+            "builtin/service requires a name variable"
+        );
+        invalid.bind_vars = Some(HashMap::from([(
+            "name".to_string(),
+            "${value.service}".to_string(),
+        )]));
+        assert!(validate_binding_rule_request(&invalid).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_binding_rules_apply_policy_and_role_with_claims() {
+        let service = AclService::new();
+        let config = HashMap::from([(
+            "ClaimMappings".to_string(),
+            serde_json::json!({"svc": "service"}),
+        )]);
+        let method = service
+            .create_auth_method("oidc", "jwt", None, None, None, None, Some(config))
+            .await;
+        let policy = service
+            .create_policy(
+                "api",
+                "Test",
+                r#"service_prefix "" { policy = "read" }"#,
+                None,
+            )
+            .await
+            .expect("policy");
+        let role = service
+            .create_role("bind-role", "Test", vec![policy.name.clone()], None, None)
+            .await;
+
+        for (bind_type, bind_name, selector) in [
+            (
+                "policy",
+                "${value.service}",
+                Some("value.service == \"API\""),
+            ),
+            ("role", "bind-role", Some("value.service != \"web\"")),
+        ] {
+            service
+                .create_binding_rule(BindingRuleRequest {
+                    description: None,
+                    auth_method: method.name.clone(),
+                    selector: selector.map(str::to_string),
+                    bind_type: bind_type.to_string(),
+                    bind_name: bind_name.to_string(),
+                    bind_vars: None,
+                })
+                .await;
+        }
+
+        // An interpolation failure must skip the rule, not create a bad binding.
+        service
+            .create_binding_rule(BindingRuleRequest {
+                description: None,
+                auth_method: method.name.clone(),
+                selector: None,
+                bind_type: "service".to_string(),
+                bind_name: "${value.missing}".to_string(),
+                bind_vars: None,
+            })
+            .await;
+
+        let claims = HashMap::from([("service".to_string(), serde_json::json!("API"))]);
+        let bindings = apply_oidc_binding_rules(&service, &method, &claims, "dc1");
+        assert_eq!(bindings.policies, vec![policy.id.clone()]);
+        assert_eq!(bindings.roles, vec![role.id.clone()]);
+        assert!(
+            bindings.service_identities.is_empty(),
+            "unresolvable BindName must not mint an identity"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_binding_rules_grant_node_identity_and_node_template() {
+        let service = AclService::new();
+        let config = HashMap::from([(
+            "ClaimMappings".to_string(),
+            serde_json::json!({"node": "node"}),
+        )]);
+        let method = service
+            .create_auth_method("oidc", "jwt", None, None, None, None, Some(config))
+            .await;
+
+        for (bind_type, bind_name, bind_vars) in [
+            ("node", "${value.node}", None),
+            (
+                "templated-policy",
+                "builtin/node",
+                Some(HashMap::from([(
+                    "name".to_string(),
+                    "${value.node}".to_string(),
+                )])),
+            ),
+        ] {
+            service
+                .create_binding_rule(BindingRuleRequest {
+                    description: None,
+                    auth_method: method.name.clone(),
+                    selector: Some("value.node == \"NODE-A\"".to_string()),
+                    bind_type: bind_type.to_string(),
+                    bind_name: bind_name.to_string(),
+                    bind_vars,
+                })
+                .await;
+        }
+
+        let claims = HashMap::from([("node".to_string(), serde_json::json!("NODE-A"))]);
+        let bindings = apply_oidc_binding_rules(&service, &method, &claims, "dc2");
+        assert_eq!(bindings.node_identities.len(), 1);
+        assert_eq!(bindings.node_identities[0].node_name, "node-a");
+        assert_eq!(bindings.node_identities[0].datacenter, "dc2");
+        assert_eq!(bindings.templated_policies.len(), 1);
+        assert_eq!(bindings.templated_policies[0].template_name, "builtin/node");
+        assert_eq!(
+            bindings.templated_policies[0]
+                .template_variables
+                .as_ref()
+                .and_then(|variables| variables.name.as_deref()),
+            Some("node-a")
+        );
+
+        let token = service
+            .create_token_with_bindings(
+                "node-login",
+                bindings.policies,
+                bindings.roles,
+                Some(bindings.service_identities),
+                Some(bindings.node_identities),
+                Some(bindings.templated_policies),
+                false,
+                None,
+            )
+            .await;
+        assert!(
+            service
+                .authorize_with_level(&token, ResourceType::Node, "node-a", AccessLevel::Write)
+                .allowed
+        );
+        assert!(
+            service
+                .authorize_with_level(&token, ResourceType::Node, "other", AccessLevel::Read)
+                .allowed,
+            "node identity grants catalog-wide node read"
+        );
+        assert!(
+            !service
+                .authorize_with_level(&token, ResourceType::Node, "other", AccessLevel::Write)
+                .allowed
+        );
+    }
+
+    #[test]
+    fn test_acl_token_binding_fields_serde_roundtrip() {
+        let token = AclToken {
+            service_identities: Some(vec![ServiceIdentity {
+                service_name: "api".to_string(),
+                datacenters: Some(vec!["dc1".to_string()]),
+            }]),
+            node_identities: Some(vec![NodeIdentity {
+                node_name: "node-a".to_string(),
+                datacenter: "dc1".to_string(),
+            }]),
+            templated_policies: Some(vec![TemplatedPolicyLink {
+                template_name: "builtin/service".to_string(),
+                template_variables: Some(TemplatedPolicyVariables {
+                    name: Some("api".to_string()),
+                }),
+                datacenters: None,
+            }]),
+            ..AclToken::default()
+        };
+
+        let json = serde_json::to_string(&token).expect("serialize token");
+        for field in [
+            "\"ServiceIdentities\"",
+            "\"NodeIdentities\"",
+            "\"TemplatedPolicies\"",
+        ] {
+            assert!(json.contains(field), "missing wire field {field}");
+        }
+        let decoded: AclToken = serde_json::from_str(&json).expect("deserialize token");
+        let service_ids = decoded.service_identities.expect("service identities");
+        assert_eq!(service_ids.len(), 1);
+        assert_eq!(service_ids[0].service_name, "api");
+        assert_eq!(
+            service_ids[0].datacenters.as_deref(),
+            Some(&["dc1".to_string()][..])
+        );
+        let node_ids = decoded.node_identities.expect("node identities");
+        assert_eq!(node_ids.len(), 1);
+        assert_eq!(node_ids[0].node_name, "node-a");
+        assert_eq!(node_ids[0].datacenter, "dc1");
+        let templates = decoded.templated_policies.expect("templated policies");
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].template_name, "builtin/service");
+        assert_eq!(
+            templates[0]
+                .template_variables
+                .as_ref()
+                .and_then(|variables| variables.name.as_deref()),
+            Some("api")
+        );
+
+        // Tokens persisted before P3a do not carry the new fields.
+        let legacy = serde_json::json!({
+            "AccessorID": "legacy",
+            "Description": "legacy token",
+            "Policies": [],
+            "Roles": [],
+            "Local": false,
+            "CreateTime": "now",
+            "ModifyTime": "now"
+        });
+        let legacy: AclToken = serde_json::from_value(legacy).expect("legacy token");
+        assert!(legacy.service_identities.is_none());
+        assert!(legacy.node_identities.is_none());
+        assert!(legacy.templated_policies.is_none());
     }
 }

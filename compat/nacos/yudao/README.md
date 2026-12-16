@@ -2,8 +2,8 @@
 
 Real-project compatibility test: run the **yudao-cloud `master-jdk25`** stack
 (JDK 25 / Spring Boot 4.1.2 / Spring Cloud Alibaba 2025.1.0.0 / Nacos client 3.x)
-against upstream **Nacos 3.0.3** (`baseline`), opt-in upstream **Nacos 3.3.0**
-(`baseline-330`), or **batata**, using an identical client configuration.
+against upstream **Nacos 3.3.1** (`baseline`; `baseline-330` is a legacy alias
+for the same pin) or **batata**, using an identical client configuration.
 
 The target under test is **batata's Nacos-compatible surface**; upstream Nacos
 is the A/B baseline, and yudao-cloud is the fixed real-world client used to
@@ -24,8 +24,8 @@ part of batata's own test gates. It does not touch `crates/`, `conf/`,
 
 | combo | registry | batata storage | nodes |
 |-------|----------|----------------|-------|
-| `baseline` | Nacos 3.0.3 | n/a | 1 |
-| `baseline-330` (opt-in) | Nacos 3.3.0 | n/a | 1 |
+| `baseline` | Nacos 3.3.1 | n/a | 1 |
+| `baseline-330` (legacy alias) | Nacos 3.3.1 | n/a | 1 |
 | `standalone-rock` | batata | embedded RocksDB | 1 |
 | `standalone-mysql` | batata | external MySQL | 1 |
 | `standalone-postgres` | batata | external PostgreSQL | 1 |
@@ -39,10 +39,11 @@ never rolling.
 
 ## Version alignment and pinned source evidence
 
-The canonical baseline stays at Nacos 3.0.3. `baseline-330` is an opt-in A/A
-reference for the 3.3.0 GA behaviour that batata's ability table targets. The
-yudao client is deliberately unchanged (SCA 2025.1.0.0 → `nacos-client` 3.1.1),
-so this harness keeps the real-project dependency chain intact.
+The canonical baseline now uses Nacos 3.3.1, matching batata's declared target.
+`baseline-330` remains as a legacy combo name for historical report continuity
+and resolves to the same 3.3.1 image. The yudao client is deliberately
+unchanged (SCA 2025.1.0.0 → `nacos-client` 3.1.1), so this harness keeps the
+real-project dependency chain intact.
 
 Pinned upstream checks (official `alibaba/nacos` tags, not the local `develop`
 branch):
@@ -115,7 +116,7 @@ Phases (per combo):
 ```bash
 # Prerequisites: podman machine >= 12 GiB RAM; jars built with Maven (JDK 25);
 # images: batata-compat:local, yudao-{gateway,system-server,infra-server}:compat,
-# mysql:8.4, redis:7.4-alpine, nacos-server:v3.0.3, postgres:18.
+# mysql:8.4, redis:7.4-alpine, nacos-server:v3.3.1, postgres:18.
 
 bash compat/nacos/yudao/scripts/run_matrix.sh 20261212-180000
 

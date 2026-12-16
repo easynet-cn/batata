@@ -1,6 +1,6 @@
 # Consul Test Case Inventory
 
-Upstream baseline: **Hashicorp Consul 2.1.0-dev** (local `~/work/github/easynet-cn/consul`).
+Upstream baseline: **Hashicorp Consul 2.1.1** (released 2026-12-01; local `~/work/github/easynet-cn/consul`).
 
 > Purpose: map upstream Consul test cases to batata F-IDs for compatibility tracking.
 > Test types: `HTTP_API` (agent endpoint tests), `SDK_CLIENT` (Go SDK `api/` package tests), `CLI` (command tests).

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use actix_web::{HttpRequest, HttpResponse, web};
 use serde::{Deserialize, Serialize};
 
-use crate::acl::{AclService, ResourceType};
+use crate::acl::{AclService, ListAclFilter, ResourceType};
 use crate::config_entry::ConsulConfigEntryService;
 use crate::consul_meta::{ConsulResponseMeta, consul_ok};
 use crate::index_provider::{ConsulIndexProvider, ConsulTable};
@@ -1679,11 +1679,14 @@ pub async fn list_services(
     query: web::Query<CatalogQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    // Check ACL authorization for service read
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
-    if !authz.allowed {
+    // Upstream filters the service list per entry (`filterServices`): a token
+    // with read on a subset of services sees only that subset. A supplied but
+    // invalid/expired token still fails closed.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    if list_filter.invalid_token() {
         crate::api_metrics::incr_endpoint("catalog_list_services", "error");
-        return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
+        return HttpResponse::Forbidden()
+            .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
     }
     crate::api_metrics::incr_endpoint("catalog_list_services", "success");
 
@@ -1696,8 +1699,11 @@ pub async fn list_services(
     // Consistency is handled centrally by `ConsulReadConsistency` on the /v1
     // scope; no per-handler ReadIndex barrier is needed here.
 
-    let services = catalog.get_services(&namespace);
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Catalog));
+    let mut services = catalog.get_services(&namespace);
+    list_filter.retain_map(&mut services, ResourceType::Service);
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Catalog),
+    ));
     consul_ok(&meta)
         .insert_header(("X-Consul-Effective-Datacenter", dc))
         .json(services)
@@ -1763,6 +1769,11 @@ pub async fn get_service(
 
     let mut services = catalog.get_service_instances(&namespace, &service_name, &tag_filters);
 
+    // Upstream `filterServiceNodes` drops instances on nodes the token cannot
+    // read (`node:read`) after the service-level gate has passed.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    list_filter.retain_vec(&mut services, ResourceType::Node, |svc| svc.node.as_str());
+
     // Override datacenter with resolved DC from query params
     for svc in &mut services {
         svc.datacenter = dc.clone();
@@ -1826,7 +1837,9 @@ pub async fn get_service(
         });
     }
 
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Catalog));
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Catalog),
+    ));
     if services.is_empty() {
         consul_ok(&meta)
             .insert_header(("X-Consul-Effective-Datacenter", dc))
@@ -1848,10 +1861,11 @@ pub async fn list_nodes(
     query: web::Query<CatalogQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    // Check ACL authorization for node read
-    let authz = acl_service.authorize_request(&req, ResourceType::Node, "", false);
-    if !authz.allowed {
-        return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
+    // Upstream filters the node list per entry (`filterNodes`) by node:read.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    if list_filter.invalid_token() {
+        return HttpResponse::Forbidden()
+            .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
     }
 
     let dc = dc_config.resolve_dc(&query.dc);
@@ -1875,7 +1889,10 @@ pub async fn list_nodes(
         });
     }
 
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Catalog));
+    list_filter.retain_vec(&mut nodes, ResourceType::Node, |n| n.node.as_str());
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Catalog),
+    ));
     consul_ok(&meta)
         .insert_header(("X-Consul-Effective-Datacenter", dc))
         .json(nodes)
@@ -1904,9 +1921,25 @@ pub async fn get_node(
     // Handle blocking query wait
     maybe_block(&index_provider, query.index, query.wait.as_deref()).await;
 
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Catalog));
+    // Upstream `filterNodeServices` drops services the token cannot read.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut node_services = catalog.get_node(&namespace, &node_name);
+    let mut removed = false;
+    if let Some(ref mut ns) = node_services {
+        let before = ns.services.len();
+        list_filter.retain_map_by(&mut ns.services, ResourceType::Service, |_, svc| {
+            svc.service.clone()
+        });
+        removed = ns.services.len() < before;
+    }
+    if removed {
+        list_filter.mark_removed();
+    }
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Catalog),
+    ));
     // Consul returns 200 with null body when node not found (not 404)
-    match catalog.get_node(&namespace, &node_name) {
+    match node_services {
         Some(node_services) => consul_ok(&meta).json(node_services),
         None => consul_ok(&meta).json(serde_json::Value::Null),
     }

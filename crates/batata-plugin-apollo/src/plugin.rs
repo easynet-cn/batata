@@ -331,7 +331,7 @@ mod tests {
             enabled: true,
             port: 8080,
             http_workers: 4,
-            version: "2.5.1".to_string(),
+            version: "3.1.0".to_string(),
         };
         let plugin = ApolloPlugin::from_plugin_config(config);
         let state = plugin.plugin_state();
@@ -339,7 +339,7 @@ mod tests {
         assert_eq!(state.get("apollo_port"), Some(&Some("8080".to_string())));
         assert_eq!(
             state.get("apollo_version"),
-            Some(&Some("2.5.1".to_string()))
+            Some(&Some("3.1.0".to_string()))
         );
         assert_eq!(
             state.get("apollo_http_workers"),

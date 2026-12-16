@@ -827,7 +827,7 @@ mod tests {
             node: "member-node-1".to_string(),
             address: "192.168.1.100".to_string(),
             tagged_addresses: HashMap::from([("lan".to_string(), "192.168.1.100".to_string())]),
-            meta: HashMap::from([("consul-version".to_string(), "1.22.5".to_string())]),
+            meta: HashMap::from([("consul-version".to_string(), "2.1.1".to_string())]),
             services: vec![],
             checks: vec![],
         };
@@ -836,6 +836,6 @@ mod tests {
         let tagged = json["TaggedAddresses"].as_object().unwrap();
         assert_eq!(tagged["lan"], "192.168.1.100");
         let meta = json["Meta"].as_object().unwrap();
-        assert_eq!(meta["consul-version"], "1.22.5");
+        assert_eq!(meta["consul-version"], "2.1.1");
     }
 }

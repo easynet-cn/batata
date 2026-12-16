@@ -15,7 +15,7 @@ use tracing::{error, info};
 use crate::constants::{CF_CONSUL_KV, CF_CONSUL_SESSIONS};
 use crate::raft::{ConsulRaftRequest, ConsulRaftResponse, ConsulRaftWriter};
 
-use crate::acl::{AclService, ResourceType};
+use crate::acl::{AclService, ListAclFilter, ResourceType};
 use crate::consul_meta::{
     ConsulResponseMeta, apply_kv_raw_security_headers, consul_not_found, consul_ok,
 };
@@ -2180,11 +2180,20 @@ pub async fn get_kv(
     // Extract key from path - handle the wildcard pattern
     let key = req.match_info().get("key").unwrap_or("").to_string();
 
-    // Check ACL authorization for key read
-    let authz = acl_service.authorize_request(&req, ResourceType::Key, &key, false);
-    if !authz.allowed {
-        crate::api_metrics::incr_endpoint("kv_get", "error");
-        return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
+    let raw = query.raw.unwrap_or(false);
+    let keys_only = query.keys.unwrap_or(false);
+    let recurse = query.recurse.unwrap_or(false);
+
+    // Upstream treats a single-key GET as fail-closed (`KVS.Get` calls
+    // KeyReadAllowed on the exact key) but filters list/keys results
+    // per entry (`FilterDirEnt`), emitting X-Consul-Results-Filtered-By-ACLs
+    // only when rows were actually removed for a non-anonymous token.
+    if !keys_only && !recurse {
+        let authz = acl_service.authorize_request(&req, ResourceType::Key, &key, false);
+        if !authz.allowed {
+            crate::api_metrics::incr_endpoint("kv_get", "error");
+            return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
+        }
     }
     crate::api_metrics::incr_endpoint("kv_get", "success");
 
@@ -2192,9 +2201,12 @@ pub async fn get_kv(
     // scope: non-stale reads are proxied to the leader and ?consistent gets a
     // ReadIndex barrier there. Do not re-check here or issue a second barrier.
 
-    let raw = query.raw.unwrap_or(false);
-    let keys_only = query.keys.unwrap_or(false);
-    let recurse = query.recurse.unwrap_or(false);
+    // For list-style reads, resolve once and filter each entry by key:read.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    if (keys_only || recurse) && list_filter.invalid_token() {
+        return HttpResponse::Forbidden()
+            .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
+    }
 
     // Handle blocking watch request using the unified index provider.
     // This ensures blocking queries use the same index (Raft log index in cluster mode)
@@ -2225,7 +2237,9 @@ pub async fn get_kv(
     // Handle keys-only request — support both ?separator and ?seperator (Consul legacy)
     if keys_only {
         let sep = query.separator.as_deref().or(query.seperator.as_deref());
-        let keys = kv_service.get_keys(&key, sep);
+        let mut keys = kv_service.get_keys(&key, sep);
+        list_filter.retain_vec(&mut keys, ResourceType::Key, |k| k.as_str());
+        let meta = list_filter.finish(meta);
         let body = serde_json::to_vec(&keys).unwrap_or_default();
         let len = body.len();
         return consul_ok(&meta)
@@ -2236,7 +2250,9 @@ pub async fn get_kv(
 
     // Handle recursive get
     if recurse {
-        let pairs = kv_service.get_prefix(&key);
+        let mut pairs = kv_service.get_prefix(&key);
+        list_filter.retain_vec(&mut pairs, ResourceType::Key, |p| p.key.as_str());
+        let meta = list_filter.finish(meta);
         let body = serde_json::to_vec(&pairs).unwrap_or_default();
         let len = body.len();
         return consul_ok(&meta)

@@ -27,7 +27,7 @@ fn check_type_from_consul(s: &str) -> RegistryCheckType {
     RegistryCheckType::from_str_value(s)
 }
 
-use crate::acl::{AclService, ResourceType};
+use crate::acl::{AclService, ListAclFilter, ResourceType};
 use crate::check_index::ConsulCheckIndex;
 use crate::consul_meta::{ConsulResponseMeta, consul_ok};
 use crate::index_provider::{ConsulIndexProvider, ConsulTable};
@@ -1258,8 +1258,16 @@ pub async fn get_service_health(
     // Handle blocking query wait
     maybe_block(&index_provider, query.index, query.wait.as_deref()).await;
 
+    // Upstream `filterCheckServiceNodes` drops instances on nodes the token
+    // cannot read (node:read), after the service-level gate has passed.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut results = results;
+    list_filter.retain_vec(&mut results, ResourceType::Node, |r| r.node.node.as_str());
+
     let dc = dc_config.resolve_dc(&query.dc);
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Catalog));
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Catalog),
+    ));
     consul_ok(&meta)
         .insert_header(("X-Consul-Effective-Datacenter", dc))
         .json(results)
@@ -1538,6 +1546,10 @@ pub async fn get_service_checks(
         all_checks.extend(checks);
     }
 
+    // ACL filtering (node:read + service:read) before bexpr filtering.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    apply_health_check_acl_filter(&mut all_checks, &mut list_filter);
+
     // Apply filter expression if provided
     if let Some(ref filter) = query.filter {
         match apply_health_check_filter(all_checks, filter) {
@@ -1550,7 +1562,9 @@ pub async fn get_service_checks(
         }
     }
 
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Catalog));
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Catalog),
+    ));
     consul_ok(&meta).json(all_checks)
 }
 
@@ -1566,15 +1580,12 @@ pub async fn get_checks_by_state(
 ) -> HttpResponse {
     let state = path.into_inner();
 
-    // Check ACL authorization for service read (all services)
-    let authz = acl_service.authorize_request(
-        &req,
-        ResourceType::Service,
-        "", // all services
-        false,
-    );
-    if !authz.allowed {
-        return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
+    // Upstream filters the state-wide check list per entry by node:read AND
+    // service:read; a supplied invalid/expired token still fails closed.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    if list_filter.invalid_token() {
+        return HttpResponse::Forbidden()
+            .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
     }
 
     // Handle blocking query wait
@@ -1599,6 +1610,9 @@ pub async fn get_checks_by_state(
     };
     let mut checks = checks;
 
+    // ACL filtering before bexpr filtering.
+    apply_health_check_acl_filter(&mut checks, &mut list_filter);
+
     // Apply filter expression if provided
     if let Some(ref filter) = query.filter {
         match apply_health_check_filter(checks, filter) {
@@ -1611,7 +1625,9 @@ pub async fn get_checks_by_state(
         }
     }
 
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Catalog));
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Catalog),
+    ));
     consul_ok(&meta).json(checks)
 }
 
@@ -1644,6 +1660,10 @@ pub async fn get_node_checks(
         .filter(|c| c.node == node)
         .collect();
 
+    // Upstream `filterHealthChecks` also requires service:read per check.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    apply_health_check_acl_filter(&mut checks, &mut list_filter);
+
     // Apply filter expression if provided
     if let Some(ref filter) = query.filter {
         match apply_health_check_filter(checks, filter) {
@@ -1656,7 +1676,9 @@ pub async fn get_node_checks(
         }
     }
 
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Catalog));
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Catalog),
+    ));
     consul_ok(&meta).json(checks)
 }
 
@@ -1834,10 +1856,13 @@ pub async fn list_agent_checks(
     query: web::Query<ServiceQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    // Check ACL authorization for service read
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
-    if !authz.allowed {
-        return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
+    // Upstream `filterHealthChecks` keeps a check only with node:read AND
+    // service:read, and emits the filtered header when rows are removed for a
+    // non-anonymous token.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    if list_filter.invalid_token() {
+        return HttpResponse::Forbidden()
+            .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
     }
 
     let checks = health_service.get_all_checks().await;
@@ -1847,6 +1872,18 @@ pub async fn list_agent_checks(
         .into_iter()
         .map(|c| (c.check_id.clone(), c))
         .collect();
+
+    // ACL filtering before bexpr filtering.
+    if list_filter.active() {
+        let before = checks_map.len();
+        checks_map.retain(|_, c| {
+            list_filter.allows(ResourceType::Node, &c.node)
+                && list_filter.allows(ResourceType::Service, &c.service_name)
+        });
+        if checks_map.len() < before {
+            list_filter.mark_removed();
+        }
+    }
 
     // Apply bexpr filter expression if present (?filter=)
     // Upstream Consul: ACL filtering happens BEFORE bexpr filtering (security:
@@ -1865,10 +1902,9 @@ pub async fn list_agent_checks(
         }
     }
 
-    let mut meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Catalog));
-    if !authz.allowed {
-        meta = meta.with_acl_filtered();
-    }
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Catalog),
+    ));
     consul_ok(&meta).json(checks_map)
 }
 
@@ -2165,6 +2201,22 @@ fn parse_duration(s: &str) -> Option<u64> {
 /// - `<Field> != "<value>"`
 ///
 /// Supported fields: Name, CheckID, Status, ServiceName, ServiceID.
+/// Apply upstream-compatible per-entry ACL filtering to a health-check list:
+/// a check is kept only with `node:read` AND `service:read`. Records whether
+/// any rows were removed so the filtered-results header can be emitted.
+fn apply_health_check_acl_filter(checks: &mut Vec<HealthCheck>, f: &mut ListAclFilter) {
+    if !f.active() {
+        return;
+    }
+    let before = checks.len();
+    checks.retain(|c| {
+        f.allows(ResourceType::Node, &c.node) && f.allows(ResourceType::Service, &c.service_name)
+    });
+    if checks.len() < before {
+        f.mark_removed();
+    }
+}
+
 fn apply_health_check_filter(
     checks: Vec<HealthCheck>,
     filter: &str,

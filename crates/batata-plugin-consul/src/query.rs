@@ -18,7 +18,7 @@ use tracing::{error, info};
 use crate::constants::CF_CONSUL_QUERIES;
 use crate::raft::ConsulRaftRequest;
 
-use crate::acl::{AclService, ResourceType};
+use crate::acl::{AccessLevel, AclService, ListAclFilter, ResourceType};
 use crate::consul_meta::{ConsulResponseMeta, consul_ok};
 use crate::index_provider::{ConsulIndexProvider, ConsulTable};
 use crate::model::{
@@ -362,15 +362,34 @@ pub async fn list_queries(
     query_service: web::Data<ConsulQueryService>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    // Check ACL authorization for query read
-    let authz = acl_service.authorize_request(&req, ResourceType::Query, "", false);
-    if !authz.allowed {
-        return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
+    // Upstream `filterPreparedQueries`: management tokens see everything;
+    // otherwise named queries are kept only with query:read and unnamed ones
+    // are dropped, and captured tokens are redacted.
+    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    if list_filter.invalid_token() {
+        return HttpResponse::Forbidden()
+            .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
+    }
+    let management = list_filter.allows_at(ResourceType::Acl, "", AccessLevel::Write);
+    let mut queries = query_service.list_queries();
+    if !management {
+        let before = queries.len();
+        queries.retain(|q| !q.name.is_empty() && list_filter.allows(ResourceType::Query, &q.name));
+        if queries.len() < before {
+            // Mark as removed via a synthetic retain on a non-empty probe;
+            // retain_vec is not shape-compatible here, so track directly.
+            list_filter.mark_removed();
+        }
+        for q in &mut queries {
+            if q.token.is_some() {
+                q.token = None;
+            }
+        }
     }
 
-    let queries = query_service.list_queries();
-
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Queries));
+    let meta = list_filter.finish(ConsulResponseMeta::new(
+        index_provider.current_index(ConsulTable::Queries),
+    ));
     consul_ok(&meta).json(queries)
 }
 

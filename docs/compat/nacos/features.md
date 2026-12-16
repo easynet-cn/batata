@@ -37,7 +37,7 @@ release. All version statements now point at 3.3.1:
 |-------|---------|---------|
 | `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.1` | Java SDK pinned in batata's E2E matrix |
 | `sdk-tests/java-protocol-tests/pom.xml:19` | `3.3.1` | Java protocol-suite SDK, pinned together with the E2E matrix |
-| `sdk-tests/nacos-go-tests/go.mod` | `v2.3.5` | Official Go SDK pinned in batata's E2E matrix (matches local `nacos-sdk-go` worktree `3c9153512afa`) |
+| `sdk-tests/nacos-go-tests/go.mod` | `v2.3.6` | Official Go SDK pinned in batata's E2E matrix (matches v2.3.6 tag `66566539f685`) |
 | `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.1` | Version batata reports as its Nacos compatibility target |
 | Local `~/work/github/easynet-cn/nacos` | `3.3.1` release @ `a82b95acd`; HEAD `d58e2bf4c` is post-release develop | Reference config pin stays at the release revision |
 
@@ -54,7 +54,7 @@ version lifecycle, AI maintainer delegates, RAD routing) are listed here
 because they exist upstream. The E2E matrix is now pinned to 3.3.1, but the
 full matrix has **not** yet been re-run with that pin; the numbers quoted
 below are from the earlier 3.3.0 run. It
-also runs the official Go SDK (`nacos-sdk-go/v2` v2.3.5) as an independent
+also runs the official Go SDK (`nacos-sdk-go/v2`, now v2.3.6) as an independent
 wire-contract probe: a Java-only matrix can inherit a shared misunderstanding
 of an interface contract, whereas the Go SDK is written against upstream's
 own wire model. The first run already found and fixed a null-`metadata`
