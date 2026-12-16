@@ -29,8 +29,12 @@ async fn test_readiness() {
     common::init_tracing();
     let client = common::create_api_client().await.unwrap();
 
-    let result = client.readiness().await;
-    assert!(result.is_ok(), "Readiness should succeed");
+    // Readiness is a live cluster probe: a recent leader transfer can briefly
+    // put `last_applied` behind `last_log`, during which the strict endpoint
+    // correctly answers 503. Poll until it converges rather than asserting on
+    // one instant that may fall inside that window.
+    let ready = common::wait_for_readiness(&client).await;
+    assert!(ready, "Readiness should succeed within the poll window");
 }
 
 // ==================== Namespace CRUD ====================

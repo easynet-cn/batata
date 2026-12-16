@@ -51,6 +51,26 @@ pub async fn wait_for_visible_client(api: &BatataApiClient, grpc: &Arc<GrpcClien
     panic!("gRPC client {client_id} did not appear in client_list within 10s");
 }
 
+/// Wait until strict readiness reports ready.
+///
+/// `/v3/admin/core/state/readiness` intentionally returns 503 while a Raft
+/// node has applied fewer logs than it has received (`last_applied <
+/// last_log`), for example in the short window after a leader transfer appends
+/// its first entry. Tests run against a live 3-node cluster, so a single-shot
+/// readiness probe can land in that window even though the server converges a
+/// moment later. Poll with a bounded deadline instead of weakening the
+/// server-side health check. The assertion stays real: a readiness endpoint
+/// that never turns ready still fails this helper.
+pub async fn wait_for_readiness(api: &BatataApiClient) -> bool {
+    for _ in 0..40 {
+        if api.readiness().await.is_ok() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    false
+}
+
 pub fn test_id() -> String {
     uuid::Uuid::new_v4().to_string()[..8].to_string()
 }
