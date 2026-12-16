@@ -3829,7 +3829,7 @@ fn validate_binding_rule_request(req: &BindingRuleRequest) -> Result<(), String>
         let name = req
             .bind_vars
             .as_ref()
-            .and_then(|vars| vars.get("name"))
+            .and_then(bind_var_name)
             .map(|value| interpolate_hil(value, &fake_vars))
             .transpose()?;
         let variables = TemplatedPolicyVariables { name };
@@ -4400,7 +4400,7 @@ fn apply_oidc_binding_rules(
                 let variable = rule
                     .bind_vars
                     .as_ref()
-                    .and_then(|vars| vars.get("name"))
+                    .and_then(bind_var_name)
                     .map(|name| interpolate_hil(name, &projected_vars))
                     .transpose();
                 let name = match variable {
@@ -4480,6 +4480,15 @@ fn fake_projected_vars<'a>(inputs: impl Iterator<Item = &'a str>) -> HashMap<Str
         }
     }
     vars
+}
+
+/// Read the templated-policy name from binding rule variables. The Go SDK
+/// marshals `ACLTemplatedPolicyVariables.Name` as `Name`, while some internal
+/// callers use lowercase `name`; both spellings are accepted.
+fn bind_var_name(vars: &HashMap<String, String>) -> Option<&str> {
+    vars.get("name")
+        .or_else(|| vars.get("Name"))
+        .map(String::as_str)
 }
 
 fn is_valid_identity_name(name: &str) -> bool {
@@ -5903,6 +5912,50 @@ service_prefix "web" { policy = "read" }
             "${value.service}".to_string(),
         )]));
         assert!(validate_binding_rule_request(&invalid).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_templated_policy_bind_vars_accept_sdk_name_key() {
+        let service = AclService::new();
+        let config = HashMap::from([(
+            "ClaimMappings".to_string(),
+            serde_json::json!({"service": "service"}),
+        )]);
+        let method = service
+            .create_auth_method("oidc", "jwt", None, None, None, None, Some(config))
+            .await;
+        let request = BindingRuleRequest {
+            description: None,
+            auth_method: method.name.clone(),
+            selector: Some("value.service == \"api\"".to_string()),
+            bind_type: "templated-policy".to_string(),
+            bind_name: "builtin/service".to_string(),
+            // Consul Go SDK marshals ACLTemplatedPolicyVariables.Name as "Name".
+            bind_vars: Some(HashMap::from([(
+                "Name".to_string(),
+                "${value.service}".to_string(),
+            )])),
+        };
+        assert!(
+            validate_binding_rule_request(&request).is_ok(),
+            "uppercase Name key must be accepted"
+        );
+        service.create_binding_rule(request).await;
+
+        let claims = HashMap::from([("service".to_string(), serde_json::json!("api"))]);
+        let bindings = apply_oidc_binding_rules(&service, &method, &claims, "dc1");
+        assert_eq!(bindings.templated_policies.len(), 1);
+        assert_eq!(
+            bindings.templated_policies[0].template_name,
+            "builtin/service"
+        );
+        assert_eq!(
+            bindings.templated_policies[0]
+                .template_variables
+                .as_ref()
+                .and_then(|variables| variables.name.as_deref()),
+            Some("api")
+        );
     }
 
     #[tokio::test]
