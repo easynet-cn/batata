@@ -336,7 +336,11 @@ impl ReleasePersistence for ReleaseEmbedded {
         let prefix = "release:";
         let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
-            let (_, value) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
+            let (key, value) =
+                item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
+            if !String::from_utf8_lossy(&key).starts_with(prefix) {
+                continue;
+            }
             let release: StoredRelease = bincode::deserialize(&value)?;
             if release.release_id == Some(release_id)
                 && !release.is_deleted

@@ -741,7 +741,10 @@ async fn get_notification_v1(
     // Build v2-style entries from v1 query (single notificationId for all).
     let client_id = query
         .get("notificationId")
-        .and_then(|v| v.as_i64())
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+        })
         .unwrap_or(-1);
     let entries: Vec<(String, i64)> = namespace_names
         .iter()

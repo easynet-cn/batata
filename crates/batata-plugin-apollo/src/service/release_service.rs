@@ -381,18 +381,20 @@ impl ReleaseService {
                 "At least two active releases are required for rollback"
             ));
         }
-        // actives sorted newest-first; index 0 is the one being rolled back.
-        if actives[0].id != release_id {
-            return Err(anyhow::anyhow!(
-                "Release {} is not the latest active release",
-                release_id
-            ));
-        }
-        // Upstream records `twoLatestActiveReleases.get(1)` — the release that
-        // becomes effective once `actives[0]` is abandoned — as the history's
-        // release id, with the abandoned one as the previous id.
-        let now_effective = actives[1].clone();
-        self.abandon_release(&actives[0], operator).await?;
+        // Upstream `ReleaseService#rollback` abandons the release identified by
+        // the path id (not necessarily the newest one) and records the next
+        // active release as the history target.
+        let current = actives
+            .iter()
+            .find(|r| r.id == release_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Release {} is not active", release_id))?;
+        let now_effective = actives
+            .iter()
+            .find(|r| r.id != release_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("No other active release to roll back to"))?;
+        self.abandon_release(&current, operator).await?;
 
         Self::notify_publish(self, app_id, cluster_name, namespace_name).await;
         self.record_history(
@@ -401,7 +403,7 @@ impl ReleaseService {
             namespace_name,
             namespace_name,
             now_effective.id,
-            actives[0].id,
+            current.id,
             1,
             operator,
             "",
@@ -412,88 +414,103 @@ impl ReleaseService {
         Ok(now_effective.into())
     }
 
-    /// Port of upstream `rollbackTo`: `release_id` is the target release to
-    /// rollback TO (matching Apollo SDK `rollbackRelease(env, releaseId, op)`).
-    /// When `to_release_id` is provided it is treated as the current release to
-    /// rollback FROM; otherwise every active release newer than the target is
-    /// abandoned.
+    /// Port of upstream `ReleaseController#rollback`: the path `release_id`
+    /// is the release being rolled back FROM. When `toReleaseId` is present
+    /// (and greater than -1) upstream calls `ReleaseService#rollbackTo`, which
+    /// abandons releases between the target and the current one and leaves the
+    /// target active. Without it, `ReleaseService#rollback` abandons just the
+    /// current release so the previous active one becomes effective.
     pub async fn rollback_by_id(
         &self,
         release_id: i64,
         to_release_id: Option<i64>,
         operator: &str,
     ) -> Result<ReleaseDTO, anyhow::Error> {
-        let target = <dyn ReleasePersistence>::get_by_id(&self.persistence, release_id)
+        let current = <dyn ReleasePersistence>::get_by_id(&self.persistence, release_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("Release not found: {}", release_id))?;
+        if current.is_abandoned {
+            anyhow::bail!("release is not active");
+        }
+
+        let Some(target_id) = to_release_id.filter(|id| *id > -1) else {
+            return self
+                .rollback(
+                    &current.app_id,
+                    &current.cluster_name,
+                    &current.namespace_name,
+                    release_id,
+                    operator,
+                )
+                .await;
+        };
+
+        if target_id == release_id {
+            anyhow::bail!("current release equal to target release");
+        }
+        let target = <dyn ReleasePersistence>::get_by_id(&self.persistence, target_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Release not found: {}", target_id))?;
+        if target.is_abandoned {
+            anyhow::bail!("release is not active");
+        }
+        if target.app_id != current.app_id
+            || target.cluster_name != current.cluster_name
+            || target.namespace_name != current.namespace_name
+        {
+            anyhow::bail!(
+                "target release must belong to the same appId, clusterName and namespaceName as the current release"
+            );
+        }
+
         let actives = ReleasePersistence::list_active(
             &self.persistence,
-            &target.app_id,
-            &target.cluster_name,
-            &target.namespace_name,
+            &current.app_id,
+            &current.cluster_name,
+            &current.namespace_name,
         )
         .await?;
-        // If a specific "from" release was given, validate it exists and is
-        // newer than the target; otherwise abandon everything above target.
-        if let Some(from_id) = to_release_id {
-            let from = <dyn ReleasePersistence>::get_by_id(&self.persistence, from_id)
-                .await?
-                .ok_or_else(|| anyhow::anyhow!("Release not found: {}", from_id))?;
-            if from.id <= target.id {
-                return Err(anyhow::anyhow!(
-                    "Cannot rollback from {} to {}",
-                    from_id,
-                    release_id
-                ));
-            }
-        }
-        // Abandon every active release newer than the target (target stays).
-        let mut abandoned_any = false;
-        let mut last_abandoned: Option<StoredRelease> = None;
-        for r in &actives {
-            if r.id <= target.id {
-                break;
-            }
+        // `findActiveReleasesBetween(target, current)` is inclusive of both
+        // ends and newest-first. Upstream abandons all but its last element
+        // (the target), so both the current release and any intermediates are
+        // abandoned while the target remains active.
+        let between: Vec<&StoredRelease> = actives
+            .iter()
+            .filter(|r| r.id >= target_id && r.id <= release_id)
+            .collect();
+        let abandon_count = between.len().saturating_sub(1);
+        for r in between.into_iter().take(abandon_count) {
             self.abandon_release(r, operator).await?;
-            abandoned_any = true;
-            last_abandoned = Some(r.clone());
         }
-        if !abandoned_any {
-            return Err(anyhow::anyhow!(
-                "No releases newer than {} to abandon",
-                release_id
-            ));
-        }
-        let _ = last_abandoned;
 
-        Self::notify_publish(
-            self,
-            &target.app_id,
-            &target.cluster_name,
-            &target.namespace_name,
-        )
-        .await;
         self.record_history(
-            &target.app_id,
-            &target.cluster_name,
-            &target.namespace_name,
-            &target.namespace_name,
-            target.id,
-            last_abandoned.as_ref().map(|r| r.id).unwrap_or(0),
+            &current.app_id,
+            &current.cluster_name,
+            &current.namespace_name,
+            &current.namespace_name,
+            target_id,
+            current.id,
             1,
             operator,
             "",
         )
         .await;
+        Self::notify_publish(
+            self,
+            &current.app_id,
+            &current.cluster_name,
+            &current.namespace_name,
+        )
+        .await;
         self.rollback_child_namespace(
-            &target.app_id,
-            &target.cluster_name,
-            &target.namespace_name,
+            &current.app_id,
+            &current.cluster_name,
+            &current.namespace_name,
             operator,
             6,
         )
         .await?;
-        Ok(target.into())
+        Ok(current.into())
     }
 
     /// Upstream abandon step: set IsAbandoned=true on the row itself.

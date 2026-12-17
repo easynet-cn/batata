@@ -62,6 +62,13 @@ pub struct OpenAppNamespaceDTO {
     pub comment: String,
     /// The `data_change_created_by` field.
     pub data_change_created_by: String,
+    /// Upstream `OpenAppNamespaceDTO.appendNamespacePrefix`; defaults to true.
+    #[serde(default = "default_append_namespace_prefix")]
+    pub append_namespace_prefix: bool,
+}
+
+fn default_append_namespace_prefix() -> bool {
+    true
 }
 
 fn default_format() -> String {
@@ -96,6 +103,22 @@ pub struct OpenItemDTO {
 
 fn default_item_type() -> i32 {
     0
+}
+
+/// Typed query for `PUT /openapi/v1/envs/{env}/releases/{releaseId}/rollback`.
+///
+/// `web::Query<Value>` deserializes query values as JSON strings, so
+/// `Value::as_i64()` on `toReleaseId` always returned `None` and silently
+/// disabled upstream's `rollbackTo` branch.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackQuery {
+    /// Operator recorded in the release history; defaults to `admin`.
+    #[serde(default)]
+    pub operator: Option<String>,
+    /// Target release for upstream's `rollbackTo` branch.
+    #[serde(default)]
+    pub to_release_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -254,17 +277,9 @@ async fn get_env_clusters(
     app_id: web::Path<String>,
 ) -> impl Responder {
     let app_id = app_id.into_inner();
-    let app_service = AppService::new(data.get_ref().clone());
-    match app_service.get(&app_id).await {
-        Ok(None) => return HttpResponse::NotFound().finish(),
-        Ok(Some(_)) => {}
-        Err(e) => {
-            return HttpResponse::InternalServerError().json(ErrorResponse {
-                status: 500,
-                message: e.to_string(),
-            });
-        }
-    }
+    // Upstream `ServerAppOpenApiService#getEnvClusters` never checks app
+    // existence: an unknown app gets 200 with one entry per active env and
+    // empty clusters. Returning 404 here broke SDK enumeration.
     let service = ClusterService::new(data.get_ref().clone());
     match service.list(&app_id).await {
         Ok(clusters) => {
@@ -290,10 +305,37 @@ async fn create_app_namespace(
     let app_id = app_id.into_inner();
     let req = body.into_inner();
 
+    // Upstream `AppNamespaceService#createAppNamespaceInLocal` prefixes public
+    // namespaces with the app's orgId and appends the format suffix to the
+    // portal AppNamespace name. The env Namespace is created by the config
+    // service via an event, not by this OpenAPI handler.
+    let app = match AppService::new(data.get_ref().clone()).get(&app_id).await {
+        Ok(Some(app)) => app,
+        Ok(None) => {
+            return HttpResponse::BadRequest().json(ErrorResponse {
+                status: 400,
+                message: format!("App not found: {}", app_id),
+            });
+        }
+        Err(e) => {
+            return HttpResponse::InternalServerError().json(ErrorResponse {
+                status: 500,
+                message: e.to_string(),
+            });
+        }
+    };
+    let mut name = req.name.clone();
+    if req.is_public && req.append_namespace_prefix {
+        name = format!("{}.{}", app.org_id, name);
+    }
+    if req.format != "properties" {
+        name = format!("{}.{}", name, req.format);
+    }
+
     let app_ns_service = AppNamespaceService::new(data.get_ref().clone());
     let app_ns_dto = AppNamespaceDTO {
         id: None,
-        name: req.name.clone(),
+        name: name.clone(),
         app_id: app_id.clone(),
         format: req.format.clone(),
         is_public: req.is_public,
@@ -303,27 +345,7 @@ async fn create_app_namespace(
     };
 
     match app_ns_service.create(app_ns_dto).await {
-        Ok(created) => {
-            let ns_dto = NamespaceDTO {
-                app_id: app_id.clone(),
-                cluster_name: "default".to_string(),
-                namespace_name: req.name.clone(),
-                format: Some(req.format.clone()),
-                is_public: Some(req.is_public),
-                comment: if req.comment.is_empty() {
-                    None
-                } else {
-                    Some(req.comment.clone())
-                },
-                data_change_created_by: Some(req.data_change_created_by.clone()),
-                data_change_last_modified_by: None,
-                data_change_created_time: None,
-                data_change_last_time: None,
-            };
-            let ns_service = NamespaceService::new(data.get_ref().clone());
-            let _ = ns_service.create(&app_id, "default", ns_dto).await;
-            HttpResponse::Ok().json(created)
-        }
+        Ok(created) => HttpResponse::Ok().json(created),
         Err(e) => HttpResponse::BadRequest().json(ErrorResponse {
             status: 400,
             message: e.to_string(),
@@ -471,7 +493,7 @@ async fn get_item(
         .get_by_key(&app_id, &cluster_name, &namespace_name, &key)
         .await
     {
-        Ok(Some(item)) => HttpResponse::Ok().json(item),
+        Ok(Some(item)) => HttpResponse::Ok().json(open_item_json(item)),
         Ok(None) => HttpResponse::NotFound().finish(),
         Err(e) => HttpResponse::InternalServerError().json(ErrorResponse {
             status: 500,
@@ -508,7 +530,7 @@ async fn create_item(
         .create(&app_id, &cluster_name, &namespace_name, item_dto)
         .await
     {
-        Ok(item) => HttpResponse::Ok().json(item),
+        Ok(item) => HttpResponse::Ok().json(open_item_json(item)),
         Err(e) => HttpResponse::BadRequest().json(ErrorResponse {
             status: 400,
             message: e.to_string(),
@@ -798,16 +820,16 @@ async fn find_items_by_namespace(
     let service = ItemService::new(data.get_ref().clone());
     match service.list(&app_id, &cluster_name, &namespace_name).await {
         Ok(items) => {
-            let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-            let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+            let page = query_usize_or(&query, "page", 0);
+            let size = query_usize_or(&query, "size", 50);
             let total = items.len();
             let start = page * size;
             let end = (start + size).min(total);
-            let paged: Vec<_> = if start < total {
+            let paged = open_items_json(if start < total {
                 items[start..end].to_vec()
             } else {
                 Vec::new()
-            };
+            });
             HttpResponse::Ok().json(serde_json::json!({
                 "content": paged,
                 "page": page,
@@ -905,8 +927,8 @@ async fn find_active_releases(
     query: web::Query<Value>,
 ) -> impl Responder {
     let (_env, app_id, cluster_name, namespace_name) = path.into_inner();
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0);
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(10);
+    let page = query_u64_or(&query, "page", 0);
+    let size = query_u64_or(&query, "size", 10);
     let service = ReleaseService::new(data.get_ref().clone());
     match service
         .find_active_releases(&app_id, &cluster_name, &namespace_name, page, size)
@@ -1243,8 +1265,8 @@ async fn get_release_history(
     query: web::Query<Value>,
 ) -> impl Responder {
     let (_env, app_id, cluster_name, namespace_name) = path.into_inner();
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0);
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(50);
+    let page = query_u64_or(&query, "page", 0);
+    let size = query_u64_or(&query, "size", 50);
     let service = ReleaseService::new(data.get_ref().clone());
     match service
         .find_release_history(&app_id, &cluster_name, &namespace_name, page, size)
@@ -1273,8 +1295,8 @@ async fn get_release_history_frontend(
     query: web::Query<Value>,
 ) -> impl Responder {
     let (app_id, _env, cluster_name, namespace_name) = path.into_inner();
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0);
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(50);
+    let page = query_u64_or(&query, "page", 0);
+    let size = query_u64_or(&query, "size", 50);
     let service = ReleaseService::new(data.get_ref().clone());
     match service
         .find_release_history(&app_id, &cluster_name, &namespace_name, page, size)
@@ -1836,14 +1858,8 @@ async fn compare_releases(
     data: web::Data<Arc<dyn ApolloPersistenceService>>,
     query: web::Query<Value>,
 ) -> impl Responder {
-    let base = query
-        .get("baseReleaseId")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let to_compare = query
-        .get("toCompareReleaseId")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let base = query_i64(&query, "baseReleaseId").unwrap_or(0);
+    let to_compare = query_i64(&query, "toCompareReleaseId").unwrap_or(0);
     let service = ReleaseService::new(data.get_ref().clone());
     match service.compare(base, to_compare).await {
         Ok(result) => HttpResponse::Ok().json(result),
@@ -1857,14 +1873,12 @@ async fn compare_releases(
 async fn rollback_release_by_id(
     data: web::Data<Arc<dyn ApolloPersistenceService>>,
     path: web::Path<(String, i64)>,
-    query: web::Query<Value>,
+    query: web::Query<RollbackQuery>,
 ) -> impl Responder {
     let (_env, release_id) = path.into_inner();
-    let operator = query
-        .get("operator")
-        .and_then(|v| v.as_str())
-        .unwrap_or("admin");
-    let to_release_id = query.get("toReleaseId").and_then(|v| v.as_i64());
+    let query = query.into_inner();
+    let operator = query.operator.as_deref().unwrap_or("admin");
+    let to_release_id = query.to_release_id;
     let service = ReleaseService::new(data.get_ref().clone());
     match service
         .rollback_by_id(release_id, to_release_id, operator)
@@ -2182,8 +2196,8 @@ async fn list_audit_openapi(
     data: web::Data<Arc<dyn ApolloPersistenceService>>,
     query: web::Query<Value>,
 ) -> impl Responder {
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0);
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(20);
+    let page = query_u64_or(&query, "page", 0);
+    let size = query_u64_or(&query, "size", 20);
     let service = AuditService::new(data.get_ref().clone());
     match service.list(page, size).await {
         Ok((audits, total)) => HttpResponse::Ok().json(serde_json::json!({
@@ -2240,16 +2254,73 @@ fn query_str<'a>(query: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
+/// `web::Query<Value>` decodes every query parameter as a JSON string, so
+/// `Value::as_i64()`/`as_u64()` silently fail for `?page=0&size=10`. Accept
+/// both shapes (string and number) so the handler sees the caller's value.
+fn query_i64(query: &Value, key: &str) -> Option<i64> {
+    query.get(key).and_then(|v| match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.parse::<i64>().ok(),
+        _ => None,
+    })
+}
+
+fn query_u64(query: &Value, key: &str) -> Option<u64> {
+    query.get(key).and_then(|v| match v {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.parse::<u64>().ok(),
+        _ => None,
+    })
+}
+
+fn query_u64_or(query: &Value, key: &str, default: u64) -> u64 {
+    query_u64(query, key).unwrap_or(default)
+}
+
+fn query_usize_or(query: &Value, key: &str, default: usize) -> usize {
+    query_u64(query, key).map(|n| n as usize).unwrap_or(default)
+}
+
+/// Upstream `OpenApiModelConverters#fromItemDTO` projects the internal item
+/// into the OpenAPI DTO: no internal `id`, 1-based `lineNum`, and BaseDTO
+/// metadata (including `dataChangeLastModifiedBy`). Batata reused the storage
+/// DTO directly on this boundary.
+fn open_item_json(item: ItemDTO) -> Value {
+    let mut value = serde_json::to_value(item).unwrap_or(Value::Null);
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("id");
+        let line_num = obj
+            .get("lineNum")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(1);
+        obj.insert("lineNum".to_string(), serde_json::json!(line_num));
+        if obj
+            .get("dataChangeLastModifiedBy")
+            .map(|v| v.is_null())
+            .unwrap_or(true)
+        {
+            let created_by = obj
+                .get("dataChangeCreatedBy")
+                .cloned()
+                .unwrap_or(Value::Null);
+            obj.insert("dataChangeLastModifiedBy".to_string(), created_by);
+        }
+    }
+    value
+}
+
+fn open_items_json(items: Vec<ItemDTO>) -> Vec<Value> {
+    items.into_iter().map(open_item_json).collect()
+}
+
 async fn audit_log_page(
     data: &web::Data<Arc<dyn ApolloPersistenceService>>,
     query: &Value,
     default_size: u64,
 ) -> anyhow::Result<serde_json::Value> {
-    let page = query.get("page").and_then(Value::as_u64).unwrap_or(0);
-    let size = query
-        .get("size")
-        .and_then(Value::as_u64)
-        .unwrap_or(default_size);
+    let page = query_u64_or(query, "page", 0);
+    let size = query_u64_or(query, "size", default_size);
     let (logs, total) = crate::service::AuditLogService::new(data.get_ref().clone())
         .list(
             query_str(query, "opName"),
@@ -3294,13 +3365,7 @@ async fn enable_access_key_openapi(
         Ok(operator) => operator,
         Err(response) => return response,
     };
-    let mode = query
-        .get("mode")
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_str().and_then(|value| value.parse::<i64>().ok()))
-        })
-        .unwrap_or(0) as i32;
+    let mode = query_i64(&query, "mode").unwrap_or(0) as i32;
     let service = AccessKeyService::new(data.get_ref().clone());
     match service.enable(&app_id, id, mode, &operator).await {
         Ok(_) => HttpResponse::Ok().finish(),
@@ -3570,8 +3635,8 @@ async fn upstream_instances_by_namespace(
         .and_then(Value::as_str)
         .unwrap_or("application")
         .to_string();
-    let page = q.get("page").and_then(Value::as_u64).unwrap_or(1).max(1);
-    let size = q.get("size").and_then(Value::as_u64).unwrap_or(20).max(1);
+    let page = query_u64_or(&q, "page", 1).max(1);
+    let size = query_u64_or(&q, "size", 20).max(1);
     let service = InstanceService::new(data.get_ref().clone());
     match service
         .list_open_instances(
@@ -4634,7 +4699,9 @@ async fn openapi_delete_appnamespace(
     }
 }
 
-/// PORT-020: lock info for a namespace (upstream returns null when unlocked).
+/// PORT-020: upstream `ServerNamespaceManagementOpenApiService#getNamespaceLock`
+/// always returns an `OpenNamespaceLockDTO`; an unlocked namespace is
+/// `isLocked=false`, not JSON `null`.
 async fn openapi_get_namespace_lock(
     data: web::Data<Arc<dyn ApolloPersistenceService>>,
     path: web::Path<(String, String, String, String)>,
@@ -4646,10 +4713,14 @@ async fn openapi_get_namespace_lock(
             "namespaceName": ns,
             "isLocked": true,
             "lockedBy": lock.data_change_created_by,
-            "clusterName": cluster,
-            "appId": app_id,
+            "isEmergencyPublishAllowed": false,
         })),
-        Ok(None) => HttpResponse::Ok().json(serde_json::Value::Null),
+        Ok(None) => HttpResponse::Ok().json(serde_json::json!({
+            "namespaceName": ns,
+            "isLocked": false,
+            "lockedBy": serde_json::Value::Null,
+            "isEmergencyPublishAllowed": false,
+        })),
         Err(e) => HttpResponse::InternalServerError().json(ErrorResponse {
             status: 500,
             message: e.to_string(),
@@ -4766,7 +4837,7 @@ async fn openapi_get_encoded_item(
     };
     let service = crate::service::ItemService::new(data.get_ref().clone());
     match service.get_by_key(&app_id, &cluster, &ns, &key).await {
-        Ok(Some(item)) => HttpResponse::Ok().json(item),
+        Ok(Some(item)) => HttpResponse::Ok().json(open_item_json(item)),
         Ok(None) => HttpResponse::NotFound().json(ErrorResponse {
             status: 404,
             message: format!("Item not found: {}", key),
@@ -4820,10 +4891,10 @@ async fn openapi_put_encoded_item(
         .update_by_key(&app_id, &cluster, &ns, &key, dto)
         .await
     {
-        Ok(item) => HttpResponse::Ok().json(item),
+        Ok(item) => HttpResponse::Ok().json(open_item_json(item)),
         Err(_) if create_if_missing => {
             match service.create(&app_id, &cluster, &ns, create_dto).await {
-                Ok(item) => HttpResponse::Ok().json(item),
+                Ok(item) => HttpResponse::Ok().json(open_item_json(item)),
                 Err(e) => HttpResponse::BadRequest().json(ErrorResponse {
                     status: 400,
                     message: e.to_string(),
@@ -4878,7 +4949,7 @@ async fn openapi_find_branch_items(
     let (_env, app_id, _cluster, ns, branch) = path.into_inner();
     let service = crate::service::ItemService::new(data.get_ref().clone());
     match service.list(&app_id, &branch, &ns).await {
-        Ok(items) => HttpResponse::Ok().json(items),
+        Ok(items) => HttpResponse::Ok().json(open_items_json(items)),
         Err(e) => HttpResponse::InternalServerError().json(ErrorResponse {
             status: 500,
             message: e.to_string(),
@@ -6985,5 +7056,33 @@ async fn openapi_change_user_enabled(
             status: 400,
             message: e.to_string(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod compat_query_tests {
+    use super::*;
+
+    #[test]
+    fn numeric_query_fields_accept_url_encoded_strings() {
+        let query = serde_json::json!({
+            "page": "0",
+            "size": "10",
+            "toReleaseId": "42",
+            "bad": "not-a-number",
+        });
+        assert_eq!(query_u64_or(&query, "page", 50), 0);
+        assert_eq!(query_usize_or(&query, "size", 50), 10);
+        assert_eq!(query_i64(&query, "toReleaseId"), Some(42));
+        assert_eq!(query_i64(&query, "bad"), None);
+        assert_eq!(query_u64_or(&query, "missing", 7), 7);
+    }
+
+    #[test]
+    fn numeric_query_fields_still_accept_json_numbers() {
+        let query = serde_json::json!({ "page": 3u64, "size": 25u64, "mode": -1i64 });
+        assert_eq!(query_u64_or(&query, "page", 0), 3);
+        assert_eq!(query_usize_or(&query, "size", 0), 25);
+        assert_eq!(query_i64(&query, "mode"), Some(-1));
     }
 }

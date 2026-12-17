@@ -11,6 +11,9 @@ tracking metrics.
 ```text
 compat/
 ├── README.md          # This file: harness index and conventions
+├── apollo/
+│   ├── sdk-ab/        # Apollo Java SDK behaviour A/B vs upstream (advisory)
+│   └── sdk-diff/      # Apollo HTTP wire A/B via recording proxy (advisory)
 ├── consul/
 │   ├── sdk-ab/        # Consul Go SDK behaviour A/B vs upstream (advisory)
 │   └── sdk-diff/      # Consul HTTP wire A/B via recording proxy (advisory)
@@ -25,7 +28,7 @@ compat/
 - Harnesses here are not part of batata's own CI/test gates unless explicitly
   wired into CI; they are reproducible evidence runs.
 - The protocol being tested determines the first-level directory (`nacos/`,
-  later `consul/`, `apollo/` as needed). The real client/project used to drive
+  `consul/`, `apollo/`). The real client/project used to drive
   the traffic is the second-level directory.
 - Response diffing is report-only: analyzer verdicts never change a combo's
   behavioural PASS/FAIL result.
@@ -59,3 +62,12 @@ compat/
   dumb HTTP 8500 recording proxy and diffs the captured wire with a
   Consul-specific normalization profile. Advisory/report-only. See its
   [README](consul/sdk-diff/README.md).
+- [`compat/apollo/sdk-ab/`](apollo/sdk-ab/) — runs the **unmodified**
+  `apollo-java-tests` suite against an upstream Apollo 3.1.0 stack
+  (configservice + adminservice + portal + MySQL) and batata under an
+  auth-off-equivalent profile, producing per-case behaviour A/B. Advisory/
+  report-only (not a CI gate). See its [README](apollo/sdk-ab/README.md).
+- [`compat/apollo/sdk-diff/`](apollo/sdk-diff/) — runs the same suite through a
+  dumb HTTP recording proxy on both sides and diffs the captured wire with an
+  Apollo-specific normalization profile. Advisory/report-only. See its
+  [README](apollo/sdk-diff/README.md).

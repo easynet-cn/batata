@@ -709,8 +709,8 @@ async fn get_all_releases(
     query: web::Query<Value>,
 ) -> impl Responder {
     let (app_id, cluster_name, namespace_name) = path.into_inner();
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+    let page = query_usize(&query, "page", 0);
+    let size = query_usize(&query, "size", 50);
     let service = ReleaseService::new(data.get_ref().clone());
     match service
         .find_all_releases(&app_id, &cluster_name, &namespace_name)
@@ -785,7 +785,7 @@ async fn gray_del_release(
         .get("operator")
         .and_then(|v| v.as_str())
         .unwrap_or("admin");
-    let release_id = query.get("releaseId").and_then(|v| v.as_i64());
+    let release_id = query_i64(&query, "releaseId");
 
     let service = NamespaceBranchService::new(data.get_ref().clone());
     match service
@@ -812,8 +812,8 @@ async fn get_release_histories(
     query: web::Query<Value>,
 ) -> impl Responder {
     let (app_id, cluster_name, namespace_name) = path.into_inner();
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0);
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(20);
+    let page = query_u64_or(&query, "page", 0);
+    let size = query_u64_or(&query, "size", 20);
     let service = ReleaseService::new(data.get_ref().clone());
     match service
         .find_release_history(&app_id, &cluster_name, &namespace_name, page, size)
@@ -837,13 +837,10 @@ async fn get_release_history_by_release_id(
     data: web::Data<Arc<dyn ApolloPersistenceService>>,
     query: web::Query<Value>,
 ) -> impl Responder {
-    let release_id = query.get("releaseId").and_then(|v| v.as_i64()).unwrap_or(0);
-    let operation = query
-        .get("operation")
-        .and_then(|v| v.as_i64())
-        .map(|v| v as i32);
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    let release_id = query_i64(&query, "releaseId").unwrap_or(0);
+    let operation = query_i64(&query, "operation").map(|v| v as i32);
+    let page = query_usize(&query, "page", 0);
+    let size = query_usize(&query, "size", 20);
 
     let service = ReleaseService::new(data.get_ref().clone());
     // Fetch a large page and filter in memory (release history is per-namespace small).
@@ -875,16 +872,10 @@ async fn get_release_history_by_previous_release_id(
     data: web::Data<Arc<dyn ApolloPersistenceService>>,
     query: web::Query<Value>,
 ) -> impl Responder {
-    let previous_release_id = query
-        .get("previousReleaseId")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
-    let operation = query
-        .get("operation")
-        .and_then(|v| v.as_i64())
-        .map(|v| v as i32);
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    let previous_release_id = query_i64(&query, "previousReleaseId").unwrap_or(0);
+    let operation = query_i64(&query, "operation").map(|v| v as i32);
+    let page = query_usize(&query, "page", 0);
+    let size = query_usize(&query, "size", 20);
 
     let service = ReleaseService::new(data.get_ref().clone());
     match service.find_release_history("", "", "", 0, 1000).await {
@@ -1354,8 +1345,8 @@ async fn list_releases(
     query: web::Query<Value>,
 ) -> impl Responder {
     let (app_id, cluster_name, namespace_name) = path.into_inner();
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0);
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(10);
+    let page = query_u64_or(&query, "page", 0);
+    let size = query_u64_or(&query, "size", 10);
     let service = ReleaseService::new(data.get_ref().clone());
     match service
         .find_active_releases(&app_id, &cluster_name, &namespace_name, page, size)
@@ -1414,10 +1405,7 @@ async fn list_instance_configs(
     data: web::Data<Arc<dyn ApolloPersistenceService>>,
     query: web::Query<Value>,
 ) -> impl Responder {
-    let instance_id = query
-        .get("instanceId")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let instance_id = query_i64(&query, "instanceId").unwrap_or(0);
     let service = InstanceConfigService::new(data.get_ref().clone());
     match service.get_by_instance(instance_id).await {
         Ok(configs) => HttpResponse::Ok().json(configs),
@@ -1434,7 +1422,7 @@ async fn instances_by_release(
     data: web::Data<Arc<dyn ApolloPersistenceService>>,
     query: web::Query<Value>,
 ) -> impl Responder {
-    let release_id = query.get("releaseId").and_then(|v| v.as_i64()).unwrap_or(0);
+    let release_id = query_i64(&query, "releaseId").unwrap_or(0);
     let release = match <dyn crate::persistence::traits::ReleasePersistence>::get_by_release_id(
         data.get_ref(),
         release_id,
@@ -1610,8 +1598,8 @@ async fn search_apps_by_id_or_name(
         .unwrap_or("")
         .trim()
         .to_lowercase();
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    let page = query_usize(&query, "page", 0);
+    let size = query_usize(&query, "size", 20);
     let service = crate::service::AppService::new(data.get_ref().clone());
     let all = match service.list().await {
         Ok(v) => v,
@@ -1672,8 +1660,8 @@ async fn find_namespaces_by_item(
 ) -> impl Responder {
     use crate::persistence::traits::{ItemPersistence, NamespacePersistence};
     let item_key = query.get("itemKey").and_then(|v| v.as_str()).unwrap_or("");
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    let page = query_usize(&query, "page", 0);
+    let size = query_usize(&query, "size", 20);
     if item_key.is_empty() {
         return HttpResponse::BadRequest().json(ErrorResponse {
             status: 400,
@@ -1885,8 +1873,8 @@ async fn list_audit(
     data: web::Data<Arc<dyn ApolloPersistenceService>>,
     query: web::Query<Value>,
 ) -> impl Responder {
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0);
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(20);
+    let page = query_u64_or(&query, "page", 0);
+    let size = query_u64_or(&query, "size", 20);
     let service = AuditService::new(data.get_ref().clone());
     match service.list(page, size).await {
         Ok((audits, total)) => HttpResponse::Ok().json(serde_json::json!({
@@ -2243,8 +2231,8 @@ async fn search_key_and_value(
     let key = query.get("key").and_then(|v| v.as_str());
     let value = query.get("value").and_then(|v| v.as_str());
     // Upstream `Pageable` defaults to page 0 with a size of 20.
-    let page = query.get("page").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    let size = query.get("size").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+    let page = query_usize(&query, "page", 0);
+    let size = query_usize(&query, "size", 20);
 
     let service = SearchService::new(data.get_ref().clone());
     let result = match (app_id, cluster_name) {
@@ -2450,6 +2438,25 @@ fn query_usize(query: &Value, key: &str, default: usize) -> usize {
                 .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
         })
         .map(|n| n as usize)
+        .unwrap_or(default)
+}
+
+/// Same as `query_usize`, but for signed ids and flags that upstream binds as
+/// `Long`/`Integer` query parameters.
+fn query_i64(query: &Value, key: &str) -> Option<i64> {
+    query.get(key).and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+    })
+}
+
+fn query_u64_or(query: &Value, key: &str, default: u64) -> u64 {
+    query
+        .get(key)
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
         .unwrap_or(default)
 }
 

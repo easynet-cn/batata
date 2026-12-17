@@ -51,6 +51,14 @@ impl ItemSetService {
         // Upstream `ConfigChangeContentBuilder`: the commit row stores full item
         // snapshots (and old/new pairs for updates), not a flat change log.
         let mut content = ConfigChangeContent::default();
+        let mut next_line =
+            <dyn ItemPersistence>::list_by_namespace(&self.persistence, namespace.id)
+                .await?
+                .iter()
+                .map(|i| i.line_num)
+                .max()
+                .unwrap_or(0)
+                + 1;
 
         for item in change_sets.create_items {
             let existing = self.persistence.get_by_key(namespace.id, &item.key).await?;
@@ -66,7 +74,13 @@ impl ItemSetService {
                 r#type: item.r#type.unwrap_or(0),
                 value: item.value.clone(),
                 comment: item.comment,
-                line_num: item.line_num.unwrap_or(0),
+                line_num: if item.line_num.unwrap_or(0) == 0 {
+                    let n = next_line;
+                    next_line += 1;
+                    n
+                } else {
+                    item.line_num.unwrap()
+                },
                 is_deleted: false,
                 deleted_at: 0,
                 data_change_created_by: operator.clone(),

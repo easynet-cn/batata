@@ -4,12 +4,14 @@ mod common;
 use std::sync::Arc;
 
 use batata_plugin_apollo::api::dto::*;
-use batata_plugin_apollo::persistence::shared::{StoredItem, StoredNamespace, StoredRelease};
+use batata_plugin_apollo::persistence::shared::{
+    StoredCluster, StoredItem, StoredNamespace, StoredRelease,
+};
 use batata_plugin_apollo::persistence::traits::{
-    ApolloPersistenceService, AppNamespacePersistence, AuditPersistence, ConsumerPersistence,
-    ConsumerTokenPersistence, FavoritePersistence, InstanceConfigPersistence, ItemPersistence,
-    NamespacePersistence, PermissionPersistence, ReleaseHistoryPersistence, ReleasePersistence,
-    RolePersistence, ServerConfigPersistence, UserTokenPersistence,
+    ApolloPersistenceService, AppNamespacePersistence, AuditPersistence, ClusterPersistence,
+    ConsumerPersistence, ConsumerTokenPersistence, FavoritePersistence, InstanceConfigPersistence,
+    ItemPersistence, NamespacePersistence, PermissionPersistence, ReleaseHistoryPersistence,
+    ReleasePersistence, RolePersistence, ServerConfigPersistence, UserTokenPersistence,
 };
 
 /// Generic persistence contract test. Runs against any `Arc<dyn ApolloPersistenceService>`
@@ -585,6 +587,54 @@ async fn release_latest_suite(p: Arc<dyn ApolloPersistenceService>) {
         latest.is_none(),
         "no active release should remain once the only one is deleted"
     );
+}
+
+/// `envclusters` regression: a `cluster_id:{id}` reverse index lives in the
+/// same RocksDB CF as `cluster:{app}:{name}` business keys. A prefix iterator
+/// that does not check keys returned `default` twice after one app creation.
+async fn cluster_list_suite(p: Arc<dyn ApolloPersistenceService>) {
+    let stamp = batata_common::datetime::Utc::now()
+        .timestamp_nanos_opt()
+        .unwrap_or(0);
+    let app_id = format!("app-cluster-{stamp}");
+    let created = ClusterPersistence::create(
+        &p,
+        StoredCluster {
+            id: 0,
+            name: "default".into(),
+            app_id: app_id.clone(),
+            parent_cluster_id: 0,
+            is_deleted: false,
+            deleted_at: 0,
+            data_change_created_by: "tester".into(),
+            data_change_created_time: 0,
+            data_change_last_modified_by: None,
+            data_change_last_time: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(created.id > 0);
+    let clusters = ClusterPersistence::list(&p, &app_id).await.unwrap();
+    assert_eq!(
+        clusters.len(),
+        1,
+        "cluster_id reverse index must not leak into list()"
+    );
+    assert_eq!(clusters[0].name, "default");
+}
+
+#[tokio::test]
+async fn embedded_cluster_list_no_reverse_index_leak() {
+    let p = common::make_embedded_persistence().await;
+    cluster_list_suite(p).await;
+}
+
+#[tokio::test]
+async fn sql_cluster_list_no_reverse_index_leak() {
+    if let Some(p) = common::make_sql_persistence().await {
+        cluster_list_suite(p).await;
+    }
 }
 
 #[tokio::test]

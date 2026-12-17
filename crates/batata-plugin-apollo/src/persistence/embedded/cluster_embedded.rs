@@ -117,7 +117,15 @@ impl ClusterPersistence for ClusterEmbedded {
         let prefix = format!("cluster:{}:", app_id);
         let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
-            let (_, value) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
+            let (key, value) =
+                item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
+            let key_str = String::from_utf8_lossy(&key);
+            // The same CF also holds `cluster_id:{id}` reverse indexes; a
+            // prefix seek can start before/after the business prefix, so check
+            // it explicitly instead of trusting the iterator.
+            if !key_str.starts_with(&prefix) {
+                continue;
+            }
             let cluster: StoredCluster = bincode::deserialize(&value)?;
             if !cluster.is_deleted {
                 results.push(cluster);

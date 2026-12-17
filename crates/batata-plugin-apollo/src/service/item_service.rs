@@ -46,8 +46,24 @@ impl ItemService {
             return Err(anyhow::anyhow!("Item already exists: {}", dto.key));
         }
 
+        // Upstream `ItemService#createItem` assigns `lastLineNum + 1` when the
+        // caller leaves lineNum at 0; line numbers are 1-based per namespace.
+        let line_num = match dto.line_num.unwrap_or(0) {
+            0 => {
+                let siblings =
+                    ItemPersistence::list_by_namespace(&self.persistence, namespace.id).await?;
+                siblings.iter().map(|i| i.line_num).max().unwrap_or(0) + 1
+            }
+            n => n,
+        };
         let now = Utc::now().timestamp_millis();
         let created_by = dto.data_change_created_by.clone().unwrap_or_default();
+        // Upstream BaseDTO sets both audit users on persistence; OpenAPI DTOs
+        // expose `dataChangeLastModifiedBy` to SDK callers.
+        let modified_by = dto
+            .data_change_last_modified_by
+            .clone()
+            .unwrap_or_else(|| created_by.clone());
 
         let stored = StoredItem {
             id: 0,
@@ -56,12 +72,12 @@ impl ItemService {
             r#type: dto.r#type.unwrap_or(0),
             value: dto.value.clone(),
             comment: dto.comment,
-            line_num: dto.line_num.unwrap_or(0),
+            line_num,
             is_deleted: false,
             deleted_at: 0,
             data_change_created_by: created_by,
             data_change_created_time: now,
-            data_change_last_modified_by: dto.data_change_last_modified_by,
+            data_change_last_modified_by: Some(modified_by),
             data_change_last_time: Some(now),
         };
 
@@ -148,6 +164,11 @@ impl ItemService {
         }
 
         let now = Utc::now().timestamp_millis();
+        let modified_by = dto
+            .data_change_last_modified_by
+            .clone()
+            .or_else(|| dto.data_change_created_by.clone().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| stored.data_change_created_by.clone());
 
         let updated_stored = StoredItem {
             id: stored.id,
@@ -165,7 +186,7 @@ impl ItemService {
             deleted_at: stored.deleted_at,
             data_change_created_by: stored.data_change_created_by,
             data_change_created_time: stored.data_change_created_time,
-            data_change_last_modified_by: dto.data_change_last_modified_by,
+            data_change_last_modified_by: Some(modified_by),
             data_change_last_time: Some(now),
         };
 
@@ -202,6 +223,11 @@ impl ItemService {
             .ok_or_else(|| anyhow::anyhow!("Item not found: {}", key))?;
 
         let now = Utc::now().timestamp_millis();
+        let modified_by = dto
+            .data_change_last_modified_by
+            .clone()
+            .or_else(|| dto.data_change_created_by.clone().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| stored.data_change_created_by.clone());
 
         let updated_stored = StoredItem {
             id: stored.id,
@@ -219,7 +245,7 @@ impl ItemService {
             deleted_at: stored.deleted_at,
             data_change_created_by: stored.data_change_created_by,
             data_change_created_time: stored.data_change_created_time,
-            data_change_last_modified_by: dto.data_change_last_modified_by,
+            data_change_last_modified_by: Some(modified_by),
             data_change_last_time: Some(now),
         };
 

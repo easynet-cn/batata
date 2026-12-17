@@ -327,6 +327,7 @@ impl ConfigSyncService {
                 .into_iter()
                 .map(|i| (i.key.clone(), i))
                 .collect();
+            let mut next_line = existing_map.values().map(|i| i.line_num).max().unwrap_or(0) + 1;
 
             // Create / update desired items.
             for it in desired.values() {
@@ -337,7 +338,13 @@ impl ConfigSyncService {
                     r#type: it.r#type.unwrap_or(0),
                     value: it.value.clone(),
                     comment: it.comment.clone(),
-                    line_num: it.line_num.unwrap_or(0),
+                    line_num: if it.line_num.unwrap_or(0) == 0 {
+                        let n = next_line;
+                        next_line += 1;
+                        n
+                    } else {
+                        it.line_num.unwrap()
+                    },
                     is_deleted: false,
                     deleted_at: 0,
                     data_change_created_by: operator.to_string(),

@@ -73,7 +73,10 @@ impl JsonStore {
         let cf = self.cfh()?;
         let mut out = Vec::new();
         for item in self.db.prefix_iterator_cf(cf, prefix) {
-            let (_, v) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
+            let (key, v) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
+            if !key.starts_with(prefix) {
+                continue;
+            }
             out.push(serde_json::from_slice(&v)?);
         }
         Ok(out)
