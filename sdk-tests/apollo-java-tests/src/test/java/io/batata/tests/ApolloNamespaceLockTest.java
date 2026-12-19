@@ -42,7 +42,11 @@ public class ApolloNamespaceLockTest extends ApolloTestBase {
     void testGetNamespaceLockUnlocked() {
         OpenNamespaceLockDTO lock = openApiClient.getNamespaceLock(
                 testAppId, DEFAULT_ENV, DEFAULT_CLUSTER, testNamespaceName);
-        assertNull(lock, "A freshly created namespace should not be locked");
+        // Upstream ServerNamespaceManagementOpenApiService returns a DTO with
+        // isLocked=false for an unlocked namespace, not JSON null.
+        assertNotNull(lock, "Unlocked namespace should return a lock DTO");
+        assertEquals(testNamespaceName, lock.getNamespaceName(), "Namespace name should match");
+        assertFalse(lock.isLocked(), "A freshly created namespace should not be locked");
     }
 
     @Test

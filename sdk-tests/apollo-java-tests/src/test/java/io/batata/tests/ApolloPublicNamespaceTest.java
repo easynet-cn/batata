@@ -29,12 +29,18 @@ public class ApolloPublicNamespaceTest extends ApolloTestBase {
         publicNs.setFormat("properties");
         publicNs.setPublic(true);
         publicNs.setDataChangeCreatedBy(OPERATOR);
-        openApiClient.createAppNamespace(publicNs);
+        // The SDK defaults appendNamespacePrefix=true, so upstream persists the
+        // public app namespace as <orgId>.<name>; use the returned effective name.
+        OpenAppNamespaceDTO created = openApiClient.createAppNamespace(publicNs);
+        assertNotNull(created, "Public app namespace should be created");
+        String effectiveNamespace = created.getName();
+        assertEquals("TEST_ORG." + namespace, effectiveNamespace,
+                "Public namespace should gain the orgId prefix");
 
-        createConfigItem(ownerApp, namespace, "pub.key", "pub.value");
-        releaseNamespace(ownerApp, namespace);
+        createConfigItem(ownerApp, effectiveNamespace, "pub.key", "pub.value");
+        releaseNamespace(ownerApp, effectiveNamespace);
 
-        Config config = ConfigService.getConfig(consumerApp, namespace);
+        Config config = ConfigService.getConfig(consumerApp, effectiveNamespace);
         assertNotNull(config, "config for public namespace should be available");
         assertEquals("pub.value", config.getProperty("pub.key", null),
                 "consumer should receive the public app's configuration");

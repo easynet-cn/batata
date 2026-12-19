@@ -150,11 +150,13 @@ public class ApolloConfigReleaseTest extends ApolloTestBase {
         OpenReleaseDTO secondRelease = openApiClient.getLatestActiveRelease(
                 testAppId, DEFAULT_ENV, DEFAULT_CLUSTER, testNamespaceName);
         assertNotNull(secondRelease, "Second release should not be null");
+        long secondReleaseId = secondRelease.getId();
         assertEquals("v2", secondRelease.getConfigurations().get("rb.key"),
                 "Latest release should contain v2 before rollback");
 
-        // Rollback to the first release (Apollo SDK passes the target release id).
-        openApiClient.rollbackRelease(DEFAULT_ENV, firstReleaseId, OPERATOR);
+        // Upstream ReleaseController#rollback takes the *current* release id;
+        // abandoning it makes the previous release active again.
+        openApiClient.rollbackRelease(DEFAULT_ENV, secondReleaseId, OPERATOR);
 
         OpenReleaseDTO afterRollback = openApiClient.getLatestActiveRelease(
                 testAppId, DEFAULT_ENV, DEFAULT_CLUSTER, testNamespaceName);

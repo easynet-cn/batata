@@ -87,9 +87,14 @@ public class ApolloAppTest extends ApolloTestBase {
     @Test
     @Order(6)
     void testGetEnvClusterInfoNotFound() {
-        assertThrows(Exception.class, () -> {
-            openApiClient.getEnvClusterInfo("non-existent-app-" + System.currentTimeMillis());
-        });
+        // Upstream ServerAppOpenApiService#findEnvClusterInfo never checks app
+        // existence: an unknown app gets one entry per active env with no clusters.
+        List<OpenEnvClusterDTO> envClusters = openApiClient.getEnvClusterInfo(
+                "non-existent-app-" + System.currentTimeMillis());
+        assertNotNull(envClusters, "Unknown app should still return one entry per active env");
+        assertEquals(1, envClusters.size(), "Only DEV is active in the test profile");
+        assertTrue(envClusters.get(0).getClusters().isEmpty(),
+                "Unknown app should have no clusters");
     }
 
     @Test

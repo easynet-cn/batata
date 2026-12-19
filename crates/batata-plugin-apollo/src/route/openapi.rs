@@ -307,8 +307,9 @@ async fn create_app_namespace(
 
     // Upstream `AppNamespaceService#createAppNamespaceInLocal` prefixes public
     // namespaces with the app's orgId and appends the format suffix to the
-    // portal AppNamespace name. The env Namespace is created by the config
-    // service via an event, not by this OpenAPI handler.
+    // portal AppNamespace name. `CreationListener` then mirrors that effective
+    // name into every active env as an env Namespace; emulate that side effect
+    // below instead of leaving callers with an AppNamespace-only row.
     let app = match AppService::new(data.get_ref().clone()).get(&app_id).await {
         Ok(Some(app)) => app,
         Ok(None) => {
@@ -345,7 +346,27 @@ async fn create_app_namespace(
     };
 
     match app_ns_service.create(app_ns_dto).await {
-        Ok(created) => HttpResponse::Ok().json(created),
+        Ok(created) => {
+            let ns_dto = NamespaceDTO {
+                app_id: app_id.clone(),
+                cluster_name: "default".to_string(),
+                namespace_name: name.clone(),
+                format: Some(req.format.clone()),
+                is_public: Some(req.is_public),
+                comment: if req.comment.is_empty() {
+                    None
+                } else {
+                    Some(req.comment.clone())
+                },
+                data_change_created_by: Some(req.data_change_created_by.clone()),
+                data_change_last_modified_by: None,
+                data_change_created_time: None,
+                data_change_last_time: None,
+            };
+            let ns_service = NamespaceService::new(data.get_ref().clone());
+            let _ = ns_service.create(&app_id, "default", ns_dto).await;
+            HttpResponse::Ok().json(created)
+        }
         Err(e) => HttpResponse::BadRequest().json(ErrorResponse {
             status: 400,
             message: e.to_string(),
