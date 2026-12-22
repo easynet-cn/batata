@@ -1357,7 +1357,14 @@ impl AuditLogPersistence for EmbeddedApolloPersistence {
                         .is_some_and(|d| d.to_lowercase().contains(&needle))
             });
         }
-        all.sort_by(|a, b| b.data_change_created_time.cmp(&a.data_change_created_time));
+        // Mirrors upstream `Sort.by(DESC, "dataChangeCreatedTime", "id")`:
+        // without the id tie-break, rows sharing a timestamp can change
+        // position between pages.
+        all.sort_by(|a, b| {
+            b.data_change_created_time
+                .cmp(&a.data_change_created_time)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         let total = all.len() as u64;
         let page = page.max(1);
         let size = size.max(1);

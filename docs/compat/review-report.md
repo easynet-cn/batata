@@ -3788,3 +3788,27 @@ Envoy rerun, perf A/B, commit or push in this round.
 20 integration passed, 0 failed; `compat_check.py` = 586 feature rows / 1066
 T-ID rows, Nacos 201/201 anchored, unchanged tallies. The `GRPC` mutant returns
 rc=101 on both pinned tests; source restored and re-verified.
+
+## 42. Apollo audit pagination ties aligned with upstream (2026-12-22)
+
+**Upstream evidence (pin `d2f9ed44`, Apollo 3.1.0, 2026-12-05).**
+`apollo-audit/.../ApolloAuditLogService.java:91` changed `pageSortByTime` from
+`Sort.by(new Order(DESC, "dataChangeCreatedTime"))` to
+`Sort.by(DESC, "dataChangeCreatedTime", "id")`. The upstream test
+`ordersLogsWithTheSameTimestampByDescendingIdAcrossPages` seeds the newest row
+with the lowest id plus 11 rows sharing one timestamp, then checks that both
+pages stay in descending-id order. The id tie-break keeps paging stable when
+timestamps collide.
+
+**Batata change.** Both persistence backends now mirror that sort: SQL adds
+`.order_by_desc(apollo_audit_log::Column::Id)` after the time key; embedded
+sorts by `(data_change_created_time DESC, id DESC)`. No DTO, wire field, or
+schema change — this only pins the order of rows that already matched.
+
+**Validation.** `tests/audit_log_pagination_test.rs` seeds equal timestamps via
+`JsonStore` (embedded, always runs) and direct SeaORM insert (SQL, self-skips
+without `TEST_DATABASE_URL`), asserting the same cross-page id order as
+upstream. Both mutants that remove only the id tie-break are killed: embedded
+returns `[1, 10, 11, ...]`, SQL returns `[1, 2, ...]`. SQL suite also passed
+against a live MySQL instance. No `--full`, perf A/B, commit, or push in this
+round.

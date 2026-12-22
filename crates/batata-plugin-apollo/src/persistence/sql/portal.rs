@@ -1518,7 +1518,10 @@ impl AuditLogPersistence for SqlApolloPersistence {
     ) -> anyhow::Result<(Vec<apollo_audit_log::Model>, u64)> {
         let mut all = apollo_audit_log::Entity::find()
             .filter(apollo_audit_log::Column::IsDeleted.eq(false))
+            // Mirrors upstream `Sort.by(DESC, "dataChangeCreatedTime", "id")`:
+            // the id tie-break keeps paging stable when timestamps collide.
             .order_by_desc(apollo_audit_log::Column::DataChangeCreatedTime)
+            .order_by_desc(apollo_audit_log::Column::Id)
             .all(&self.db)
             .await?;
         if let Some(value) = op_name {
