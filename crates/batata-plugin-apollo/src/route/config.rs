@@ -515,7 +515,7 @@ async fn poll_notifications_v2_impl(
 
     // Register waiters BEFORE the DB check to avoid lost wake-ups (upstream
     // registers deferred results first for the same reason).
-    let notify = hub.register(&all_keys);
+    let registration = hub.register_with_generations(&all_keys);
 
     match compute_changed(&message_service, &ns_keys, &entries).await {
         Ok(changed) if !changed.is_empty() => {
@@ -525,7 +525,7 @@ async fn poll_notifications_v2_impl(
     }
 
     // Suspend until any watched key is published or timeout → 304.
-    let _woken = tokio::time::timeout(LONG_POLLING_TIMEOUT, notify.notified()).await;
+    let _woken = registration.wait(LONG_POLLING_TIMEOUT).await;
 
     match compute_changed(&message_service, &ns_keys, &entries).await {
         Ok(changed) if !changed.is_empty() => HttpResponse::Ok().json(changed),
@@ -773,7 +773,7 @@ async fn get_notification_v1(
     let message_service =
         crate::service::release_message_service::ReleaseMessageService::new(data.get_ref().clone());
 
-    let notify = hub.register(&all_keys);
+    let registration = hub.register_with_generations(&all_keys);
 
     match compute_changed_v1(&message_service, &ns_keys, &entries).await {
         Ok(changed) if !changed.is_empty() => {
@@ -782,7 +782,7 @@ async fn get_notification_v1(
         _ => {}
     }
 
-    let _woken = tokio::time::timeout(LONG_POLLING_TIMEOUT, notify.notified()).await;
+    let _woken = registration.wait(LONG_POLLING_TIMEOUT).await;
 
     match compute_changed_v1(&message_service, &ns_keys, &entries).await {
         Ok(changed) if !changed.is_empty() => HttpResponse::Ok().json(changed),

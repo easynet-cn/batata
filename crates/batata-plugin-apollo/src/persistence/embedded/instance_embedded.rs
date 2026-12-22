@@ -41,6 +41,84 @@ impl InstanceEmbedded {
     fn prefix_by_app(app_id: &str) -> String {
         format!("instance:{}:", app_id)
     }
+
+    /// Deterministic write used by the Raft apply phase.
+    ///
+    /// `id` is supplied by the caller (from the Raft `log_index`) for a new
+    /// row. Existing rows keep their original id and creation time, matching
+    /// upstream Apollo's upsert-by-business-key behavior.
+    pub fn upsert_raw(db: &DB, instance: &StoredInstance) -> Result<StoredInstance, String> {
+        let cf = db
+            .cf_handle(CF_APOLLO_INSTANCE)
+            .ok_or_else(|| format!("CF {} not found", CF_APOLLO_INSTANCE))?;
+        let key = Self::key(&instance.app_id, &instance.ip);
+        let mut stored = instance.clone();
+        if let Some(data) = db
+            .get_cf(cf, key.as_bytes())
+            .map_err(|e| format!("RocksDB get error: {}", e))?
+        {
+            let existing: StoredInstance = bincode::deserialize(&data)
+                .map_err(|e| format!("deserialize instance error: {}", e))?;
+            stored.id = existing.id;
+            stored.data_change_created_time = existing.data_change_created_time;
+        }
+        let bytes =
+            bincode::serialize(&stored).map_err(|e| format!("serialize instance error: {}", e))?;
+        db.put_cf(cf, key.as_bytes(), &bytes)
+            .map_err(|e| format!("RocksDB put error: {}", e))?;
+        Ok(stored)
+    }
+
+    /// Read back one applied instance by its business key.
+    pub fn get_by_key_raw(
+        db: &DB,
+        app_id: &str,
+        ip: &str,
+    ) -> Result<Option<StoredInstance>, String> {
+        let cf = db
+            .cf_handle(CF_APOLLO_INSTANCE)
+            .ok_or_else(|| format!("CF {} not found", CF_APOLLO_INSTANCE))?;
+        let key = Self::key(app_id, ip);
+        let data = db
+            .get_cf(cf, key.as_bytes())
+            .map_err(|e| format!("RocksDB get error: {}", e))?;
+        match data {
+            Some(bytes) => bincode::deserialize(&bytes)
+                .map(Some)
+                .map_err(|e| format!("deserialize instance error: {}", e)),
+            None => Ok(None),
+        }
+    }
+
+    /// Deterministic cleanup used by the Raft apply phase. Returns the number
+    /// of rows removed, encoded into `RaftResponse::data` by the handler.
+    pub fn delete_expired_raw(db: &DB, before_timestamp: i64) -> Result<usize, String> {
+        let cf = db
+            .cf_handle(CF_APOLLO_INSTANCE)
+            .ok_or_else(|| format!("CF {} not found", CF_APOLLO_INSTANCE))?;
+        let mut keys_to_delete = Vec::new();
+        for item in db.iterator_cf(cf, rocksdb::IteratorMode::Start) {
+            let (key, value) = item.map_err(|e| format!("RocksDB iterator error: {}", e))?;
+            let instance: StoredInstance = bincode::deserialize(&value)
+                .map_err(|e| format!("deserialize instance error: {}", e))?;
+            let last_time = instance
+                .data_change_last_time
+                .unwrap_or(instance.data_change_created_time);
+            if last_time < before_timestamp {
+                keys_to_delete.push(key.to_vec());
+            }
+        }
+        let count = keys_to_delete.len();
+        if count > 0 {
+            let mut batch = rocksdb::WriteBatch::default();
+            for key in &keys_to_delete {
+                batch.delete_cf(cf, key);
+            }
+            db.write(batch)
+                .map_err(|e| format!("RocksDB batch delete error: {}", e))?;
+        }
+        Ok(count)
+    }
 }
 
 #[async_trait]

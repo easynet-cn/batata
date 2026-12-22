@@ -10,15 +10,48 @@
 //! still sees the newer id on its next poll.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use batata_plugin::wait_generation::{GenerationWait, wait_any_generation};
 use tokio::sync::Notify;
+
+/// State for one watch key. The generation is bumped by `notify` before the
+/// waiters are woken, so a poll that registers between the DB check and the
+/// wake still observes the change through the shared generation-safe wait.
+#[derive(Default)]
+struct KeyState {
+    generation: Arc<AtomicU64>,
+    waiters: Vec<Arc<Notify>>,
+}
 
 #[derive(Default)]
 /// Represents the `ApolloNotificationHub` entity.
 pub struct ApolloNotificationHub {
-    waiters: Mutex<HashMap<String, Vec<Arc<Notify>>>>,
+    waiters: Mutex<HashMap<String, KeyState>>,
+}
+
+/// A registered long-poll waiter with the generation snapshot it must check.
+pub struct WaitRegistration {
+    notify: Arc<Notify>,
+    tracked: Vec<(Arc<AtomicU64>, u64)>,
+}
+
+impl WaitRegistration {
+    /// Suspend until any watched key publishes or `timeout` elapses.
+    pub async fn wait(&self, timeout: Duration) -> bool {
+        let waits = self
+            .tracked
+            .iter()
+            .map(|(generation, baseline)| GenerationWait {
+                notify: self.notify.as_ref(),
+                generation: generation.as_ref(),
+                baseline: *baseline,
+            })
+            .collect::<Vec<_>>();
+        wait_any_generation(&waits, timeout).await
+    }
 }
 
 impl ApolloNotificationHub {
@@ -27,24 +60,36 @@ impl ApolloNotificationHub {
         Self::default()
     }
 
-    /// Register one waiter under every watch key. Call BEFORE reading the
-    /// persisted latest-ids to avoid a lost-wakeup race (upstream registers
-    /// deferred results before checking the DB for the same reason).
-    pub fn register(&self, keys: &[String]) -> Arc<Notify> {
+    /// Register one waiter under every watch key and snapshot each key's
+    /// generation. Call BEFORE reading the persisted latest-ids, matching
+    /// upstream's deferred-result registration order.
+    pub fn register_with_generations(&self, keys: &[String]) -> WaitRegistration {
         let notify = Arc::new(Notify::new());
-        let mut waiters = self.waiters.lock().unwrap();
+        let mut tracked = Vec::new();
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         for key in keys {
-            waiters.entry(key.clone()).or_default().push(notify.clone());
+            let state = waiters.entry(key.clone()).or_default();
+            tracked.push((
+                Arc::clone(&state.generation),
+                state.generation.load(Ordering::SeqCst),
+            ));
+            state.waiters.push(Arc::clone(&notify));
         }
-        notify
+        WaitRegistration { notify, tracked }
+    }
+
+    /// Backwards-compatible registration for callers that only need a wake
+    /// channel. New long-poll paths should use `register_with_generations`.
+    pub fn register(&self, keys: &[String]) -> Arc<Notify> {
+        self.register_with_generations(keys).notify
     }
 
     fn unregister(&self, keys: &[String], notify: &Arc<Notify>) {
-        let mut waiters = self.waiters.lock().unwrap();
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         for key in keys {
-            if let Some(list) = waiters.get_mut(key) {
-                list.retain(|n| !Arc::ptr_eq(n, notify));
-                if list.is_empty() {
+            if let Some(state) = waiters.get_mut(key) {
+                state.waiters.retain(|n| !Arc::ptr_eq(n, notify));
+                if state.waiters.is_empty() {
                     waiters.remove(key);
                 }
             }
@@ -58,20 +103,23 @@ impl ApolloNotificationHub {
             let _ = tokio::time::timeout(timeout, std::future::pending::<()>()).await;
             return false;
         }
-        let notify = self.register(keys);
-        let woken = tokio::time::timeout(timeout, notify.notified())
-            .await
-            .is_ok();
-        self.unregister(keys, &notify);
+        let registration = self.register_with_generations(keys);
+        let woken = registration.wait(timeout).await;
+        self.unregister(keys, &registration.notify);
         woken
     }
 
     /// Wake every poller watching this watch key ("appId+cluster+namespace").
     pub fn notify(&self, watch_key: &str) {
-        let list = self.waiters.lock().unwrap().remove(watch_key);
-        if let Some(list) = list {
-            for notify in list {
-                notify.notify_one();
+        let state = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(watch_key);
+        if let Some(state) = state {
+            state.generation.fetch_add(1, Ordering::SeqCst);
+            for notify in state.waiters {
+                notify.notify_waiters();
             }
         }
     }
@@ -88,11 +136,52 @@ impl ApolloNotificationHub {
         ));
     }
 }
-
 static HUB: OnceLock<Arc<ApolloNotificationHub>> = OnceLock::new();
 
 /// Process-global notification hub.
 pub fn hub() -> Arc<ApolloNotificationHub> {
     HUB.get_or_init(|| Arc::new(ApolloNotificationHub::new()))
         .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_any_wakes_on_notify() {
+        let hub = Arc::new(ApolloNotificationHub::new());
+        let keys = vec!["app+default+namespace".to_string()];
+        let hub_clone = Arc::clone(&hub);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            hub_clone.notify("app+default+namespace");
+        });
+        assert!(hub.wait_any(&keys, Duration::from_millis(500)).await);
+    }
+
+    #[tokio::test]
+    async fn wait_any_times_out_without_notify() {
+        let hub = ApolloNotificationHub::new();
+        let keys = vec!["app+default+namespace".to_string()];
+        assert!(!hub.wait_any(&keys, Duration::from_millis(30)).await);
+    }
+
+    #[tokio::test]
+    async fn wait_any_wakes_on_any_watched_key() {
+        let hub = Arc::new(ApolloNotificationHub::new());
+        let keys = vec!["app+default+one".to_string(), "app+default+two".to_string()];
+        let publisher = Arc::clone(&hub);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            publisher.notify("app+default+two");
+        });
+        assert!(hub.wait_any(&keys, Duration::from_millis(500)).await);
+    }
+
+    #[tokio::test]
+    async fn notify_without_keys_uses_timeout_path() {
+        let hub = ApolloNotificationHub::new();
+        assert!(!hub.wait_any(&[], Duration::from_millis(20)).await);
+    }
 }

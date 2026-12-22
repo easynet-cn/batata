@@ -671,6 +671,26 @@ impl crate::persistence::traits::GrayReleasePersistence for EmbeddedApolloPersis
 #[async_trait]
 impl crate::persistence::traits::InstancePersistence for EmbeddedApolloPersistence {
     async fn upsert(&self, instance: StoredInstance) -> anyhow::Result<StoredInstance> {
+        if let Some(writer) = &self.raft_writer {
+            // Build the non-deterministic fields before proposing so every
+            // replica stores the exact same row. `id = 0` means "new row";
+            // the apply phase replaces it with the Raft log index.
+            let mut instance = instance;
+            instance.id = 0;
+            instance.data_change_last_time =
+                Some(batata_common::datetime::Utc::now().timestamp_millis());
+            writer
+                .write(ApolloRaftRequest::InstanceUpsert(instance.clone()))
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            return InstanceEmbedded::get_by_key_raw(
+                self.db.as_ref(),
+                &instance.app_id,
+                &instance.ip,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?
+            .ok_or_else(|| anyhow::anyhow!("instance not found after raft apply"));
+        }
         self.instance.upsert(instance).await
     }
     async fn get_by_app(
@@ -681,6 +701,16 @@ impl crate::persistence::traits::InstancePersistence for EmbeddedApolloPersisten
         self.instance.get_by_app(app_id, cluster_name).await
     }
     async fn delete_expired(&self, before_timestamp: i64) -> anyhow::Result<usize> {
+        if let Some(writer) = &self.raft_writer {
+            let data = writer
+                .write_data(ApolloRaftRequest::InstanceDeleteExpired { before_timestamp })
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let bytes: [u8; 8] = data
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid instance cleanup count in raft reply"))?;
+            return Ok(u64::from_le_bytes(bytes) as usize);
+        }
         self.instance.delete_expired(before_timestamp).await
     }
     async fn list_all(&self) -> anyhow::Result<Vec<StoredInstance>> {
@@ -764,6 +794,12 @@ impl crate::persistence::traits::ReleaseMessagePersistence for EmbeddedApolloPer
         self.release_message.find_latest_by_message(message).await
     }
     async fn delete_by_id(&self, id: i64) -> anyhow::Result<()> {
+        if let Some(writer) = &self.raft_writer {
+            return writer
+                .write(ApolloRaftRequest::ReleaseMessageDelete { id })
+                .await
+                .map_err(|e| anyhow::anyhow!(e));
+        }
         self.release_message.delete_by_id(id).await
     }
     async fn get_latest(&self) -> anyhow::Result<Option<StoredReleaseMessage>> {
@@ -773,6 +809,16 @@ impl crate::persistence::traits::ReleaseMessagePersistence for EmbeddedApolloPer
         self.release_message.list_all().await
     }
     async fn delete_old(&self, before_id: i64) -> anyhow::Result<usize> {
+        if let Some(writer) = &self.raft_writer {
+            let data = writer
+                .write_data(ApolloRaftRequest::ReleaseMessageDeleteOld { before_id })
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let bytes: [u8; 8] = data.try_into().map_err(|_| {
+                anyhow::anyhow!("invalid release-message cleanup count in raft reply")
+            })?;
+            return Ok(u64::from_le_bytes(bytes) as usize);
+        }
         self.release_message.delete_old(before_id).await
     }
 }
@@ -780,6 +826,20 @@ impl crate::persistence::traits::ReleaseMessagePersistence for EmbeddedApolloPer
 #[async_trait]
 impl crate::persistence::traits::NamespaceLockPersistence for EmbeddedApolloPersistence {
     async fn lock(&self, lock: StoredNamespaceLock) -> anyhow::Result<StoredNamespaceLock> {
+        if let Some(writer) = &self.raft_writer {
+            writer
+                .write(ApolloRaftRequest::NamespaceLockSet(lock.clone()))
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            return NamespaceLockEmbedded::get_raw(
+                self.db.as_ref(),
+                &lock.app_id,
+                &lock.cluster_name,
+                &lock.namespace_name,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?
+            .ok_or_else(|| anyhow::anyhow!("namespace lock not found after raft apply"));
+        }
         self.namespace_lock.lock(lock).await
     }
     async fn unlock(
@@ -788,6 +848,16 @@ impl crate::persistence::traits::NamespaceLockPersistence for EmbeddedApolloPers
         cluster_name: &str,
         namespace_name: &str,
     ) -> anyhow::Result<()> {
+        if let Some(writer) = &self.raft_writer {
+            return writer
+                .write(ApolloRaftRequest::NamespaceLockRelease {
+                    app_id: app_id.to_string(),
+                    cluster_name: cluster_name.to_string(),
+                    namespace_name: namespace_name.to_string(),
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!(e));
+        }
         self.namespace_lock
             .unlock(app_id, cluster_name, namespace_name)
             .await

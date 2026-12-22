@@ -55,6 +55,11 @@ impl NotifyEntry {
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
+
+    /// Borrow the generation counter for the shared generation-safe waiter.
+    pub(crate) fn generation_counter(&self) -> &AtomicU64 {
+        &self.generation
+    }
 }
 
 /// Global config change notifier for long-polling support.
@@ -326,6 +331,46 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_millis(100), publishes.recv(),)
                 .await
                 .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn notify_change_advances_generation_before_waking() {
+        let notifier = Arc::new(ConfigChangeNotifier::new());
+        let key = "public+DEFAULT_GROUP+app.yaml";
+        let entry = notifier.get_or_create(key);
+        let baseline = entry.generation();
+        notifier.notify_change("public", "DEFAULT_GROUP", "app.yaml");
+        assert_eq!(
+            entry.generation(),
+            baseline + 1,
+            "generation must advance on change"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_any_generation_observes_change_between_check_and_wait() {
+        let notifier = Arc::new(ConfigChangeNotifier::new());
+        let key = "public+DEFAULT_GROUP+app.yaml";
+        let entry = notifier.get_or_create(key);
+        let baseline = entry.generation();
+        notifier.notify_change("public", "DEFAULT_GROUP", "app.yaml");
+        let waits = [batata_plugin::wait_generation::GenerationWait {
+            notify: &entry.notify,
+            generation: &entry.generation,
+            baseline,
+        }];
+        assert!(
+            batata_plugin::wait_generation::wait_any_generation(
+                &waits,
+                std::time::Duration::from_millis(50)
+            )
+            .await
         );
     }
 }

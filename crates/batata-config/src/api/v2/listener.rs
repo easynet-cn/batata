@@ -208,16 +208,15 @@ pub async fn config_listener(
         })
         .collect();
 
-    // Capture generations BEFORE the first config check. Every publish bumps a
-    // generation before calling notify_waiters(), so comparing generations below
-    // covers the whole window between a config check and waiter registration -
-    // a lost-wakeup race that notify_waiters() alone cannot close. This is what
-    // makes the former loop-top re-check unnecessary.
+    // Capture the generation BEFORE the state check. The shared waiter
+    // re-checks it after registering, closing the check/register window where
+    // `notify_waiters()` alone would lose a wakeup. This is the generation
+    // guard that makes the former loop-top re-check unnecessary.
     let mut last_generations: Vec<u64> = entries.iter().map(|e| e.generation()).collect();
 
-    // Initial check: return immediately if anything already changed. This is one
-    // of the two batched md5 reads a request performs; the other is after the
-    // wait. The redundant loop-top check has been removed.
+    // Initial check: return immediately if anything already changed. This is
+    // one of the two batched md5 reads a request performs; the other is after
+    // the wait.
     let changed_configs = match check_config_changes(persistence, &configs, &namespace_id).await {
         Ok(c) => c,
         Err(e) => return listener_read_error(e),
@@ -228,39 +227,22 @@ pub async fn config_listener(
     }
 
     loop {
-        // Register waiters, then re-read generations to catch a missed wakeup.
-        let notified_futures = entries
+        let waits = entries
             .iter()
-            .map(|e| e.notify.notified())
+            .zip(last_generations.iter().copied())
+            .map(
+                |(entry, baseline)| batata_plugin::wait_generation::GenerationWait {
+                    notify: &entry.notify,
+                    generation: entry.generation_counter(),
+                    baseline,
+                },
+            )
             .collect::<Vec<_>>();
-        let current_generations: Vec<u64> = entries.iter().map(|e| e.generation()).collect();
-        if current_generations != last_generations {
-            last_generations = current_generations;
-            // A publish happened between our last check and waiter registration.
-            // Re-check config immediately (no wait) to recover the missed wakeup;
-            // if nothing relevant changed, loop again and keep waiting.
-            let changed_configs =
-                match check_config_changes(persistence, &configs, &namespace_id).await {
-                    Ok(c) => c,
-                    Err(e) => return listener_read_error(e),
-                };
-            if !changed_configs.is_empty() {
-                info!(count = changed_configs.len(), "Config changes detected");
-                return Result::<HashMap<String, String>>::http_success(changed_configs);
-            }
-            continue;
-        }
+        let woken =
+            batata_plugin::wait_generation::wait_any_generation(&waits, timeout_duration).await;
+        drop(waits);
 
-        // Wait for any config change notification or the client timeout.
-        let _was_notified = tokio::time::timeout(timeout_duration, async {
-            futures::future::select_all(notified_futures.into_iter().map(|f| {
-                Box::pin(f) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-            }))
-            .await;
-        })
-        .await;
-
-        // One fresh batched md5 read after the wait decides the response.
+        // One batched md5 read decides the response, on both wake and timeout.
         let changed_configs = match check_config_changes(persistence, &configs, &namespace_id).await
         {
             Ok(c) => c,
@@ -274,12 +256,20 @@ pub async fn config_listener(
             return Result::<HashMap<String, String>>::http_success(changed_configs);
         }
 
-        // Timeout (or a spurious wakeup) with no change.
-        debug!(
-            timeout_ms = max_timeout,
-            "Config listener timeout, no changes"
-        );
-        return Result::<HashMap<String, String>>::http_success(HashMap::<String, String>::new());
+        if !woken {
+            debug!(
+                timeout_ms = max_timeout,
+                "Config listener timeout, no changes"
+            );
+            return Result::<HashMap<String, String>>::http_success(
+                HashMap::<String, String>::new(),
+            );
+        }
+
+        // Woken by a publish but nothing relevant changed (e.g. another
+        // config key). Re-capture generations and keep waiting, like upstream
+        // deferred results that are re-registered after a spurious wake.
+        last_generations = entries.iter().map(|e| e.generation()).collect();
     }
 }
 

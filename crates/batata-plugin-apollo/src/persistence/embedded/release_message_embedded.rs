@@ -91,6 +91,36 @@ impl ReleaseMessageEmbedded {
         db.delete_cf(cf, Self::row_key(id).as_bytes())
             .map_err(|e| anyhow::anyhow!("RocksDB delete error: {}", e))
     }
+
+    /// Deterministic pruning used by the Raft apply phase. Returns the number
+    /// of rows removed so every replica reports the same count.
+    pub fn delete_old_raw(db: &DB, before_id: i64) -> Result<usize, String> {
+        let cf = db
+            .cf_handle(CF_APOLLO_RELEASE_MSG)
+            .ok_or_else(|| format!("CF {} not found", CF_APOLLO_RELEASE_MSG))?;
+        let mut keys_to_delete = Vec::new();
+        for item in db.iterator_cf(cf, rocksdb::IteratorMode::Start) {
+            let (key, value) = item.map_err(|e| format!("RocksDB iterator error: {}", e))?;
+            if !key.starts_with(ROW_PREFIX.as_bytes()) {
+                continue;
+            }
+            let msg: StoredReleaseMessage = serde_json::from_slice(&value)
+                .map_err(|e| format!("deserialize release message error: {}", e))?;
+            if msg.id < before_id {
+                keys_to_delete.push(key.to_vec());
+            }
+        }
+        let count = keys_to_delete.len();
+        if count > 0 {
+            let mut batch = rocksdb::WriteBatch::default();
+            for key in &keys_to_delete {
+                batch.delete_cf(cf, key);
+            }
+            db.write(batch)
+                .map_err(|e| format!("RocksDB batch delete error: {}", e))?;
+        }
+        Ok(count)
+    }
 }
 
 #[async_trait]

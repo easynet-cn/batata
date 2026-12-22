@@ -3812,3 +3812,42 @@ upstream. Both mutants that remove only the id tie-break are killed: embedded
 returns `[1, 10, 11, ...]`, SQL returns `[1, 2, ...]`. SQL suite also passed
 against a live MySQL instance. No `--full`, perf A/B, commit, or push in this
 round.
+
+## 43. Apollo embedded-cluster Raft coverage and shared generation wait (2026-12-22)
+
+**Scope decision.** Only `cluster + RocksDB` had a replication gap: `plugin.rs`
+routes `StorageMode::ExternalDb` to `SqlApolloPersistence` (shared DB, no Raft).
+Upstream Apollo stores `NamespaceLock`, `Instance` and `ReleaseMessage` in
+shared DB tables (`NamespaceLockRepository`, `InstanceRepository`,
+`ReleaseMessageRepository`), so those rows must be identical on every batata
+replica. Portal/auth column families and the per-node service-registry
+heartbeat are deliberately left on the local path and registered here as a
+known scope limit, not silently omitted.
+
+**Changes.** `ApolloRaftRequest` gained six append-only variants (namespace
+lock set/release, instance upsert/expiry, release-message delete/delete-old);
+`ApolloRaftWriter::write_data` returns apply-time row counts through
+`RaftResponse::data`; `NamespaceLockEmbedded`, `InstanceEmbedded` and
+`ReleaseMessageEmbedded` gained deterministic `*_raw` counterparts used by
+both the local path and the Raft apply. Lock ownership conflicts are checked
+during apply so all replicas reach the same decision. `id` for new rows is the
+Raft log index, preserving the existing numeric contract. Wire fields and
+schema are unchanged.
+
+**Shared wait primitive.** Nacos config long-poll and Apollo notifications
+were reduced to one shared, generation-safe wait helper in
+`batata-plugin/src/wait_generation.rs`. Consul's durable per-table index
+(`index_provider.rs`) and Nacos naming's connection push index
+(`subscription.rs`) are explicitly out of scope: their key semantics are not
+version waits. Upstream evidence remains in the module comments — Apollo
+uses `NotificationControllerV2` deferred results over persisted release ids,
+Nacos uses MD5 comparison with a generation guard.
+
+**Validation.** Four new `raft/mod.rs` tests cover deterministic ids, lock
+conflict rejection, apply-time cleanup counts and snapshot/install for the new
+CFs; three mutants (dropping either apply arm or dropping the reply counts) are
+killed. Five helper tests cover missed-wakeup, post-start notify, timeout and
+multi-key wake; the pre-registration ordering is pinned by a source guard
+because the race window is not schedulable deterministically. Config and
+Apollo characterization tests were written before the refactor and still pass
+after it. No wire, DTO or schema change.

@@ -22,6 +22,7 @@ bytes = { workspace = true }
 config = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+futures = { workspace = true }
 
 # Concurrency
 dashmap = { workspace = true }

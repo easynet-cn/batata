@@ -27,6 +27,8 @@ pub mod control;
 pub mod encryption;
 pub mod spi;
 pub mod trace;
+/// Generation-safe wait primitive shared by protocol notification hubs.
+pub mod wait_generation;
 pub mod webhook;
 
 pub use control::{

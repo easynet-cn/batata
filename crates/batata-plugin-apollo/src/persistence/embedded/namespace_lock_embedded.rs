@@ -33,6 +33,74 @@ impl NamespaceLockEmbedded {
     fn key(app_id: &str, cluster: &str, namespace: &str) -> String {
         format!("lock:{}:{}:{}", app_id, cluster, namespace)
     }
+
+    /// Deterministic write used by the Raft apply phase.
+    ///
+    /// Upstream Apollo stores one `NamespaceLock` row per namespace in the
+    /// shared DB; a second owner must be rejected. Doing that check inside
+    /// `apply` (rather than only before the proposal) makes every replica
+    /// reach the same decision from the same replicated state.
+    pub fn try_lock_raw(db: &DB, lock: &StoredNamespaceLock) -> Result<(), String> {
+        let cf = db
+            .cf_handle(CF_APOLLO_NAMESPACE_LOCK)
+            .ok_or_else(|| format!("CF {} not found", CF_APOLLO_NAMESPACE_LOCK))?;
+        let key = Self::key(&lock.app_id, &lock.cluster_name, &lock.namespace_name);
+        if let Some(data) = db
+            .get_cf(cf, key.as_bytes())
+            .map_err(|e| format!("RocksDB get error: {}", e))?
+        {
+            let existing: StoredNamespaceLock = bincode::deserialize(&data)
+                .map_err(|e| format!("deserialize lock error: {}", e))?;
+            if existing.locked_by == lock.locked_by {
+                // Idempotent re-lock by the same owner, as in upstream.
+                return Ok(());
+            }
+            return Err(format!(
+                "Namespace {}+{}+{} is already locked by {}",
+                lock.app_id, lock.cluster_name, lock.namespace_name, existing.locked_by
+            ));
+        }
+        let bytes = bincode::serialize(lock).map_err(|e| format!("serialize lock error: {}", e))?;
+        db.put_cf(cf, key.as_bytes(), &bytes)
+            .map_err(|e| format!("RocksDB put error: {}", e))
+    }
+
+    /// Deterministic counterpart of `unlock` for the Raft apply phase.
+    pub fn unlock_raw(
+        db: &DB,
+        app_id: &str,
+        cluster_name: &str,
+        namespace_name: &str,
+    ) -> Result<(), String> {
+        let cf = db
+            .cf_handle(CF_APOLLO_NAMESPACE_LOCK)
+            .ok_or_else(|| format!("CF {} not found", CF_APOLLO_NAMESPACE_LOCK))?;
+        let key = Self::key(app_id, cluster_name, namespace_name);
+        db.delete_cf(cf, key.as_bytes())
+            .map_err(|e| format!("RocksDB delete error: {}", e))
+    }
+
+    /// Read back the applied lock so callers return the Raft-derived id.
+    pub fn get_raw(
+        db: &DB,
+        app_id: &str,
+        cluster_name: &str,
+        namespace_name: &str,
+    ) -> Result<Option<StoredNamespaceLock>, String> {
+        let cf = db
+            .cf_handle(CF_APOLLO_NAMESPACE_LOCK)
+            .ok_or_else(|| format!("CF {} not found", CF_APOLLO_NAMESPACE_LOCK))?;
+        let key = Self::key(app_id, cluster_name, namespace_name);
+        let data = db
+            .get_cf(cf, key.as_bytes())
+            .map_err(|e| format!("RocksDB get error: {}", e))?;
+        match data {
+            Some(bytes) => bincode::deserialize(&bytes)
+                .map(Some)
+                .map_err(|e| format!("deserialize lock error: {}", e)),
+            None => Ok(None),
+        }
+    }
 }
 
 #[async_trait]

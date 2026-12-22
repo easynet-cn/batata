@@ -39,8 +39,10 @@ use crate::persistence::embedded::AppEmbedded;
 use crate::persistence::embedded::ClusterEmbedded;
 use crate::persistence::embedded::CommitEmbedded;
 use crate::persistence::embedded::GrayReleaseEmbedded;
+use crate::persistence::embedded::InstanceEmbedded;
 use crate::persistence::embedded::ItemEmbedded;
 use crate::persistence::embedded::NamespaceEmbedded;
+use crate::persistence::embedded::NamespaceLockEmbedded;
 use crate::persistence::embedded::ReleaseEmbedded;
 use crate::persistence::embedded::ReleaseMessageEmbedded;
 use crate::persistence::shared::StoredAccessKey;
@@ -48,8 +50,10 @@ use crate::persistence::shared::StoredApp;
 use crate::persistence::shared::StoredCluster;
 use crate::persistence::shared::StoredCommit;
 use crate::persistence::shared::StoredGrayReleaseRule;
+use crate::persistence::shared::StoredInstance;
 use crate::persistence::shared::StoredItem;
 use crate::persistence::shared::StoredNamespace;
+use crate::persistence::shared::StoredNamespaceLock;
 use crate::persistence::shared::StoredRelease;
 use crate::persistence::shared::StoredReleaseMessage;
 
@@ -186,6 +190,41 @@ pub enum ApolloRaftRequest {
         /// Gray release rule id to delete.
         id: i64,
     },
+
+    // ---- NamespaceLock (cluster-wide namespace edit lock) ----
+    /// Set a namespace lock. The apply phase rejects a conflicting owner so
+    /// replicas reach the same decision as upstream's unique DB row.
+    NamespaceLockSet(StoredNamespaceLock),
+    /// Release a namespace lock by business key.
+    NamespaceLockRelease {
+        /// Application id owning the namespace.
+        app_id: String,
+        /// Cluster owning the namespace.
+        cluster_name: String,
+        /// Namespace whose lock is released.
+        namespace_name: String,
+    },
+
+    // ---- Instance (client instance registry) ----
+    /// Upsert one client instance by `(app_id, ip)`.
+    InstanceUpsert(StoredInstance),
+    /// Prune instances whose last heartbeat predates the timestamp.
+    InstanceDeleteExpired {
+        /// Inclusive lower bound for a live instance heartbeat.
+        before_timestamp: i64,
+    },
+
+    // ---- ReleaseMessage cleanup ----
+    /// Delete one release message by id.
+    ReleaseMessageDelete {
+        /// Release-message row id to delete.
+        id: i64,
+    },
+    /// Prune release messages below `before_id`; the reply carries the count.
+    ReleaseMessageDeleteOld {
+        /// Rows with ids strictly below this value are pruned.
+        before_id: i64,
+    },
 }
 
 /// Writer facade used by the Apollo persistence layer to submit writes through
@@ -229,6 +268,31 @@ impl ApolloRaftWriter {
             Err(e) => Err(format!("raft write error: {}", e)),
         }
     }
+
+    /// Submit an `ApolloRaftRequest` and return the data carried by the apply
+    /// reply. Used by cleanup operations whose caller must report an exact
+    /// affected-row count (e.g. `delete_expired`/`delete_old`).
+    pub async fn write_data(&self, request: ApolloRaftRequest) -> Result<Vec<u8>, String> {
+        let payload =
+            serialize(&request).map_err(|e| format!("ApolloRaftRequest serialize error: {}", e))?;
+        let raft_req = RaftRequest::PluginWrite {
+            plugin_id: APOLLO_PLUGIN_ID.to_string(),
+            op_type: request.op_type().to_string(),
+            payload,
+        };
+        let (resp, _) = self
+            .core_raft
+            .write_with_index(raft_req)
+            .await
+            .map_err(|e| format!("raft write error: {}", e))?;
+        if resp.success {
+            Ok(resp.data.unwrap_or_default())
+        } else {
+            Err(resp
+                .message
+                .unwrap_or_else(|| "raft apply failed".to_string()))
+        }
+    }
 }
 
 impl ApolloRaftRequest {
@@ -258,6 +322,14 @@ impl ApolloRaftRequest {
             ApolloRaftRequest::GrayReleaseCreate(_) => "apollo_gray_release_create",
             ApolloRaftRequest::GrayReleaseUpdate(_) => "apollo_gray_release_update",
             ApolloRaftRequest::GrayReleaseDelete { .. } => "apollo_gray_release_delete",
+            ApolloRaftRequest::NamespaceLockSet(_) => "apollo_namespace_lock_set",
+            ApolloRaftRequest::NamespaceLockRelease { .. } => "apollo_namespace_lock_release",
+            ApolloRaftRequest::InstanceUpsert(_) => "apollo_instance_upsert",
+            ApolloRaftRequest::InstanceDeleteExpired { .. } => "apollo_instance_delete_expired",
+            ApolloRaftRequest::ReleaseMessageDelete { .. } => "apollo_release_message_delete",
+            ApolloRaftRequest::ReleaseMessageDeleteOld { .. } => {
+                "apollo_release_message_delete_old"
+            }
         }
     }
 }
@@ -308,9 +380,23 @@ impl RaftPluginHandler for ApolloRaftPluginHandler {
             }
         };
 
-        let result = apply_apollo_request(db, request, id);
+        // Cleanup operations carry their affected-row count back to the
+        // proposer through `RaftResponse::data`, so every node reports the
+        // same number even though the count is computed during apply.
+        let result: Result<Option<Vec<u8>>, String> = match request {
+            ApolloRaftRequest::InstanceDeleteExpired { before_timestamp } => {
+                InstanceEmbedded::delete_expired_raw(db, before_timestamp)
+                    .map(|n| Some((n as u64).to_le_bytes().to_vec()))
+            }
+            ApolloRaftRequest::ReleaseMessageDeleteOld { before_id } => {
+                ReleaseMessageEmbedded::delete_old_raw(db, before_id)
+                    .map(|n| Some((n as u64).to_le_bytes().to_vec()))
+            }
+            other => apply_apollo_request(db, other, id).map(|_| None),
+        };
         match result {
-            Ok(()) => RaftResponse::success(),
+            Ok(Some(data)) => RaftResponse::success_with_data(data),
+            Ok(None) => RaftResponse::success(),
             Err(e) => {
                 error!(op_type = %op_type, error = %e, "Apollo Raft apply failed");
                 RaftResponse::failure(format!("apollo apply failed: {}", e))
@@ -509,6 +595,34 @@ fn apply_apollo_request(db: &DB, request: ApolloRaftRequest, id: i64) -> Result<
         ApolloRaftRequest::GrayReleaseDelete { id } => {
             GrayReleaseEmbedded::delete_raw(db, id).map_err(|e| e.to_string())
         }
+
+        // ---- NamespaceLock ----
+        ApolloRaftRequest::NamespaceLockSet(mut lock) => {
+            lock.id = id;
+            NamespaceLockEmbedded::try_lock_raw(db, &lock)
+        }
+        ApolloRaftRequest::NamespaceLockRelease {
+            app_id,
+            cluster_name,
+            namespace_name,
+        } => NamespaceLockEmbedded::unlock_raw(db, &app_id, &cluster_name, &namespace_name),
+
+        // ---- Instance ----
+        ApolloRaftRequest::InstanceUpsert(mut instance) => {
+            instance.id = id;
+            InstanceEmbedded::upsert_raw(db, &instance).map(|_| ())
+        }
+        ApolloRaftRequest::InstanceDeleteExpired { before_timestamp } => {
+            InstanceEmbedded::delete_expired_raw(db, before_timestamp).map(|_| ())
+        }
+
+        // ---- ReleaseMessage cleanup ----
+        ApolloRaftRequest::ReleaseMessageDelete { id } => {
+            ReleaseMessageEmbedded::delete_raw(db, id).map_err(|e| e.to_string())
+        }
+        ApolloRaftRequest::ReleaseMessageDeleteOld { before_id } => {
+            ReleaseMessageEmbedded::delete_old_raw(db, before_id).map(|_| ())
+        }
     }
 }
 
@@ -517,4 +631,264 @@ pub async fn register_apollo_raft(raft_node: &Arc<RaftNode>) -> Result<(), Strin
     raft_node
         .register_plugin(ApolloRaftPluginHandler::new_arc())
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persistence::embedded::ReleaseMessageEmbedded;
+    use rocksdb::{ColumnFamilyDescriptor, DB, Options};
+    use std::sync::Arc;
+
+    fn open_temp_db() -> (Arc<DB>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut opts = Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        let cf_opts = Options::default();
+        let cfs: Vec<ColumnFamilyDescriptor> = APOLLO_COLUMN_FAMILIES
+            .iter()
+            .map(|name| ColumnFamilyDescriptor::new(*name, cf_opts.clone()))
+            .collect();
+        let db = DB::open_cf_descriptors(&opts, dir.path(), cfs).expect("open temp Apollo DB");
+        (Arc::new(db), dir)
+    }
+
+    fn apply(db: &DB, request: ApolloRaftRequest, log_index: u64) -> RaftResponse {
+        let payload = serialize(&request).expect("serialize request");
+        ApolloRaftPluginHandler::new().apply(db, request.op_type(), &payload, log_index)
+    }
+
+    fn lock(owner: &str) -> StoredNamespaceLock {
+        StoredNamespaceLock {
+            id: 0,
+            app_id: "app".to_string(),
+            cluster_name: "default".to_string(),
+            namespace_name: "application".to_string(),
+            locked_by: owner.to_string(),
+            locked_at: 100,
+            data_change_created_by: "tester".to_string(),
+            data_change_created_time: 100,
+            data_change_last_modified_by: None,
+            data_change_last_time: None,
+        }
+    }
+
+    fn instance(ip: &str, last_time: i64) -> StoredInstance {
+        StoredInstance {
+            id: 0,
+            app_id: "app".to_string(),
+            cluster_name: "default".to_string(),
+            data_center: "dc1".to_string(),
+            ip: ip.to_string(),
+            data_change_created_time: 100,
+            data_change_last_time: Some(last_time),
+        }
+    }
+
+    #[test]
+    fn namespace_lock_apply_is_deterministic_and_rejects_other_owner() {
+        let (db, _dir) = open_temp_db();
+        let first = apply(
+            db.as_ref(),
+            ApolloRaftRequest::NamespaceLockSet(lock("alice")),
+            42,
+        );
+        assert!(first.success, "first owner must acquire the lock");
+        let stored = NamespaceLockEmbedded::get_raw(db.as_ref(), "app", "default", "application")
+            .expect("read applied lock")
+            .expect("lock exists");
+        assert_eq!(stored.id, 42, "id must come from the Raft log index");
+
+        let conflicting = apply(
+            db.as_ref(),
+            ApolloRaftRequest::NamespaceLockSet(lock("bob")),
+            43,
+        );
+        assert!(!conflicting.success, "a second owner must be rejected");
+        let still = NamespaceLockEmbedded::get_raw(db.as_ref(), "app", "default", "application")
+            .expect("read lock after rejection")
+            .expect("lock still exists");
+        assert_eq!(
+            still.locked_by, "alice",
+            "rejected apply must not overwrite"
+        );
+
+        let same_owner = apply(
+            db.as_ref(),
+            ApolloRaftRequest::NamespaceLockSet(lock("alice")),
+            44,
+        );
+        assert!(same_owner.success, "same owner re-lock stays idempotent");
+
+        let released = apply(
+            db.as_ref(),
+            ApolloRaftRequest::NamespaceLockRelease {
+                app_id: "app".to_string(),
+                cluster_name: "default".to_string(),
+                namespace_name: "application".to_string(),
+            },
+            45,
+        );
+        assert!(released.success);
+        assert!(
+            NamespaceLockEmbedded::get_raw(db.as_ref(), "app", "default", "application")
+                .expect("read after release")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn instance_upsert_keeps_id_and_cleanup_replies_with_count() {
+        let (db, _dir) = open_temp_db();
+        let created = apply(
+            db.as_ref(),
+            ApolloRaftRequest::InstanceUpsert(instance("10.0.0.1", 1000)),
+            77,
+        );
+        assert!(created.success);
+        let stored = InstanceEmbedded::get_by_key_raw(db.as_ref(), "app", "10.0.0.1")
+            .expect("read instance")
+            .expect("instance exists");
+        assert_eq!(stored.id, 77, "new instance id must come from log index");
+
+        let updated = apply(
+            db.as_ref(),
+            ApolloRaftRequest::InstanceUpsert(instance("10.0.0.1", 3000)),
+            99,
+        );
+        assert!(updated.success);
+        let stored = InstanceEmbedded::get_by_key_raw(db.as_ref(), "app", "10.0.0.1")
+            .expect("read instance")
+            .expect("instance exists");
+        assert_eq!(stored.id, 77, "upsert must keep the original id");
+        assert_eq!(stored.data_change_last_time, Some(3000));
+
+        let cleanup = apply(
+            db.as_ref(),
+            ApolloRaftRequest::InstanceDeleteExpired {
+                before_timestamp: 2000,
+            },
+            100,
+        );
+        assert!(cleanup.success);
+        // The current row has last_time 3000, so nothing should be pruned yet.
+        assert_eq!(
+            u64::from_le_bytes(cleanup.data.unwrap().try_into().unwrap()),
+            0
+        );
+
+        let stale = apply(
+            db.as_ref(),
+            ApolloRaftRequest::InstanceUpsert(instance("10.0.0.2", 10)),
+            101,
+        );
+        assert!(stale.success);
+        let cleanup = apply(
+            db.as_ref(),
+            ApolloRaftRequest::InstanceDeleteExpired {
+                before_timestamp: 2000,
+            },
+            102,
+        );
+        assert_eq!(
+            u64::from_le_bytes(cleanup.data.unwrap().try_into().unwrap()),
+            1
+        );
+        assert!(
+            InstanceEmbedded::get_by_key_raw(db.as_ref(), "app", "10.0.0.2")
+                .expect("read pruned instance")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn release_message_cleanup_replies_with_count() {
+        let (db, _dir) = open_temp_db();
+        for (id, message) in [(1, "app+default+one"), (2, "app+default+two")] {
+            ReleaseMessageEmbedded::write_raw(
+                db.as_ref(),
+                &StoredReleaseMessage {
+                    id,
+                    message: message.to_string(),
+                    data_change_created_time: 100,
+                },
+            )
+            .expect("seed release message");
+        }
+        let deleted = apply(
+            db.as_ref(),
+            ApolloRaftRequest::ReleaseMessageDeleteOld { before_id: 2 },
+            103,
+        );
+        assert!(deleted.success);
+        assert_eq!(
+            u64::from_le_bytes(deleted.data.unwrap().try_into().unwrap()),
+            1
+        );
+    }
+
+    #[test]
+    fn snapshot_round_trip_covers_newly_replicated_cfs() {
+        let (db, _dir) = open_temp_db();
+        assert!(
+            apply(
+                db.as_ref(),
+                ApolloRaftRequest::NamespaceLockSet(lock("alice")),
+                42
+            )
+            .success
+        );
+        assert!(
+            apply(
+                db.as_ref(),
+                ApolloRaftRequest::InstanceUpsert(instance("10.0.0.1", 1000)),
+                77
+            )
+            .success
+        );
+
+        let snapshot = ApolloRaftPluginHandler::new()
+            .build_snapshot(db.as_ref())
+            .expect("build snapshot");
+
+        for cf_name in [
+            CF_APOLLO_NAMESPACE_LOCK,
+            CF_APOLLO_INSTANCE,
+            CF_APOLLO_RELEASE_MSG,
+        ] {
+            let cf = db.cf_handle(cf_name).expect("CF exists");
+            let keys: Vec<Vec<u8>> = db
+                .iterator_cf(cf, rocksdb::IteratorMode::Start)
+                .flatten()
+                .map(|(k, _)| k.to_vec())
+                .collect();
+            for key in keys {
+                db.delete_cf(cf, key).expect("clear CF");
+            }
+        }
+        assert!(
+            NamespaceLockEmbedded::get_raw(db.as_ref(), "app", "default", "application")
+                .expect("read after wipe")
+                .is_none()
+        );
+
+        ApolloRaftPluginHandler::new()
+            .install_snapshot(db.as_ref(), &snapshot)
+            .expect("install snapshot");
+        assert_eq!(
+            NamespaceLockEmbedded::get_raw(db.as_ref(), "app", "default", "application")
+                .expect("read restored lock")
+                .expect("lock restored")
+                .id,
+            42
+        );
+        assert_eq!(
+            InstanceEmbedded::get_by_key_raw(db.as_ref(), "app", "10.0.0.1")
+                .expect("read restored instance")
+                .expect("instance restored")
+                .id,
+            77
+        );
+    }
 }
