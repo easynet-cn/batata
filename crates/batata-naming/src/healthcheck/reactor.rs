@@ -37,7 +37,11 @@ const REACTOR_CHANNEL_CAPACITY: usize = 4096;
 ///
 /// The test build uses a small cap so the overflow guard can be exercised
 /// without spawning thousands of tasks.
-const MAX_CHECK_TASKS: usize = if cfg!(test) { 8 } else { 4096 };
+///
+/// The production cap matches upstream Nacos, which creates one
+/// `HealthCheckTaskV2` per persistent `IpPortBasedClient`: 16K persistent
+/// instances fit comfortably alongside the 50K ephemeral scale target.
+const MAX_CHECK_TASKS: usize = if cfg!(test) { 8 } else { 16384 };
 
 /// Whether a new long-lived check task may be spawned given `live_handles`
 /// currently-tracked tasks. Pure helper so the cap boundary stays testable.
@@ -368,8 +372,10 @@ impl HealthCheckReactor {
             let mut task = task;
 
             loop {
-                // Responsibility check: skip if this node is not responsible
-                if !interceptor_chain.should_execute(task.get_task_id()) {
+                // Responsibility check: skip if this node is not responsible.
+                // The key is `ip:port` (upstream `IpPortBasedClient.getResponsibleId()`),
+                // not the full task id `ip:port:cluster`.
+                if !interceptor_chain.should_execute(task.responsible_id()) {
                     // Still sleep and re-check — responsibility can change when members change
                     tokio::time::sleep(task.get_check_rt_normalized()).await;
                     if !tasks.contains_key(loop_task_id.as_ref()) {
@@ -377,6 +383,10 @@ impl HealthCheckReactor {
                     }
                     continue;
                 }
+
+                // Upstream reads ClusterMetadata on every probe; refresh so
+                // checker type/path/port edits apply to existing tasks.
+                task.refresh_cluster_config();
 
                 // Perform health check
                 let result = match task.get_check_type() {
@@ -419,6 +429,50 @@ impl HealthCheckReactor {
 
         // Store handle
         task_handles.insert(task_id, handle);
+    }
+
+    /// Schedule a health check task, awaiting channel capacity.
+    ///
+    /// Used by the production reconciler so a burst of persistent-instance
+    /// registrations applies backpressure instead of silently dropping checks.
+    pub async fn schedule_check_async(&self, task: HealthCheckTask) {
+        if !self.config.is_enabled() {
+            return;
+        }
+        let task_id = task.get_task_id().to_string();
+        if let Err(err) = self
+            .sender
+            .send(ReactorMessage::Schedule {
+                task: Box::new(task),
+            })
+            .await
+        {
+            warn!(
+                "Reactor channel closed, dropping Schedule({}): {}",
+                task_id, err
+            );
+        }
+    }
+
+    /// Cancel a health check task, awaiting channel capacity.
+    pub async fn cancel_check_async(&self, task_id: &str) {
+        if let Err(err) = self
+            .sender
+            .send(ReactorMessage::Cancel {
+                task_id: task_id.to_string(),
+            })
+            .await
+        {
+            warn!(
+                "Reactor channel closed, dropping Cancel({}): {}",
+                task_id, err
+            );
+        }
+    }
+
+    /// Whether a check task with `task_id` is currently active.
+    pub fn has_active_task(&self, task_id: &str) -> bool {
+        self.tasks.contains_key(task_id)
     }
 
     /// Schedule a health check task for an instance
@@ -492,7 +546,7 @@ impl HealthCheckReactor {
         };
 
         // Snapshot instances for this service (zero-copy Arc clones).
-        // We early-skip disabled/persistent instances without paying any
+        // We early-skip disabled/ephemeral instances without paying any
         // value-clone cost; only survivors get deep-cloned into HealthCheckTask.
         let snapshot =
             naming_service.get_instances_snapshot(namespace, group_name, service_name, "", false);
@@ -503,12 +557,12 @@ impl HealthCheckReactor {
                 continue;
             }
 
-            // Skip persistent instances — their health state is authoritative
-            // from Raft (PersistentInstanceUpdate) and must not be mutated by
-            // a local active health probe, which would bypass consensus and
-            // create split views across the cluster. Ephemeral instances
-            // continue through active checking + heartbeat expiration.
-            if !arc.ephemeral {
+            // Upstream Nacos `IpPortBasedClient.init()` runs
+            // `HealthCheckTaskV2` (TCP/HTTP/MySQL active probes) ONLY for
+            // persistent instances; ephemeral instances use client heartbeats
+            // (`ClientBeatCheckTaskV2`). Health results for persistent
+            // instances go through `PersistentInstanceUpdate` (Raft/CP).
+            if arc.ephemeral {
                 continue;
             }
 
@@ -535,6 +589,7 @@ impl HealthCheckReactor {
                 cluster_config,
                 self.config.clone(),
                 naming_service.clone(),
+                None,
             );
 
             // Schedule the task
@@ -545,14 +600,14 @@ impl HealthCheckReactor {
     /// Cancel health checks for an instance
     pub fn cancel_instance_checks(
         &self,
-        _namespace: &str,
-        _group_name: &str,
-        _service_name: &str,
+        namespace: &str,
+        group_name: &str,
+        service_name: &str,
         ip: &str,
         port: i32,
         cluster_name: &str,
     ) {
-        let task_id = format!("{}:{}:{}", ip, port, cluster_name);
+        let task_id = format!("{namespace}:{group_name}:{service_name}:{ip}:{port}:{cluster_name}");
         self.cancel_check(&task_id);
     }
 

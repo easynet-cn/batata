@@ -4,6 +4,7 @@
 //! including TCP, HTTP health checks, heartbeat monitoring, and
 //! automatic instance expiration.
 
+pub mod active_scheduler;
 pub mod checker;
 pub mod config;
 pub mod configurer;
@@ -26,6 +27,7 @@ use std::sync::Arc;
 use batata_core::service::distro::DistroMapper;
 
 // Re-export common types
+pub use active_scheduler::ActiveCheckScheduler;
 pub use checker::{HealthCheckResult, HealthChecker};
 pub use config::{HealthCheckConfig, HttpHealthParams, TcpHealthParams};
 pub use configurer::{
@@ -51,27 +53,28 @@ pub use task::HealthCheckTask;
 /// In cluster mode, uses `DistroMapper`-based responsibility filtering so
 /// only the responsible node executes health checks for ephemeral instances.
 ///
-/// ## Replication: the Nacos facade deliberately does not use the Raft channel
+/// ## Replication
 ///
-/// `HealthCheckStatusUpdate` / `HealthCheckTtlUpdate` Raft entries (see
-/// `raft_replicator`) are written by facades that own their own check registry.
-/// Today that is the Consul facade only. The Nacos facade keeps health state on
-/// its established paths instead:
+/// Mirrors upstream Nacos (`IpPortBasedClient.init()`):
 ///
-/// * ephemeral instances — heartbeat expiration plus locally executed
-///   TCP/HTTP probes, with `DistroMapper` responsibility gating;
-/// * persistent instances — `PersistentInstanceUpdate` through Raft, which is
-///   already the authoritative, replicated representation of their health.
+/// * persistent instances (`ephemeral=false`) — TCP/HTTP/MySQL active probes
+///   scheduled by [`ActiveCheckScheduler`], gated by `DistroMapper`
+///   responsibility (`ip:port`), with health transitions published through
+///   `RaftRequest::PersistentInstanceUpdate` (CP / authoritative on every node);
+/// * ephemeral instances (`ephemeral=true`) — client heartbeat TTL only
+///   (`UnhealthyInstanceChecker` / `ExpiredInstanceChecker` on the owning node),
+///   no active probes.
 ///
-/// Routing Nacos checks through the status channel as well would mean two
-/// writers for the same fact. If that ever becomes desirable, note that
-/// `RaftNode`'s hook slot is single-owner and must be made multicast first.
+/// The separate `HealthCheckStatusUpdate` / `HealthCheckTtlUpdate` Raft entries
+/// (see `raft_replicator`) remain owned by the Consul facade's check registry.
+/// `RaftNode`'s status-hook slot is single-owner, so Nacos does not write to it.
 pub struct HealthCheckManager {
-    reactor: HealthCheckReactor,
+    reactor: Arc<HealthCheckReactor>,
     unhealthy_checker: UnhealthyInstanceChecker,
     expired_checker: ExpiredInstanceChecker,
     registry: Arc<InstanceCheckRegistry>,
     core_result_handler: Arc<result_handler::CoreResultHandler>,
+    active_scheduler: ActiveCheckScheduler,
 }
 
 impl HealthCheckManager {
@@ -87,6 +90,7 @@ impl HealthCheckManager {
         expire_enabled: bool,
         distro_mapper: Option<Arc<DistroMapper>>,
         local_address: Option<String>,
+        raft_node: Option<Arc<batata_consistency::raft::RaftNode>>,
     ) -> Self {
         // Build the interceptor chain for the last-beat checkers.
         //
@@ -115,11 +119,18 @@ impl HealthCheckManager {
             unhealthy_checker.heartbeat_map.clone(),
             heartbeat_chain,
         );
-        let reactor = HealthCheckReactor::new(naming_service.clone(), config);
-        let core_handler = Arc::new(result_handler::CoreResultHandler::new(naming_service));
+        let reactor = Arc::new(HealthCheckReactor::new(
+            naming_service.clone(),
+            config.clone(),
+        ));
+        let core_handler = Arc::new(result_handler::CoreResultHandler::new(
+            naming_service.clone(),
+        ));
         let registry = Arc::new(InstanceCheckRegistry::new(
             core_handler.clone() as Arc<dyn batata_plugin::HealthCheckResultHandler>
         ));
+        let active_scheduler =
+            ActiveCheckScheduler::new(naming_service, reactor.clone(), raft_node, config);
 
         Self {
             reactor,
@@ -127,6 +138,7 @@ impl HealthCheckManager {
             expired_checker,
             registry,
             core_result_handler: core_handler,
+            active_scheduler,
         }
     }
 
@@ -183,8 +195,19 @@ impl HealthCheckManager {
             .set_distro_protocol(distro_protocol);
     }
 
+    /// Start the production active-health-check reconciler.
+    pub async fn start_active_check_scheduler(&self) {
+        self.active_scheduler.start().await;
+    }
+
+    /// Reconcile active health checks once (test / manual entry point).
+    pub async fn reconcile_active_checks(&self) -> usize {
+        self.active_scheduler.reconcile_once().await
+    }
+
     /// Shutdown all health check components
     pub async fn shutdown(&self) {
+        self.active_scheduler.stop();
         self.unhealthy_checker.stop();
         self.expired_checker.stop();
         self.reactor.shutdown().await;
@@ -245,7 +268,7 @@ mod tests {
     async fn test_manager_creation() {
         let naming_service = Arc::new(crate::service::NamingService::new());
         let config = Arc::new(HealthCheckConfig::default());
-        let manager = HealthCheckManager::new(naming_service, config, true, None, None);
+        let manager = HealthCheckManager::new(naming_service, config, true, None, None, None);
 
         assert_eq!(manager.reactor().get_active_task_count(), 0);
         assert_eq!(manager.unhealthy_checker().get_tracked_count(), 0);

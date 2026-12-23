@@ -13,7 +13,7 @@ pub struct TcpHealthParams {
     #[serde(default = "default_max_interval")]
     pub max: u64,
 
-    /// Minimum check interval in milliseconds (default: 2000ms)
+    /// Minimum check interval in milliseconds (default: 1000ms, matches Nacos TcpHealthParams)
     #[serde(default = "default_min_interval")]
     pub min: u64,
 
@@ -26,7 +26,7 @@ impl Default for TcpHealthParams {
     fn default() -> Self {
         Self {
             max: 5000,
-            min: 2000,
+            min: 1000,
             factor: 0.75,
         }
     }
@@ -196,7 +196,7 @@ fn default_max_interval() -> u64 {
 }
 
 fn default_min_interval() -> u64 {
-    2000
+    1000
 }
 
 fn default_http_min_interval() -> u64 {
@@ -231,8 +231,12 @@ mod tests {
     fn test_tcp_params_default() {
         let params = TcpHealthParams::default();
         assert_eq!(params.max, 5000);
-        assert_eq!(params.min, 2000);
+        assert_eq!(params.min, 1000);
         assert_eq!(params.factor, 0.75);
+        // Serde default and programmatic default must agree with upstream
+        // SwitchDomain.TcpHealthParams.
+        let parsed: TcpHealthParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.min, params.min);
     }
 
     #[test]
@@ -256,7 +260,7 @@ mod tests {
         let config = HealthCheckConfig::default();
         let tcp_interval = config.get_tcp_initial_interval();
         let http_interval = config.get_http_initial_interval();
-        assert_eq!(tcp_interval.as_millis(), 3500); // (2000 + 5000) / 2
+        assert_eq!(tcp_interval.as_millis(), 3000); // (1000 + 5000) / 2
         assert_eq!(http_interval.as_millis(), 2750); // (500 + 5000) / 2
     }
 

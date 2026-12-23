@@ -2,7 +2,7 @@
 //!
 //! This module provides health check processors that match Nacos implementation:
 //! - TCP health check (NIO based, 500ms timeout)
-//! - HTTP health check (GET request, 200-399 status code)
+//! - HTTP health check (GET request, requires HTTP 200 as upstream does)
 //! - None (no health check)
 
 use crate::model::Instance;
@@ -78,6 +78,44 @@ pub struct HealthCheckResult {
     pub message: Option<String>,
     /// The `response_time_ms` value.
     pub response_time_ms: u64,
+    /// Upstream `checkFailNow` vs `checkFail`: a hard failure (e.g. TCP
+    /// `Connection refused` or HTTP transport error) marks the instance
+    /// unhealthy on the first probe instead of waiting for `checkTimes`.
+    pub immediate_fail: bool,
+}
+
+impl HealthCheckResult {
+    /// Successful probe.
+    pub fn ok(response_time_ms: u64) -> Self {
+        Self {
+            success: true,
+            message: None,
+            response_time_ms,
+            immediate_fail: false,
+        }
+    }
+
+    /// Soft failure: requires `checkTimes` consecutive failures
+    /// (upstream `HealthCheckCommonV2.checkFail`).
+    pub fn fail(message: impl Into<String>, response_time_ms: u64) -> Self {
+        Self {
+            success: false,
+            message: Some(message.into()),
+            response_time_ms,
+            immediate_fail: false,
+        }
+    }
+
+    /// Hard failure: mark unhealthy immediately
+    /// (upstream `HealthCheckCommonV2.checkFailNow`).
+    pub fn fail_now(message: impl Into<String>, response_time_ms: u64) -> Self {
+        Self {
+            success: false,
+            message: Some(message.into()),
+            response_time_ms,
+            immediate_fail: true,
+        }
+    }
 }
 
 /// Health check processor trait
@@ -111,13 +149,7 @@ impl TcpHealthCheckProcessor {
         let addr_str = format!("{}:{}", ip, port);
         let addr: SocketAddr = match addr_str.parse() {
             Ok(a) => a,
-            Err(e) => {
-                return HealthCheckResult {
-                    success: false,
-                    message: Some(format!("Invalid address: {}", e)),
-                    response_time_ms: start.elapsed().as_millis() as u64,
-                };
-            }
+            Err(e) => return HealthCheckResult::fail(format!("Invalid address: {}", e), 0),
         };
 
         // Use 500ms timeout as per Nacos implementation
@@ -131,27 +163,25 @@ impl TcpHealthCheckProcessor {
         {
             Ok(Ok(_stream)) => {
                 debug!("TCP health check passed for {}:{}", ip, port);
-                HealthCheckResult {
-                    success: true,
-                    message: None,
-                    response_time_ms: start.elapsed().as_millis() as u64,
-                }
+                HealthCheckResult::ok(start.elapsed().as_millis() as u64)
             }
             Ok(Err(e)) => {
                 debug!("TCP health check failed for {}:{}: {}", ip, port, e);
-                HealthCheckResult {
-                    success: false,
-                    message: Some(format!("Connection failed: {}", e)),
-                    response_time_ms: start.elapsed().as_millis() as u64,
+                // Upstream `TcpHealthCheckProcessor.PostProcessor` catches
+                // `ConnectException` and calls `finishCheck(false, true, ...)` →
+                // `checkFailNow` (immediate unhealthy); other errors use
+                // `checkFail` (checkTimes consecutive failures).
+                let msg = format!("Connection failed: {}", e);
+                if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                    HealthCheckResult::fail_now(msg, start.elapsed().as_millis() as u64)
+                } else {
+                    HealthCheckResult::fail(msg, start.elapsed().as_millis() as u64)
                 }
             }
             Err(_) => {
                 debug!("TCP health check timeout for {}:{}", ip, port);
-                HealthCheckResult {
-                    success: false,
-                    message: Some("Connection timeout".to_string()),
-                    response_time_ms: start.elapsed().as_millis() as u64,
-                }
+                // `TimeOutTask` calls `finishCheck(false, false, ...)` → `checkFail`.
+                HealthCheckResult::fail("Connection timeout", start.elapsed().as_millis() as u64)
             }
         }
     }
@@ -207,31 +237,24 @@ impl HttpHealthCheckProcessor {
         let addr_str = format!("{}:{}", ip, port);
         let addr: SocketAddr = match addr_str.parse() {
             Ok(a) => a,
-            Err(e) => {
-                return HealthCheckResult {
-                    success: false,
-                    message: Some(format!("Invalid address: {}", e)),
-                    response_time_ms: start.elapsed().as_millis() as u64,
-                };
-            }
+            Err(e) => return HealthCheckResult::fail(format!("Invalid address: {}", e), 0),
         };
 
-        // Connect with timeout
+        // Connect with timeout. Upstream `HttpHealthCheckCallback.onError`
+        // calls `checkFailNow` on any transport error.
         let stream = match timeout(timeout_duration, TcpStream::connect(&addr)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => {
-                return HealthCheckResult {
-                    success: false,
-                    message: Some(format!("Connection failed: {}", e)),
-                    response_time_ms: start.elapsed().as_millis() as u64,
-                };
+                return HealthCheckResult::fail_now(
+                    format!("Connection failed: {}", e),
+                    start.elapsed().as_millis() as u64,
+                );
             }
             Err(_) => {
-                return HealthCheckResult {
-                    success: false,
-                    message: Some("Connection timeout".to_string()),
-                    response_time_ms: start.elapsed().as_millis() as u64,
-                };
+                return HealthCheckResult::fail_now(
+                    "Connection timeout",
+                    start.elapsed().as_millis() as u64,
+                );
             }
         };
 
@@ -244,11 +267,10 @@ impl HttpHealthCheckProcessor {
         let (mut reader, mut writer) = stream.into_split();
 
         if let Err(e) = writer.write_all(request.as_bytes()).await {
-            return HealthCheckResult {
-                success: false,
-                message: Some(format!("Failed to send request: {}", e)),
-                response_time_ms: start.elapsed().as_millis() as u64,
-            };
+            return HealthCheckResult::fail_now(
+                format!("Failed to send request: {}", e),
+                start.elapsed().as_millis() as u64,
+            );
         }
 
         // Read response with timeout
@@ -259,51 +281,44 @@ impl HttpHealthCheckProcessor {
             Ok(Ok(n)) if n > 0 => {
                 let response_str = String::from_utf8_lossy(&response[..n]);
 
-                // Check HTTP status code (2xx or 3xx is considered healthy)
+                // Upstream `HttpHealthCheckCallback.onReceive`:
+                // 200 → checkOk; 503/302 → checkFail (3 consecutive);
+                // any other status → checkFailNow (immediate unhealthy).
                 if let Some(status_line) = response_str.lines().next()
                     && let Some(status_code) = status_line.split_whitespace().nth(1)
                     && let Ok(code) = status_code.parse::<u16>()
                 {
-                    if (200..400).contains(&code) {
+                    if code == 200 {
                         debug!(
                             "HTTP health check passed for {}:{}{} with status {}",
                             ip, port, path, code
                         );
-                        return HealthCheckResult {
-                            success: true,
-                            message: None,
-                            response_time_ms: start.elapsed().as_millis() as u64,
-                        };
-                    } else {
-                        return HealthCheckResult {
-                            success: false,
-                            message: Some(format!("HTTP status code: {}", code)),
-                            response_time_ms: start.elapsed().as_millis() as u64,
-                        };
+                        return HealthCheckResult::ok(start.elapsed().as_millis() as u64);
                     }
+                    let msg = format!("HTTP status code: {}", code);
+                    let elapsed = start.elapsed().as_millis() as u64;
+                    return if code == 503 || code == 302 {
+                        HealthCheckResult::fail(msg, elapsed)
+                    } else {
+                        HealthCheckResult::fail_now(msg, elapsed)
+                    };
                 }
 
-                HealthCheckResult {
-                    success: false,
-                    message: Some("Invalid HTTP response".to_string()),
-                    response_time_ms: start.elapsed().as_millis() as u64,
-                }
+                HealthCheckResult::fail_now(
+                    "Invalid HTTP response",
+                    start.elapsed().as_millis() as u64,
+                )
             }
-            Ok(Ok(_)) => HealthCheckResult {
-                success: false,
-                message: Some("Empty response".to_string()),
-                response_time_ms: start.elapsed().as_millis() as u64,
-            },
-            Ok(Err(e)) => HealthCheckResult {
-                success: false,
-                message: Some(format!("Failed to read response: {}", e)),
-                response_time_ms: start.elapsed().as_millis() as u64,
-            },
-            Err(_) => HealthCheckResult {
-                success: false,
-                message: Some("Response timeout".to_string()),
-                response_time_ms: start.elapsed().as_millis() as u64,
-            },
+            Ok(Ok(_)) => {
+                HealthCheckResult::fail_now("Empty response", start.elapsed().as_millis() as u64)
+            }
+            Ok(Err(e)) => HealthCheckResult::fail_now(
+                format!("Failed to read response: {}", e),
+                start.elapsed().as_millis() as u64,
+            ),
+            Err(_) => {
+                HealthCheckResult::fail_now("Response timeout", start.elapsed().as_millis() as u64)
+            }
         }
     }
 }
@@ -327,12 +342,14 @@ impl HealthCheckProcessor for HttpHealthCheckProcessor {
             cluster_config.check_port
         };
 
-        // Get health check path from metadata
+        // Upstream `Http.path` defaults to "" which resolves to "/" against
+        // the instance origin; `/v3/admin/ns/cluster` stores a custom path in
+        // cluster metadata under `health_check_path`.
         let path = cluster_config
             .metadata
             .get("health_check_path")
             .map(|s| s.as_str())
-            .unwrap_or("/health");
+            .unwrap_or("/");
 
         // Use 500ms timeout as per Nacos
         self.http_check(&instance.ip, check_port, path, Duration::from_millis(500))
@@ -367,11 +384,7 @@ impl HealthCheckProcessor for NoneHealthCheckProcessor {
         _cluster_config: &ClusterConfig,
     ) -> HealthCheckResult {
         // No health check, always return success
-        HealthCheckResult {
-            success: true,
-            message: None,
-            response_time_ms: 0,
-        }
+        HealthCheckResult::ok(0)
     }
 
     fn get_type(&self) -> HealthCheckType {
@@ -437,18 +450,16 @@ impl MysqlHealthCheckProcessor {
         let db = match timeout(self.connect_timeout, self.get_connection(url)).await {
             Ok(Ok(db)) => db,
             Ok(Err(e)) => {
-                return HealthCheckResult {
-                    success: false,
-                    message: Some(format!("Connection failed: {}", e)),
-                    response_time_ms: start.elapsed().as_millis() as u64,
-                };
+                return HealthCheckResult::fail(
+                    format!("Connection failed: {}", e),
+                    start.elapsed().as_millis() as u64,
+                );
             }
             Err(_) => {
-                return HealthCheckResult {
-                    success: false,
-                    message: Some("Connection timeout".to_string()),
-                    response_time_ms: start.elapsed().as_millis() as u64,
-                };
+                return HealthCheckResult::fail(
+                    "Connection timeout",
+                    start.elapsed().as_millis() as u64,
+                );
             }
         };
 
@@ -467,27 +478,15 @@ impl MysqlHealthCheckProcessor {
         match result {
             Ok(Ok(_)) => {
                 debug!("MySQL health check passed for {} ({}ms)", url, elapsed);
-                HealthCheckResult {
-                    success: true,
-                    message: None,
-                    response_time_ms: elapsed,
-                }
+                HealthCheckResult::ok(elapsed)
             }
             Ok(Err(e)) => {
                 debug!("MySQL health check failed for {}: {}", url, e);
-                HealthCheckResult {
-                    success: false,
-                    message: Some(format!("Query failed: {}", e)),
-                    response_time_ms: elapsed,
-                }
+                HealthCheckResult::fail(format!("Query failed: {}", e), elapsed)
             }
             Err(_) => {
                 debug!("MySQL health check timeout for {}", url);
-                HealthCheckResult {
-                    success: false,
-                    message: Some("Query timeout".to_string()),
-                    response_time_ms: elapsed,
-                }
+                HealthCheckResult::fail("Query timeout", elapsed)
             }
         }
     }

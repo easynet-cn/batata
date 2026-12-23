@@ -501,6 +501,7 @@ impl AppBuilder {
         let health_check_manager = super::service_wiring::create_health_check_manager(
             config,
             naming_service_concrete.as_ref(),
+            persistence_ctx.raft_node.as_ref(),
         );
 
         let server_status = Arc::new(ServerStatusManager::new());
@@ -1256,7 +1257,14 @@ fn start_health_checkers(
             hc2.expired_checker().start().await
         });
 
-        info!("Health check manager started (unhealthy/expired instance checkers)");
+        let hc3 = hc_manager.clone();
+        tasks.spawn("active-health-check-scheduler", async move {
+            hc3.start_active_check_scheduler().await
+        });
+
+        info!(
+            "Health check manager started (unhealthy/expired checkers + persistent active check scheduler)"
+        );
     }
 
     // Reclaim services that hold no instances — the batata counterpart of Nacos

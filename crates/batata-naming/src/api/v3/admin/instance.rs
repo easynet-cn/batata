@@ -277,6 +277,27 @@ async fn register_instance(
         metadata,
     };
 
+    // Upstream `InstanceControllerV3.register` resolves ephemeral instances
+    // through the client-beat check task (`ClientBeatCheckTaskV2`), so an
+    // ephemeral instance registered via the v3 admin API must start with a
+    // heartbeat timestamp just like the v2 OpenAPI path. Without this, the
+    // heartbeat TTL never expires for admin-registered ephemeral instances.
+    if instance.ephemeral
+        && let Some(ref hc_service) = data.health_check_manager
+    {
+        hc_service.record_heartbeat(
+            namespace_id,
+            group_name,
+            &form.service_name,
+            &form.ip,
+            form.port,
+            cluster_name,
+            instance.get_heartbeat_timeout(),
+            instance.get_ip_delete_timeout(),
+            instance.ephemeral,
+        );
+    }
+
     let result = crate::service::register_instance_dispatch(
         &naming_service,
         data.raft_node.as_ref(),
@@ -382,6 +403,17 @@ async fn deregister_instance(
     .await;
 
     if result {
+        if let Some(ref hc_service) = data.health_check_manager {
+            hc_service.remove_heartbeat(
+                namespace_id,
+                group_name,
+                &params.service_name,
+                &params.ip,
+                params.port,
+                cluster_name,
+            );
+        }
+
         // Notify gRPC subscribers about the instance change
         if let Some(ref cm) = connection_manager {
             let subscribers =

@@ -3851,3 +3851,104 @@ multi-key wake; the pre-registration ordering is pinned by a source guard
 because the race window is not schedulable deterministically. Config and
 Apollo characterization tests were written before the refactor and still pass
 after it. No wire, DTO or schema change.
+
+## 44. Nacos persistent active health checks and v3 admin heartbeat parity (2026-12-23)
+
+**Upstream evidence.** `docker.io/nacos/nacos-server:v3.3.1` was probed against
+batata with identical v3 admin inputs before any code change:
+
+| Scenario (unreachable target) | Upstream 3.3.1 | batata before |
+|---|---|---|
+| `ephemeral=false` + TCP `healthChecker.type=TCP` | ~9s → `healthy=false` | 42s+ still `healthy=true` |
+| `ephemeral=false` + HTTP `path=/health` | ~9s → `healthy=false` | same inactive path |
+| `ephemeral=true` + TCP + heartbeats | 40s always `healthy=true` (no active probe) | — |
+| v3 admin register `ephemeral=true`, no heartbeats | ~9s unhealthy / delete window | 27s+ still `healthy=true` |
+
+Source anchors in the local `nacos/develop` checkout (`8253648b0`):
+`IpPortBasedClient.init()` (ephemeral → `ClientBeatCheckTaskV2`, persistent →
+`HealthCheckTaskV2`), `HealthCheckTaskV2.doHealthCheck()` (reads
+`ClusterMetadata` every tick; `DistroMapper.responsible(client.getResponsibleId())`,
+`ip:port`), `HealthCheckCommonV2.checkOk/checkFail/checkFailNow`
+(`checkTimes=3`, consecutive counters, state-transition-only writes),
+`PersistentHealthStatusSynchronizer` → `PersistentClientOperationServiceImpl.updateInstance`
+(CP/Raft), `TcpHealthCheckProcessor` (`ConnectException` → `checkFailNow`,
+timeout → `checkFail`), `HttpHealthCheckProcessor` (200 → `checkOk`, 503/302 →
+`checkFail`, other status / transport error → `checkFailNow`,
+`Http.path=""` → `/`), `InstanceControllerV3.register` (client-beat task),
+`ClusterControllerV3.update` / `UpdateClusterForm.validate` / `UtilsAndCommons.parseMetadata`
+(healthChecker JSON string + metadata JSON string wire encoding).
+
+**Changes (behavior alignment; response DTOs unchanged, cluster write form broadened to upstream wire shape).**
+
+1. `HealthCheckManager` now owns an `ActiveCheckScheduler` started by
+   `start_health_checkers` (`active-health-check-scheduler` background task).
+   Every 2s it reconciles `NamingService` persistent instances
+   (`ephemeral=false`, `enabled=true`, cluster `health_check_type != NONE`)
+   into reactor `HealthCheckTask`s and cancels stale ones. Ephemeral instances
+   are excluded; they remain governed by heartbeat TTL only.
+2. `HealthCheckTask` refreshes `ClusterConfig` before each probe (so checker
+   type/path/port edits apply to existing tasks), uses `ip:port` as the Distro
+   responsibility key, initializes `healthy` from the instance, tracks both
+   failure and recovery consecutive counters (`checkTimes=3`), and publishes
+   health transitions for persistent instances via
+   `RaftRequest::PersistentInstanceUpdate` — the counterpart of upstream
+   `PersistentHealthStatusSynchronizer`, replicated to every node by
+   `NamingApplyHookImpl`. `HealthCheckStatusUpdate` / `HealthCheckTtlUpdate`
+   remain single-owner (Consul) and are not written by Nacos.
+3. `HealthCheckResult` gained `immediate_fail` for upstream `checkFailNow`
+   semantics: TCP `ConnectionRefused`, HTTP transport errors and unexpected
+   status codes flip unhealthy on the first probe; TCP timeout and HTTP 503/302
+   require `checkTimes` consecutive failures.
+4. `HttpHealthCheckProcessor` now defaults to `/` and requires HTTP 200;
+   `/v3/admin/ns/cluster` (POST and PUT) now parses upstream
+   `UpdateClusterForm`'s exact wire shape — `healthChecker` as a JSON-serialized
+   `AbstractHealthChecker` string (`{"type":"HTTP","path":"/health"}`),
+   `checkPort`, `useInstancePort4Check`, and `metadata` as a JSON object string
+   (with `k=v,...` fallback) — while continuing to accept batata's dotted form
+   encoding (`healthChecker.type=HTTP`, `metadata.<k>=<v>`). `healthChecker.path`
+   is persisted into cluster metadata (`health_check_path`); malformed
+   `healthChecker` JSON returns 400 `PARAMETER_VALIDATE_ERROR` as upstream does.
+5. `/v3/admin/ns/instance` now calls `record_heartbeat` on ephemeral register
+   and `remove_heartbeat` on deregister, matching the v2 OpenAPI path.
+6. `HealthCheckTask` now uses upstream `HealthCheckCommonV2.reEvaluateCheckRt`
+   (`normalized = clamp(factor * normalized + (1 - factor) * sample, min, max)`)
+   instead of ad-hoc success/failure multipliers. Samples follow the upstream
+   processors: measured probe RT on success, `params.max` on `checkFailNow`,
+   `normalized * 2` on soft `checkFail`. Editing a cluster's checker type now
+   preserves `checkRtNormalized` (clamped to the new bounds) instead of
+   re-sampling the initial random delay, and `TcpHealthParams.min` is corrected
+   from 2000ms to upstream's 1000ms (both `Default` and serde default; upstream
+   `SwitchDomain.TcpHealthParams.min = 1000`). The initial check delay also
+   follows upstream `HealthCheckTaskV2.initCheckRt()`'s nested random draw
+   `2000 + nextInt(0, nextInt(0, tcpHealthParams.max))` (mean ~3250ms vs 4500ms
+   for a single uniform draw), which governs fresh-task warm-up to the HTTP
+   500ms min interval.
+7. Active check task IDs now include namespace/group/service
+   (`ns:group:service:ip:port:cluster`) while `responsible_id` remains
+   `ip:port`, matching upstream `HealthCheckTaskV2` checking every published
+   service of an `ip:port` client with that service's `ClusterMetadata`.
+   Previously multiple services sharing one `ip:port` collided onto a single
+   task, so only the first service was probed.
+
+**Validation.** New `active_health_check.rs` (3 tests), `admin_instance_heartbeat_ttl.rs`
+(2 tests, both mutants killed), `active_scheduler.rs` (3 tests),
+`cluster.rs` (4 form tests), `task.rs` (checkTimes + checkFailNow + EMA +
+checker-type-change preservation), plus 4 fresh mutants all killed.
+Live host-vs-container parity on Nacos 3.3.1 confirmed with identical upstream
+wire shape (`healthChecker` JSON string, `checkPort`, `useInstancePort4Check`,
+`metadata` JSON string): persistent TCP timeout ~9–10s on both, TCP
+connection-refused first-probe unhealthy on both, HTTP `/sick`(503)→`/health`(200)
+fail/recover on both (listeners bound inside the Nacos container for
+container-loopback reachability), multiple services sharing one `ip:port` all
+probed independently, TCP recovery ~10s on both, ephemeral + active checker
+stays healthy on both, and v3 admin heartbeat expiry now active. The earlier
+HTTP transition wall-time gap (~7–13s on a fresh batata task vs ~2s on an
+already-warmed upstream task) was traced to two fresh-task initial-interval
+drifts (`TcpHealthParams::default().min` and the initial random draw) and
+corrected above. A fresh-task 3-trial HTTP `/sick`→`/health` comparison after
+the fix measured Nacos 3.3.1 down=11.3–16.4s / up=13.8–14.5s vs batata
+down=6.4–11.8s / up=7.7–12.9s: overlapping distributions governed by upstream's
+nested-random initial delay (mean ~3250ms) and EMA convergence to the HTTP
+500ms min interval, with remaining variance from random initial delay and
+runtime scheduling rather than a semantic drift. Existing `RaftNode` naming
+hook remains single-owner by design.

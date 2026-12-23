@@ -37,6 +37,7 @@ pub(crate) async fn create_console_datasource(
 pub(crate) fn create_health_check_manager(
     configuration: &Configuration,
     naming_service: Option<&Arc<batata_naming::NamingService>>,
+    raft_node: Option<&Arc<batata_consistency::raft::RaftNode>>,
 ) -> Option<Arc<HealthCheckManager>> {
     let Some(ns) = naming_service else {
         info!("No naming service available - skipping health check manager");
@@ -56,6 +57,7 @@ pub(crate) fn create_health_check_manager(
         expire_enabled,
         None,
         None,
+        raft_node.cloned(),
     ));
 
     info!(
