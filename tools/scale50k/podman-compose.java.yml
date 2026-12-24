@@ -1,0 +1,22 @@
+# Compose override: switch the 10 worker containers to the official Nacos Java
+# SDK 3.3.1 agent image. Use together with the base scale compose file:
+#
+#   podman compose -f podman-compose.scale.yml -f podman-compose.java.yml up -d
+#   podman compose -f podman-compose.upstream.yml -f podman-compose.java.yml up -d
+#
+# Server nodes, networks, volumes, probe ports and control ports stay identical
+# to the Go SDK harness so A/B results differ only by client family.
+services:
+  scale-worker-01: &java-worker
+    image: localhost/batata-scale50k-java:local
+    environment:
+      NACOS_GRPC_TIMEOUT: "15000"
+  scale-worker-02: {<<: *java-worker}
+  scale-worker-03: {<<: *java-worker}
+  scale-worker-04: {<<: *java-worker}
+  scale-worker-05: {<<: *java-worker}
+  scale-worker-06: {<<: *java-worker}
+  scale-worker-07: {<<: *java-worker}
+  scale-worker-08: {<<: *java-worker}
+  scale-worker-09: {<<: *java-worker}
+  scale-worker-10: {<<: *java-worker}

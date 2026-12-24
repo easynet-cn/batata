@@ -320,4 +320,32 @@ Logs: `/tmp/scale50k/full50k-upstream331.log`,
 `/tmp/scale50k/full50k-batata-parity.log`. Both targets converge to the same
 50K steady state with identical registration, health-transition and cleanup
 semantics; batata's active-probe transitions are faster, and upstream showed
-one transient unhealthy instance under the 50K checker load.
+one transient unhealthy instance under the 50K checker load. That run used the
+Go SDK family (`--client go`).
+
+## 13. Java SDK 3.3.1 peer-client A/B (2026-12-24, same session)
+
+`tools/scale50k/java-agent/` is a **peer primary client**, not a supplement to
+the Go harness. It uses `nacos-client:3.3.1` behind a long-lived
+`JavaAgent` with the same control HTTP API as the Go agent; the compose override
+`podman-compose.java.yml` swaps only the worker image. `controller.py --client
+java` selects the family. Java SDK negotiates `supportPersistentInstanceByGrpc`
+(advertised by both batata `batata-core/src/handler/rpc.rs` and upstream
+`ServerAbilities.java`), so persistent registration uses gRPC `InstanceRequest`
+with no `/v3/admin/ns/instance` workaround.
+
+`python3 tools/scale50k/controller.py --client java --rate 2000 all`:
+
+| Phase | Upstream Nacos 3.3.1 | batata `17b0b003-fix3` |
+|---|---|---|
+| `ramp` | 15,000 persistent + 35,000 ephemeral, 0 errors, max p99 176 ms | same, 0 errors, max p99 43 ms |
+| `ramp converged` / `verify` | 50,000/50,000 healthy on all 3 nodes | 50,000/50,000 healthy on all 3 nodes |
+| `configure-clusters` | 150 services (75 TCP + 75 HTTP), 200 OK | same |
+| `fault` unhealthy propagation | `8.8 / 9.6 / 10.4 s` | `3.6 / 5.0 / 5.4 s` |
+| `fault` recovery | `0.8 / 1.6 / 2.4 s` | `0.5 / 0.9 / 1.4 s` |
+| `teardown` | 0 errors, 0 residue | 0 errors, 0 residue |
+
+Logs: `/tmp/scale50k/full50k-java-upstream331.log`,
+`/tmp/scale50k/full50k-java-batata-final.log`. Compare latency/RPS only within
+the same client family; Java and Go differ in thread model, local cache and
+heartbeat scheduling.

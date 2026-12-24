@@ -34,12 +34,16 @@ def http_request(url, data=None, method="GET", timeout=10, form=None):
     if body is not None:
         headers["Content-Type"] = "application/json" if data is not None else "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read().decode()
-        parsed = json.loads(raw) if raw.strip().startswith(("{", "[")) else raw
-        if isinstance(parsed, dict) and "data" in parsed:
-            return parsed["data"]
-        return parsed
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:400]
+        raise RuntimeError(f"HTTP {e.code} on {url}: {detail}") from e
+    parsed = json.loads(raw) if raw.strip().startswith(("{", "[")) else raw
+    if isinstance(parsed, dict) and "data" in parsed:
+        return parsed["data"]
+    return parsed
 
 
 def login():
@@ -122,8 +126,9 @@ def agent_call(worker, action, params=None, timeout=3600):
     return http_request(url, method="POST", timeout=timeout)
 
 
-def ensure_agents():
+def ensure_agents(args):
     """Ensure one long-lived SDK client agent per worker is running."""
+    agent_cli = "nacos-scale-java-cli" if args.client == "java" else CLI
     for w in range(WORKERS):
         try:
             if http_request(f"http://127.0.0.1:{agent_port(w)}/healthz", timeout=2) == "ok":
@@ -132,7 +137,7 @@ def ensure_agents():
             pass
         name = f"scale-worker-{w + 1:02d}"
         subprocess.run(
-            ["podman", "exec", "-d", name, CLI, "agent", "--shard", str(w), "--port", "19998"],
+            ["podman", "exec", "-d", name, agent_cli, "agent", "--shard", str(w), "--port", "19998"],
             check=True, capture_output=True, text=True,
         )
     deadline = time.time() + 90
@@ -151,14 +156,14 @@ def cmd_preflight(args):
         url = f"http://127.0.0.1:{port}/nacos/v3/admin/core/state/liveness"
         http_request(url, timeout=10)
     token = login()
-    print("preflight: 3 nodes live, default auth login OK")
+    print(f"preflight: 3 nodes live, default auth login OK, client={args.client}")
     for w in range(WORKERS):
         out = worker_exec(w, ["ctl"], timeout=30)
         stats = json.loads(out.splitlines()[-1])
         assert stats["ports"] == 100, stats
     print("preflight: 10 workers echo listeners OK (100 ports each)")
-    ensure_agents()
-    print("preflight: 10 worker SDK agents connected")
+    ensure_agents(args)
+    print(f"preflight: 10 worker {args.client} SDK agents connected")
     return token
 
 
@@ -370,6 +375,8 @@ def main():
     ap.add_argument("--worker", type=int, default=0)
     ap.add_argument("--ports", default="20000-20004")
     ap.add_argument("--wait", type=int, default=90)
+    ap.add_argument("--client", choices=["go", "java"], default="go",
+                    help="worker SDK client family (go=v2.3.6, java=3.3.1)")
     args = ap.parse_args()
 
     os.makedirs(REPORT_DIR, exist_ok=True)
