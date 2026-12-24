@@ -15,10 +15,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
-tonic = { workspace = true, features = ["transport", "tls-native-roots"] }
+tonic = { workspace = true }
 tonic-prost = { workspace = true }
 validator = { workspace = true }
-time = { workspace = true }
 
 [build-dependencies]
 tonic-prost-build = { workspace = true }

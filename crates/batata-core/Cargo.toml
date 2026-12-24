@@ -47,7 +47,6 @@ config = { workspace = true }
 # Encoding
 base64 = { workspace = true }
 md-5 = { workspace = true }
-const-hex = { workspace = true }
 
 # Time
 time = { workspace = true }

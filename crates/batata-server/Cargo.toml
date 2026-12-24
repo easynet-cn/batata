@@ -130,9 +130,6 @@ reqwest = { workspace = true }
 # Caching
 dashmap = { workspace = true }
 
-# Sync primitives
-parking_lot = { workspace = true }
-
 # Consensus
 openraft = { workspace = true }
 rocksdb = { workspace = true }
@@ -148,15 +145,10 @@ actix-http = { workspace = true }
 batata-client = { workspace = true }
 criterion = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
-reqwest = { workspace = true }
-sea-orm = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 # The agent client route test posts upstream's form-encoded registration.
 serde_urlencoded = { workspace = true }
-# The AI route tests run on the embedded backend by default; these three are
-# what opening a throwaway RocksDB store costs.
-rocksdb = { workspace = true }
+# The AI route tests run on the embedded backend by default; a throwaway
+# RocksDB store only needs a temporary directory from this dev dependency.
 tempfile = { workspace = true }
 
 [[bench]]

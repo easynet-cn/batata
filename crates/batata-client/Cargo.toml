@@ -75,7 +75,6 @@ futures = { workspace = true }
 criterion = { workspace = true }
 rcgen = { workspace = true }
 wiremock = { workspace = true }
-uuid = { workspace = true }
 rustls = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "net"] }

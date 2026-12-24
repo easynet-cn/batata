@@ -32,6 +32,3 @@ futures = { workspace = true }
 
 # Logging
 tracing = { workspace = true }
-
-# Time
-time = { workspace = true }

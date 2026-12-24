@@ -27,5 +27,4 @@ base64 = { workspace = true }
 time = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "time", "sync", "macros"] }
 wiremock = { workspace = true }

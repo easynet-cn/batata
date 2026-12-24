@@ -21,10 +21,5 @@ sea-orm = { workspace = true }
 
 [dev-dependencies]
 # Only needed for test binaries
-tokio = { workspace = true, features = ["full", "test-util"] }
-reqwest = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
 md-5 = { workspace = true }
 const-hex = { workspace = true }
-batata-api = { workspace = true }
