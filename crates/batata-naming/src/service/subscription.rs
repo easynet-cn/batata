@@ -159,7 +159,7 @@ impl NamingService {
         let matched: Vec<Box<str>> = instances
             .iter()
             .filter(|key| split_connection_instance_key(key).0 == service_key)
-            .map(|key| key.clone())
+            .cloned()
             .collect();
         for key in &matched {
             instances.remove(key);
