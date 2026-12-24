@@ -349,3 +349,30 @@ Logs: `/tmp/scale50k/full50k-java-upstream331.log`,
 `/tmp/scale50k/full50k-java-batata-final.log`. Compare latency/RPS only within
 the same client family; Java and Go differ in thread model, local cache and
 heartbeat scheduling.
+
+## 14. N3 dynamic churn A/B (2026-12-24, Java SDK 3.3.1, same event stream)
+
+`controller.py churn` drives a deterministic (fixed seed) 1%→5%→10%/min event
+stream through the long-lived Java worker agents, followed by an exact
+`(service, ip, port)` comparison across all 3 nodes at every tier and after
+one worker disconnect/reconnect per tier. `generate_churn_events` emits
+persistent single `dereg`/`reg` and ephemeral client-scoped `batch-replace`
+(`batchRegisterInstance` with that worker's target subset), which is safe on
+both targets (see `docs/compat/review-report.md` §44.4 for the upstream
+batch-deregister difference found in the first round).
+
+| Tier | Events / batches | Upstream Nacos 3.3.1 | batata `19bec67a` |
+|---|---|---|---|
+| 1% | 502 / 342 | conv 3.5 s, reconv 3.4 s, max p99 13 ms, 0 err | conv 3.3 s, reconv 3.3 s, max p99 20 ms, 0 err |
+| 5% | 2,457 / 1,753 | conv 3.5 s, reconv 3.4 s, max p99 9 ms, 0 err | conv 3.3 s, reconv 3.3 s, max p99 62 ms, 0 err |
+| 10% | 4,687 / 3,325 | conv 3.4 s, reconv 3.5 s, max p99 6 ms, 0 err | conv 3.3 s, reconv 3.3 s, max p99 96 ms, 0 err |
+| Exact convergence | every tier + reconnect | `missing=0 / extra=0` × 3 nodes | `missing=0 / extra=0` × 3 nodes |
+| `teardown` | 50,000 deregistered | 0 errors, 0 residue | 0 errors, 0 residue |
+
+Both sides executed identical operation counts (persistent_ok 160 / 704 / 1,362;
+ephemeral_ok 3,314 / 16,901 / 31,953). Convergence is comparable (~3.3 s vs
+3.4–3.5 s); batata's max SDK p99 under high-rate batch replacement is higher
+(62/96 ms vs 9/6 ms) and is recorded as advisory latency debt, not an
+accuracy/convergence defect. Logs:
+`/tmp/scale50k/full50k-java-n3-upstream331-v2.log`,
+`/tmp/scale50k/full50k-java-n3-batata-v2.log`.

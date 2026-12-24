@@ -48,6 +48,7 @@ type summary struct {
 	EphemeralOK    int64    `json:"ephemeral_ok"`
 	EphemeralErr   int64    `json:"ephemeral_err"`
 	EphemeralBatch int64    `json:"ephemeral_batches"`
+	ChurnEvents    int64    `json:"churn_events"`
 	ElapsedMs      int64    `json:"elapsed_ms"`
 	P50Ms          int64    `json:"p50_ms"`
 	P95Ms          int64    `json:"p95_ms"`
@@ -764,6 +765,153 @@ func runDeregister(args []string) error {
 	return json.NewEncoder(os.Stdout).Encode(s)
 }
 
+// churnEvent is one deterministic event from the external controller's
+// N3 dynamic-churn stream. Indices refer to global manifest record indices;
+// the controller emits a per-worker file so every index belongs to this shard.
+type churnEvent struct {
+	Op      string `json:"op"`
+	Index   int    `json:"index"`
+	Service string `json:"service"`
+	Group   string `json:"group"`
+	Indices []int  `json:"indices"`
+}
+
+func registerRecord(client naming_client.INamingClient, pHttp *persistentHTTP, r record) error {
+	if !r.Ephemeral {
+		return pHttp.instance("POST", r)
+	}
+	ok, err := client.RegisterInstance(vo.RegisterInstanceParam{
+		Ip: r.IP, Port: r.Port, ServiceName: r.Service,
+		GroupName: r.Group, ClusterName: r.Cluster,
+		Weight: 1.0, Enable: true, Healthy: true, Ephemeral: true,
+	})
+	if err == nil && !ok {
+		err = fmt.Errorf("register returned ok=false for %s:%d", r.IP, r.Port)
+	}
+	return err
+}
+
+func deregisterRecord(client naming_client.INamingClient, pHttp *persistentHTTP, r record) error {
+	if !r.Ephemeral {
+		return pHttp.instance("DELETE", r)
+	}
+	ok, err := client.DeregisterInstance(vo.DeregisterInstanceParam{
+		Ip: r.IP, Port: r.Port, ServiceName: r.Service,
+		GroupName: r.Group, Cluster: r.Cluster, Ephemeral: true,
+	})
+	if err == nil && !ok {
+		err = fmt.Errorf("deregister returned ok=false for %s:%d", r.IP, r.Port)
+	}
+	return err
+}
+
+// doChurn executes a per-worker deterministic event stream in order so that
+// overlapping batch replacements and single-instance flips stay causally
+// consistent with the controller's expected-instance model.
+func doChurn(client naming_client.INamingClient, pHttp *persistentHTTP,
+	manifest string, shard, rate int, churnPath string) (summary, error) {
+	recs, err := loadManifest(manifest, shard)
+	if err != nil {
+		return summary{}, err
+	}
+	byIndex := make(map[int]record, len(recs))
+	for _, r := range recs {
+		byIndex[r.Index] = r
+	}
+	f, err := os.Open(churnPath)
+	if err != nil {
+		return summary{}, err
+	}
+	defer f.Close()
+
+	s := summary{Shard: shard}
+	var errMu sync.Mutex
+	var lat latency
+	p := newPacer(rate)
+	start := time.Now()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 65536), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var ev churnEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			return s, fmt.Errorf("bad churn event: %w", err)
+		}
+		s.ChurnEvents++
+		var count int64
+		var ephemeral bool
+		p.wait()
+		t0 := time.Now()
+		err := retry(8, func() error {
+			switch ev.Op {
+			case "reg", "dereg":
+				r, ok := byIndex[ev.Index]
+				if !ok {
+					return fmt.Errorf("%s index %d not in shard %d", ev.Op, ev.Index, shard)
+				}
+				ephemeral = r.Ephemeral
+				count = 1
+				if ev.Op == "reg" {
+					return registerRecord(client, pHttp, r)
+				}
+				return deregisterRecord(client, pHttp, r)
+			case "batch-replace":
+				ephemeral = true
+				items := make([]vo.RegisterInstanceParam, 0, len(ev.Indices))
+				for _, idx := range ev.Indices {
+					r, ok := byIndex[idx]
+					if !ok {
+						return fmt.Errorf("batch-replace index %d not in shard %d", idx, shard)
+					}
+					items = append(items, vo.RegisterInstanceParam{
+						Ip: r.IP, Port: r.Port, ServiceName: r.Service,
+						GroupName: r.Group, ClusterName: r.Cluster,
+						Weight: 1.0, Enable: true, Healthy: true, Ephemeral: true,
+					})
+				}
+				if len(items) == 0 {
+					return fmt.Errorf("batch-replace has empty target set")
+				}
+				ok, err := client.BatchRegisterInstance(vo.BatchRegisterInstanceParam{
+					ServiceName: ev.Service, GroupName: ev.Group, Instances: items,
+				})
+				if err == nil && !ok {
+					err = fmt.Errorf("batch-replace returned ok=false for %s", ev.Service)
+				}
+				count = int64(len(items))
+				return err
+			default:
+				return fmt.Errorf("unknown churn op %q", ev.Op)
+			}
+		})
+		lat.add(time.Since(t0).Milliseconds())
+		if err != nil {
+			appendErr(&s.Errors, &errMu, err.Error())
+			if ephemeral {
+				atomic.AddInt64(&s.EphemeralErr, count)
+			} else {
+				atomic.AddInt64(&s.PersistentErr, count)
+			}
+		} else if ephemeral {
+			atomic.AddInt64(&s.EphemeralOK, count)
+			if ev.Op == "batch-replace" {
+				atomic.AddInt64(&s.EphemeralBatch, 1)
+			}
+		} else {
+			atomic.AddInt64(&s.PersistentOK, count)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return s, err
+	}
+	s.ElapsedMs = time.Since(start).Milliseconds()
+	s.P50Ms, s.P95Ms, s.P99Ms = lat.percentiles()
+	return s, nil
+}
+
 // runAgent keeps one long-lived Nacos client per worker container. The external
 // controller drives register/deregister over a local control HTTP port, so
 // gRPC connections and client heartbeats stay alive across phases. Upstream
@@ -789,29 +937,29 @@ func runAgent(args []string) error {
 
 	var opMu sync.Mutex
 	mux := http.NewServeMux()
+	intParam := func(q url.Values, key string, def int) int {
+		v := strings.TrimSpace(q.Get(key))
+		if v == "" {
+			return def
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return def
+		}
+		return n
+	}
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("/register", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		intParam := func(key string, def int) int {
-			v := strings.TrimSpace(q.Get(key))
-			if v == "" {
-				return def
-			}
-			n, err := strconv.Atoi(v)
-			if err != nil {
-				return def
-			}
-			return n
-		}
 		manifest := q.Get("manifest")
 		if manifest == "" {
 			manifest = *defaultManifest
 		}
 		opMu.Lock()
 		s, err := doRegister(client, pHttp, manifest, *shard,
-			intParam("concurrency", 64), intParam("rate", 0), intParam("batch-size", 100))
+			intParam(q, "concurrency", 64), intParam(q, "rate", 0), intParam(q, "batch-size", 100))
 		opMu.Unlock()
 		if err != nil {
 			http.Error(w, err.Error(), 500)
@@ -821,24 +969,29 @@ func runAgent(args []string) error {
 	})
 	mux.HandleFunc("/deregister", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		intParam := func(key string, def int) int {
-			v := strings.TrimSpace(q.Get(key))
-			if v == "" {
-				return def
-			}
-			n, err := strconv.Atoi(v)
-			if err != nil {
-				return def
-			}
-			return n
-		}
 		manifest := q.Get("manifest")
 		if manifest == "" {
 			manifest = *defaultManifest
 		}
 		opMu.Lock()
 		s, err := doDeregister(client, pHttp, manifest, *shard,
-			intParam("concurrency", 64), intParam("rate", 0))
+			intParam(q, "concurrency", 64), intParam(q, "rate", 0))
+		opMu.Unlock()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		json.NewEncoder(w).Encode(s)
+	})
+	mux.HandleFunc("/churn", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		manifest := q.Get("manifest")
+		if manifest == "" {
+			manifest = *defaultManifest
+		}
+		opMu.Lock()
+		s, err := doChurn(client, pHttp, manifest, *shard,
+			intParam(q, "rate", 0), r.URL.Query().Get("churn"))
 		opMu.Unlock()
 		if err != nil {
 			http.Error(w, err.Error(), 500)

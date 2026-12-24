@@ -9,7 +9,9 @@ health assertions and clean teardown.
 import argparse
 import concurrent.futures
 import json
+import math
 import os
+import random
 import subprocess
 import sys
 import time
@@ -353,6 +355,251 @@ def cmd_fault(args, token):
     return res
 
 
+def node_instance_set(port, services, token):
+    """Exact (service, ip, port) identity set hosted on one node."""
+    out = set()
+
+    def one(svc):
+        return admin_get(port, "/v3/admin/ns/instance/list", token,
+                         {"serviceName": svc, "namespaceId": "public", "groupName": "DEFAULT_GROUP"},
+                         timeout=30)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+        for svc, hosts in zip(services, ex.map(one, services)):
+            assert isinstance(hosts, list), f"unexpected list response: {str(hosts)[:200]}"
+            for h in hosts:
+                out.add((svc, h["ip"], int(h["port"])))
+    return out
+
+
+def wait_for_exact(token, recs, expected, timeout=90):
+    """Poll all 3 nodes until every instance identity matches expected (no stale replicas)."""
+    services = sorted({r["service"] for r in recs})
+    deadline = time.time() + timeout
+    t0 = time.time()
+    while True:
+        res = {"per_node": {}}
+        ok = True
+        for port in NODES:
+            actual = node_instance_set(port, services, token)
+            missing = expected - actual
+            extra = actual - expected
+            res["per_node"][port] = {"total": len(actual), "missing": len(missing), "extra": len(extra)}
+            if missing or extra:
+                ok = False
+                res["sample_missing"] = [list(x) for x in list(missing)[:5]]
+                res["sample_extra"] = [list(x) for x in list(extra)[:5]]
+        res["ok"] = ok
+        res["converged_seconds"] = round(time.time() - t0, 1)
+        if ok or time.time() >= deadline:
+            return res
+        time.sleep(2.0)
+
+
+def generate_churn_events(recs, pct):
+    """Deterministic N3 event stream in global causal order.
+
+    Events are (worker, event_dict):
+      - dereg / reg: single-instance persistent instances via the shared admin
+        HTTP API (persistent polarity is never batch-registered)
+      - batch-replace: client-scoped batchRegisterInstance carrying this
+        worker's target subset of one ephemeral service. Both removals and
+        restorations of ephemeral instances go through batch replacement:
+        Java SDK 3.3.1 converts a single deregisterInstance on a
+        BatchInstanceRedoData service into batchDeregisterService([instance]),
+        which on upstream Nacos 3.3.1 removes the whole batch. Keeping
+        ephemeral churn in batch semantics preserves upstream parity.
+    The stream drains all pending registrations so the final active set equals
+    the full manifest on every node.
+    """
+    by_index = {r["index"]: r for r in recs}
+    eph_by_ws = {}
+    for r in recs:
+        if r["ephemeral"]:
+            eph_by_ws.setdefault((r["worker"], r["service"]), []).append(r["index"])
+    eph_keys = sorted(eph_by_ws)
+    active_list = sorted(by_index)
+    pos = {idx: i for i, idx in enumerate(active_list)}
+    persistent_list = [i for i in active_list if not by_index[i]["ephemeral"]]
+    p_pos = {idx: i for i, idx in enumerate(persistent_list)}
+    pending_persistent = []
+    pending_eph = []
+    events = []
+    rng = random.Random(20261224 + pct)
+    n_steps = max(20, int(len(recs) * pct / 100 * 0.75))
+
+    def remove_active(idx):
+        i = pos.pop(idx)
+        last = active_list.pop()
+        if i < len(active_list):
+            active_list[i] = last
+            pos[last] = i
+        if not by_index[idx]["ephemeral"]:
+            j = p_pos.pop(idx)
+            plast = persistent_list.pop()
+            if j < len(persistent_list):
+                persistent_list[j] = plast
+                p_pos[plast] = j
+
+    def add_active(idx):
+        pos[idx] = len(active_list)
+        active_list.append(idx)
+        if not by_index[idx]["ephemeral"]:
+            p_pos[idx] = len(persistent_list)
+            persistent_list.append(idx)
+
+    def emit(op, idx=None, indices=None):
+        rec = by_index[idx if idx is not None else indices[0]]
+        ev = {"op": op, "index": idx, "service": rec["service"], "group": rec["group"]}
+        if indices is not None:
+            ev["indices"] = indices
+        events.append((rec["worker"], ev))
+
+    def emit_batch_replace(key, target):
+        emit("batch-replace", indices=target)
+        for i in eph_by_ws[key]:
+            if i in pos:
+                remove_active(i)
+        for i in target:
+            add_active(i)
+
+    for _ in range(n_steps):
+        roll = rng.random()
+        if roll < 0.35:
+            # Persistent single-instance flips via /v3/admin/ns/instance.
+            if pending_persistent and rng.random() < 0.45:
+                idx = pending_persistent.pop(0)
+                emit("reg", idx=idx)
+                add_active(idx)
+            elif persistent_list:
+                idx = rng.choice(persistent_list)
+                emit("dereg", idx=idx)
+                remove_active(idx)
+                pending_persistent.append(idx)
+        else:
+            key = rng.choice(eph_keys)
+            pool = eph_by_ws[key]
+            cur = [i for i in pool if i in pos]
+            pool_set = set(pool)
+            recoverable = [i for i in pending_eph if i in pool_set]
+            target = list(cur)
+            if recoverable and rng.random() < 0.5:
+                target.append(recoverable[0])
+            elif len(target) > 1 and rng.random() < 0.5:
+                drop = rng.choice(target)
+                target.remove(drop)
+                pending_eph.append(drop)
+            if not target:
+                continue
+            emit_batch_replace(key, target)
+            target_set = set(target)
+            pending_eph[:] = [i for i in pending_eph if i not in target_set]
+
+    for idx in pending_persistent:
+        emit("reg", idx=idx)
+        add_active(idx)
+    by_key = {}
+    for idx in pending_eph:
+        r = by_index[idx]
+        by_key.setdefault((r["worker"], r["service"]), []).append(idx)
+    for key in sorted(by_key):
+        cur = [i for i in eph_by_ws[key] if i in pos]
+        emit_batch_replace(key, sorted(set(cur + by_key[key])))
+    assert len(pos) == len(recs), (len(pos), len(recs))
+    return events
+
+
+def restart_agent(args, w):
+    """Simulate a real client disconnect/reconnect for one worker."""
+    agent_cli = "nacos-scale-java-cli" if args.client == "java" else CLI
+    try:
+        agent_call(w, "shutdown", timeout=10)
+    except Exception:
+        pass
+    time.sleep(2.0)
+    name = f"scale-worker-{w + 1:02d}"
+    subprocess.run(
+        ["podman", "exec", "-d", name, agent_cli, "agent", "--shard", str(w), "--port", "19998"],
+        check=True, capture_output=True, text=True,
+    )
+    deadline = time.time() + 90
+    while time.time() < deadline:
+        try:
+            if http_request(f"http://127.0.0.1:{agent_port(w)}/healthz", timeout=2) == "ok":
+                return
+        except Exception:
+            pass
+        time.sleep(1.0)
+    raise RuntimeError(f"worker {w} agent did not restart")
+
+
+def cmd_churn(args, token):
+    """N3 dynamic churn: 1% -> 5% -> 10%/min with batch replacement + reconnect."""
+    recs = load_active_records(args)
+    manifest = active_manifest(args)
+    expected = {(r["service"], r["ip"], int(r["port"])) for r in recs}
+    out = {"client": args.client, "levels": []}
+
+    for level_idx, pct in enumerate((1, 5, 10)):
+        events = generate_churn_events(recs, pct)
+        paths = {w: os.path.join(DATA_DIR, f"churn-{pct}-w{w}.jsonl") for w in range(WORKERS)}
+        handles = {w: open(paths[w], "w") for w in range(WORKERS)}
+        for w, ev in events:
+            handles[w].write(json.dumps(ev, separators=(",", ":")) + "\n")
+        for h in handles.values():
+            h.close()
+        for path in paths.values():
+            sync_manifest_to_workers(path)
+
+        per_worker_rate = max(1, math.ceil(len(events) / WORKERS / 60))
+        t0 = time.time()
+
+        def one(w):
+            return agent_call(w, "churn", {
+                "manifest": "/data/" + os.path.basename(manifest),
+                "churn": "/data/" + os.path.basename(paths[w]),
+                "rate": str(per_worker_rate),
+            }, timeout=1800)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as ex:
+            results = list(ex.map(one, range(WORKERS)))
+        summary = {
+            "persistent_ok": sum(r["persistent_ok"] for r in results),
+            "persistent_err": sum(r["persistent_err"] for r in results),
+            "ephemeral_ok": sum(r["ephemeral_ok"] for r in results),
+            "ephemeral_err": sum(r["ephemeral_err"] for r in results),
+            "ephemeral_batches": sum(r["ephemeral_batches"] for r in results),
+            "churn_events": sum(r["churn_events"] for r in results),
+            "max_p99_ms": max(r["p99_ms"] for r in results),
+            "errors": [e for r in results for e in (r.get("errors") or [])][:10],
+            "elapsed_seconds": round(time.time() - t0, 1),
+            "per_worker_rate": per_worker_rate,
+            "planned_events": len(events),
+        }
+        assert summary["persistent_err"] == 0 and summary["ephemeral_err"] == 0, summary
+        assert summary["churn_events"] == len(events), summary
+        conv = wait_for_exact(token, recs, expected, timeout=args.wait)
+        assert conv["ok"], conv
+        summary["convergence"] = conv
+
+        w = (level_idx * 3) % WORKERS
+        restart_agent(args, w)
+        reg = agent_call(w, "register", {
+            "manifest": "/data/" + os.path.basename(manifest),
+            "concurrency": str(args.concurrency),
+            "rate": "0",
+        }, timeout=1800)
+        assert reg["persistent_err"] == 0 and reg["ephemeral_err"] == 0, reg
+        reconnect_conv = wait_for_exact(token, recs, expected, timeout=args.wait)
+        assert reconnect_conv["ok"], reconnect_conv
+        summary["reconnect"] = {"worker": w + 1, "convergence": reconnect_conv}
+        out["levels"].append(summary)
+        print(f"churn {pct}%: " + json.dumps(summary), flush=True)
+
+    print(json.dumps(out, indent=2))
+    return out
+
+
 def cmd_teardown(args, token):
     s = run_parallel_workers(args, "deregister", [])
     assert s["persistent_err"] == 0 and s["ephemeral_err"] == 0, s
@@ -371,7 +618,7 @@ def main():
     ap.add_argument("--offset", type=int, default=0, help="record offset for smoke runs")
     ap.add_argument("--rate", type=int, default=2000, help="aggregate ops/sec across 10 workers (0=unlimited)")
     ap.add_argument("--concurrency", type=int, default=64)
-    ap.add_argument("phase", choices=["preflight", "configure-clusters", "ramp", "verify", "fault", "teardown", "all"])
+    ap.add_argument("phase", choices=["preflight", "configure-clusters", "ramp", "verify", "fault", "churn", "teardown", "all"])
     ap.add_argument("--worker", type=int, default=0)
     ap.add_argument("--ports", default="20000-20004")
     ap.add_argument("--wait", type=int, default=90)
@@ -394,7 +641,7 @@ def main():
     else:
         {"preflight": lambda a, t: None, "configure-clusters": cmd_configure_clusters,
          "ramp": cmd_ramp, "verify": cmd_verify, "fault": cmd_fault,
-         "teardown": cmd_teardown}[phase](args, token)
+         "churn": cmd_churn, "teardown": cmd_teardown}[phase](args, token)
     print(f"phase {phase} DONE")
 
 

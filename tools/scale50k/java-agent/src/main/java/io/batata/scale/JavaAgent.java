@@ -18,6 +18,7 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
 import java.io.BufferedReader;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -25,6 +26,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -125,6 +127,7 @@ public final class JavaAgent {
         final AtomicLong ephemeralOk = new AtomicLong();
         final AtomicLong ephemeralErr = new AtomicLong();
         final AtomicLong ephemeralBatches = new AtomicLong();
+        final AtomicLong churnEvents = new AtomicLong();
         final List<String> errors = Collections.synchronizedList(new ArrayList<>());
         final Latency latency = new Latency();
 
@@ -181,6 +184,7 @@ public final class JavaAgent {
         server.createContext("/healthz", JavaAgent::handleHealthz);
         server.createContext("/register", JavaAgent::handleRegister);
         server.createContext("/deregister", JavaAgent::handleDeregister);
+        server.createContext("/churn", JavaAgent::handleChurn);
         server.createContext("/shutdown", JavaAgent::handleShutdown);
         server.start();
         System.out.printf(Locale.ROOT, "java agent ready: shard=%d ctl=0.0.0.0:%d%n", shard, port);
@@ -286,6 +290,27 @@ public final class JavaAgent {
         }
     }
 
+    private static void handleChurn(HttpExchange ex) throws IOException {
+        Map<String, String> q = query(ex);
+        String manifest = q.getOrDefault("manifest", defaultManifest);
+        if (manifest.isBlank()) {
+            manifest = defaultManifest;
+        }
+        String churn = q.get("churn");
+        if (churn == null || churn.isBlank()) {
+            writeJson(ex, 400, Map.of("error", "missing churn event file"));
+            return;
+        }
+        OP_LOCK.lock();
+        try {
+            writeJson(ex, 200, doChurn(manifest, intParam(q, "rate", 0), churn));
+        } catch (Exception e) {
+            writeJson(ex, 500, Map.of("error", String.valueOf(e)));
+        } finally {
+            OP_LOCK.unlock();
+        }
+    }
+
     private static List<Rec> loadManifest(String path, int shardId) throws IOException {
         List<Rec> out = new ArrayList<>();
         try (BufferedReader br = new BufferedReader(new InputStreamReader(
@@ -375,6 +400,7 @@ public final class JavaAgent {
         out.put("ephemeral_ok", s.ephemeralOk.get());
         out.put("ephemeral_err", s.ephemeralErr.get());
         out.put("ephemeral_batches", s.ephemeralBatches.get());
+        out.put("churn_events", s.churnEvents.get());
         out.put("elapsed_ms", elapsedMs);
         out.put("p50_ms", p[0]);
         out.put("p95_ms", p[1]);
@@ -469,6 +495,106 @@ public final class JavaAgent {
                     rec.ephemeral ? s.ephemeralErr::incrementAndGet : s.persistentErr::incrementAndGet));
             }
         });
+        return summary(s, System.currentTimeMillis() - start);
+    }
+
+    /** One deterministic event from the external controller's N3 churn stream. */
+    public static final class ChurnEvent {
+        public String op;
+        public int index;
+        public String service;
+        public String group;
+        public List<Integer> indices;
+    }
+
+    private static void registerRecord(Rec r) throws Exception {
+        naming.registerInstance(r.service, r.group, toInstance(r));
+    }
+
+    private static void deregisterRecord(Rec r) throws Exception {
+        naming.deregisterInstance(r.service, r.group, toInstance(r));
+    }
+
+    // Executes a per-worker event stream in order so overlapping batch
+    // replacements and single-instance flips stay consistent with the
+    // controller's expected-instance model.
+    private static Map<String, Object> doChurn(String manifest, int rate, String churnPath) throws Exception {
+        Map<Integer, Rec> byIndex = new HashMap<>();
+        for (Rec r : loadManifest(manifest, shard)) {
+            byIndex.put(r.index, r);
+        }
+        Stats s = new Stats();
+        Pacer pacer = new Pacer(rate);
+        long start = System.currentTimeMillis();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(
+                new FileInputStream(churnPath), StandardCharsets.UTF_8), 65536)) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                line = line.trim();
+                if (line.isEmpty()) {
+                    continue;
+                }
+                ChurnEvent ev = MAPPER.readValue(line, ChurnEvent.class);
+                s.churnEvents.incrementAndGet();
+                pacer.waitTurn();
+                long t0 = System.nanoTime();
+                int[] count = new int[]{1};
+                boolean[] ephemeral = new boolean[]{true};
+                try {
+                    retry(8, () -> {
+                        switch (ev.op) {
+                            case "reg", "dereg" -> {
+                                Rec r = byIndex.get(ev.index);
+                                if (r == null) {
+                                    throw new IllegalStateException(ev.op + " index " + ev.index + " not in shard " + shard);
+                                }
+                                ephemeral[0] = r.ephemeral;
+                                count[0] = 1;
+                                if ("reg".equals(ev.op)) {
+                                    registerRecord(r);
+                                } else {
+                                    deregisterRecord(r);
+                                }
+                            }
+                            case "batch-replace" -> {
+                                ephemeral[0] = true;
+                                if (ev.indices == null || ev.indices.isEmpty()) {
+                                    throw new IllegalStateException("batch-replace has empty target set");
+                                }
+                                List<Instance> items = new ArrayList<>(ev.indices.size());
+                                for (int idx : ev.indices) {
+                                    Rec r = byIndex.get(idx);
+                                    if (r == null) {
+                                        throw new IllegalStateException("batch-replace index " + idx + " not in shard " + shard);
+                                    }
+                                    items.add(toInstance(r));
+                                }
+                                count[0] = items.size();
+                                naming.batchRegisterInstance(ev.service,
+                                    ev.group == null || ev.group.isBlank() ? "DEFAULT_GROUP" : ev.group, items);
+                            }
+                            default -> throw new IllegalArgumentException("unknown churn op: " + ev.op);
+                        }
+                    });
+                    if (ephemeral[0]) {
+                        s.ephemeralOk.addAndGet(count[0]);
+                        if ("batch-replace".equals(ev.op)) {
+                            s.ephemeralBatches.incrementAndGet();
+                        }
+                    } else {
+                        s.persistentOk.addAndGet(count[0]);
+                    }
+                } catch (Exception e) {
+                    s.error(e.toString());
+                    if (ephemeral[0]) {
+                        s.ephemeralErr.addAndGet(count[0]);
+                    } else {
+                        s.persistentErr.addAndGet(count[0]);
+                    }
+                }
+                s.latency.add(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0));
+            }
+        }
         return summary(s, System.currentTimeMillis() - start);
     }
 

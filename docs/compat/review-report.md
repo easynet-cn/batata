@@ -4035,3 +4035,35 @@ code change was needed):
 - Upstream `JAVA_OPT_EXT` is appended after `-jar`, so custom node main/console
   ports must be passed as Spring args (`--nacos.server.main.port=8858`), not
   `-D` system properties; upstream derives gRPC/raft ports by ±1000 offsets.
+
+### 44.4 N3 dynamic-churn finding: batch-deregister semantics (2026-12-24)
+
+Ran a deterministic 1%→5%→10% churn stream (`controller.py churn`, Java SDK 3.3.1,
+50K manifest, 3-node cluster) against both targets. The first stream mixed
+single-instance `deregisterInstance` with `batchRegisterInstance` on ephemeral
+services. On batata it converged with 0 missing / 0 extra on all 3 nodes; on
+upstream Nacos 3.3.1 it left **1,323 ephemeral instances missing** on all 3
+nodes (48,677/50,000, `converged_seconds=91.9`, `extra=0`, `persistent missing=0`).
+
+Root cause, confirmed from Java SDK 3.3.1 bytecode
+(`NamingGrpcClientProxy#deregisterServiceForEphemeral` in `nacos-client-3.3.1.jar`):
+once the redo data for a service is `BatchInstanceRedoData`, a single-instance
+`deregisterInstance` is rewritten into `batchDeregisterService([instance])`, whose
+server-side handler clears **the entire client-scoped batch** for that service
+(10 instances per `(worker, service)` in this manifest); the subsequent single
+`registerInstance` restores only 1. Batata's `BatchInstanceRequestHandler`
+(`crates/batata-naming/src/handler/naming_handler.rs:536`) routes both
+`DE_REGISTER_INSTANCE` and `BATCH_DE_REGISTER_INSTANCE` through
+`batch_deregister_instances` (`service/instance.rs`), which deletes only the
+listed instances, so the other 9 survive.
+
+**Status: documented behavioral difference, no batata code change.** The shared
+N3 harness (`generate_churn_events`) was aligned to the upstream-safe pattern:
+persistent instances use single `dereg`/`reg` (shared `/v3/admin/ns/instance`),
+while all ephemeral lifecycle changes go through `batch-replace`
+(`batchRegisterInstance` with that worker's target subset). With the aligned
+stream both upstream 3.3.1 and batata converge to 50,000/50,000 with
+`missing=0 / extra=0` at every tier and after every worker reconnect. Whether to
+later align batata's `BATCH_DE_REGISTER_INSTANCE` to upstream's client-scoped
+batch-clear semantics is a separate compatibility decision; changing it would
+break callers that rely on selective batch deregistration.
