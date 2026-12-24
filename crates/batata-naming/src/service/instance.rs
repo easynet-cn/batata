@@ -672,6 +672,59 @@ impl NamingService {
         true
     }
 
+    /// Client-scoped batch registration, matching upstream Nacos 3.x
+    /// `EphemeralClientOperationServiceImpl#batchRegisterInstance`.
+    ///
+    /// Upstream publishes a `BatchInstancePublishInfo` into
+    /// `client.publishers[service]` (`AbstractClient.addServiceInstance`), so a
+    /// batch replaces only what **this connection** previously published for
+    /// the service. Other connections' instances and Distro replicas are
+    /// untouched. The legacy [`Self::batch_register_instances`] reconciles the
+    /// whole service and is retained for non-connection callers/tests only.
+    pub fn batch_register_instances_for_connection(
+        &self,
+        namespace: &str,
+        group_name: &str,
+        service_name: &str,
+        instances: Vec<Instance>,
+        connection_id: &str,
+    ) -> bool {
+        let service_key = build_service_key(namespace, group_name, service_name);
+        let old_keys = self.take_connection_service_instance_keys(connection_id, &service_key);
+
+        let empty = {
+            let entry = self.services.entry(service_key.clone()).or_default();
+            for key in &old_keys {
+                entry.remove(key.as_ref());
+            }
+            for mut instance in instances {
+                instance.weight = batata_api::naming::model::clamp_weight(instance.weight);
+                if instance.cluster_name.is_empty() {
+                    instance.cluster_name = "DEFAULT".to_string();
+                }
+                instance.service_name = service_name.to_string();
+                let instance_key = build_instance_key(&instance);
+                entry.insert(instance_key, Arc::new(instance));
+            }
+            entry.is_empty()
+        };
+
+        if !self.service_metadata.contains_key(&service_key) {
+            let mut metadata = super::ServiceMetadata::default();
+            metadata.ephemeral = self
+                .service_ephemeral
+                .get(&service_key)
+                .map(|flag| *flag)
+                .unwrap_or(true);
+            self.service_metadata.insert(service_key.clone(), metadata);
+        }
+        self.index_service_name(&service_key);
+        self.increment_service_revision(&service_key);
+        self.increment_distro_version(&service_key);
+        self.update_empty_state(&service_key, empty);
+        true
+    }
+
     /// Replace all ephemeral instances for a service with the provided list.
     ///
     /// This is used by the Distro protocol to reconcile ephemeral instance state

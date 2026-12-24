@@ -1,0 +1,23 @@
+# 50K scale worker image — Go CLI + TCP/HTTP probe echo listener.
+#
+# Compile the static linux/arm64 binary first (from this directory):
+#   GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/nacos-scale-cli ./cmd/nacos-scale-cli
+# Then build the image:
+#   podman build -f Containerfile -t batata-scale50k-cli:local .
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY bin/nacos-scale-cli /usr/local/bin/nacos-scale-cli
+
+ENV NACOS_SERVER=batata-node1:8848 \
+    NACOS_USERNAME=nacos \
+    NACOS_PASSWORD=nacos \
+    NACOS_NAMESPACE=public \
+    SCALE_STATE_DIR=/tmp/scale-state
+
+WORKDIR /data
+EXPOSE 19999 20000-20099
+ENTRYPOINT ["/usr/local/bin/nacos-scale-cli"]

@@ -141,6 +141,37 @@ impl NamingService {
         }
     }
 
+    /// Take (remove and return) every instance key that `connection_id`
+    /// previously published for `service_key`.
+    ///
+    /// Upstream `EphemeralClientOperationServiceImpl#batchRegisterInstance`
+    /// replaces only `client.publishers[service]` (via `AbstractClient`),
+    /// never other clients' publications or Distro replicas. This helper gives
+    /// batata's flat `services` map the same client-scoped replacement scope.
+    pub fn take_connection_service_instance_keys(
+        &self,
+        connection_id: &str,
+        service_key: &str,
+    ) -> Vec<Box<str>> {
+        let Some(mut instances) = self.connection_instances.get_mut(connection_id) else {
+            return Vec::new();
+        };
+        let matched: Vec<Box<str>> = instances
+            .iter()
+            .filter(|key| split_connection_instance_key(key).0 == service_key)
+            .map(|key| key.clone())
+            .collect();
+        for key in &matched {
+            instances.remove(key);
+        }
+        // Return bare instance keys (ip#port#cluster), not the composite
+        // connection-instance keys, so callers can index `services[service_key]`.
+        matched
+            .into_iter()
+            .map(|key| split_connection_instance_key(&key).1.into())
+            .collect()
+    }
+
     /// Deregister all instances associated with a connection.
     /// Called when a gRPC connection disconnects to clean up orphan ephemeral instances.
     /// Returns the set of affected service keys (for subscriber notification).
@@ -292,6 +323,93 @@ mod tests {
             tracked
                 .value()
                 .contains(connection_instance_key("public@@G@@api", "10.0.0.1:8080").as_ref())
+        );
+    }
+
+    #[test]
+    fn batch_register_for_connection_preserves_other_clients_and_replicas() {
+        use crate::Instance;
+        use crate::service::{build_instance_key, build_service_key};
+
+        let svc = NamingService::new();
+        let ns = "public";
+        let group = "DEFAULT_GROUP";
+        let name = "web";
+        let service_key = build_service_key(ns, group, name);
+        let mk = |ip: &str, port: i32| Instance {
+            instance_id: format!("{}#{}#DEFAULT#{}", ip, port, name),
+            ip: ip.to_string(),
+            port,
+            weight: 1.0,
+            healthy: true,
+            enabled: true,
+            ephemeral: true,
+            cluster_name: "DEFAULT".to_string(),
+            service_name: name.to_string(),
+            metadata: std::collections::HashMap::new(),
+        };
+
+        // Connection A publishes [10.0.0.1, 10.0.0.2].
+        let a1 = mk("10.0.0.1", 8080);
+        let a2 = mk("10.0.0.2", 8080);
+        assert!(svc.batch_register_instances_for_connection(
+            ns,
+            group,
+            name,
+            vec![a1.clone(), a2],
+            "conn-a"
+        ));
+        svc.add_connection_instance("conn-a", &service_key, &build_instance_key(&a1));
+        svc.add_connection_instance(
+            "conn-a",
+            &service_key,
+            &build_instance_key(&mk("10.0.0.2", 8080)),
+        );
+
+        // Connection B publishes [10.0.0.3].
+        let b1 = mk("10.0.0.3", 8080);
+        assert!(svc.batch_register_instances_for_connection(
+            ns,
+            group,
+            name,
+            vec![b1.clone()],
+            "conn-b"
+        ));
+        svc.add_connection_instance("conn-b", &service_key, &build_instance_key(&b1));
+
+        // A Distro replica from a peer also lives in the same service.
+        let mut remote = mk("10.0.0.4", 8080);
+        remote.metadata.insert(
+            super::super::instance::DISTRO_REMOTE_MARKER.to_string(),
+            "true".to_string(),
+        );
+        svc.merge_remote_instances(ns, group, name, vec![remote.clone()], "10.0.0.9:8848");
+
+        assert_eq!(svc.get_instance_count(ns, group, name), 4);
+
+        // Connection A re-publishes only [10.0.0.5]: upstream replaces only
+        // conn-a's publication, so B and the Distro replica must survive.
+        let a3 = mk("10.0.0.5", 8080);
+        assert!(svc.batch_register_instances_for_connection(
+            ns,
+            group,
+            name,
+            vec![a3.clone()],
+            "conn-a"
+        ));
+        svc.add_connection_instance("conn-a", &service_key, &build_instance_key(&a3));
+
+        let endpoints: std::collections::HashSet<String> = svc
+            .get_instances_snapshot_raw(ns, group, name, "", false)
+            .iter()
+            .map(|i| format!("{}:{}", i.ip, i.port))
+            .collect();
+        assert_eq!(
+            endpoints,
+            ["10.0.0.3:8080", "10.0.0.4:8080", "10.0.0.5:8080"]
+                .into_iter()
+                .map(String::from)
+                .collect()
         );
     }
 }

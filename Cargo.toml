@@ -118,7 +118,7 @@ reqwest = { version = "0.13", features = ["json", "stream", "query", "form"] }
 
 # Utils
 time = { version = "0.3", features = ["std", "formatting", "parsing", "serde-human-readable", "serde-well-known"] }
-uuid = { version = "1.29", features = ["v4"] }
+uuid = { version = "1.30", features = ["v4"] }
 regex = "1.13"
 base64 = "0.23"
 md-5 = "0.11"

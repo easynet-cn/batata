@@ -123,6 +123,7 @@ impl HealthCheckManager {
             naming_service.clone(),
             config.clone(),
         ));
+        reactor.set_raft_node(raft_node.clone());
         let core_handler = Arc::new(result_handler::CoreResultHandler::new(
             naming_service.clone(),
         ));

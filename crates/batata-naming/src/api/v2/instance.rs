@@ -150,8 +150,13 @@ pub async fn register_instance(
         metadata,
     };
 
-    // Record heartbeat for health check tracking
-    if let Some(ref hc_service) = data.health_check_manager {
+    // Only ephemeral instances are governed by client heartbeats
+    // (upstream `IpPortBasedClient.init()` -> `ClientBeatCheckTaskV2`).
+    // Persistent instances use active `HealthCheckTaskV2` probes, so tracking
+    // their heartbeat here would wrongly expire them after 15s.
+    if instance.ephemeral
+        && let Some(ref hc_service) = data.health_check_manager
+    {
         hc_service.record_heartbeat(
             namespace_id,
             group_name,

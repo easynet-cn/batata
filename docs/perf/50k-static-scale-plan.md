@@ -1,0 +1,323 @@
+# 50K static scale test plan — batata 3-node cluster (Nacos Go SDK CLI)
+
+Status: **Phase-1 PASS + upstream A/B parity PASS** (`tools/scale50k/`,
+3-node cluster + 10 Go SDK workers, default auth, no proxy); full regression gate
+**PASS** (`reports/regression/20261224-115649/report.md`, 4,796 unit tests,
+matrix 6/6, blockers=0) with the client-scoped batch registration fix.
+Baseline commit: `17b0b003` (full gate `20261224-055006` PASS, persistent active-check
+parity verified against Nacos 3.3.1 in `docs/compat/review-report.md` §44).
+Execution uncovered and fixed one further defect: the production health-check
+reactor constructed `HealthCheckTask` with `raft_node = None`, so persistent
+health transitions only mutated the local node instead of replicating via
+`RaftRequest::PersistentInstanceUpdate`, plus a heartbeat-TTL polarity bug that
+expired persistent instances (see `docs/compat/review-report.md` §44.1).
+
+## 1. Goals and fixed constraints
+
+- **Scale**: 50,000 registered instances, static load (no churn during measurement).
+- **Health checks**: both TCP and HTTP active probes, exercised against upstream-compatible
+  persistent instances (`ephemeral=false`); ephemeral instances (`ephemeral=true`) are
+  heartbeat-governed only, matching `IpPortBasedClient.init()` / `ClientBeatCheckTaskV2`.
+- **Auth**: default auth left on (`batata.core.auth.enabled=true`, `admin=true`,
+  `console=true`; `nacos/nacos`), no auth bypass flags.
+- **Deployment**: 3-node batata cluster (`-m cluster`, embedded RocksDB, merged mode),
+  using the image built from the root `Containerfile` at `17b0b003`.
+- **Client**: image based on official `github.com/nacos-group/nacos-sdk-go/v2 v2.3.6`
+  (same version as `sdk-tests/nacos-go-tests/go.mod`), exposing a command-line
+  register/deregister interface.
+- **Control model**: deterministic manifest + **external controller** drives the worker
+  containers; containers themselves never decide when to register/deregister/flip health.
+- **Compatibility anchor**: every health-state assertion is checked against Nacos 3.3.1
+  semantics; Phase 3 repeats the identical manifest against upstream Nacos 3.3.1
+  (3-node + MySQL) with no proxy in between.
+
+## 2. Explicit assumptions (to confirm before execution)
+
+| Parameter | Assumption | Rationale |
+|---|---|---|
+| Service × instance split | **500 services × 100 instances = 50,000** | Keeps `GetService` responses bounded (100 hosts/service), realistic registry shape |
+| Worker containers | **10** (`scale-worker-01..10`), 5,000 instances each | 10 independent gRPC client pools; avoids single-client socket/FD bottleneck |
+| Podman network | `scale-net` (`10.90.0.0/24`), worker IPs `10.90.0.11..20` | Stable IPs for deterministic instance identity and distro hashing |
+| Probe ports | `20000..20099` (100 ports/worker = 1,000 distinct `ip:port`) | Shared across services (upstream-authentic `IpPortBasedClient` model) |
+| Service polarity | **150 persistent services** (75 TCP + 75 HTTP) × 100 = 15,000; **350 ephemeral services** × 100 = 35,000 | Upstream `EphemeralClientOperationServiceImpl#batchRegisterInstance` and batata `naming_handler.rs:515` both forbid mixing persistent and ephemeral instances in one service |
+| TCP / HTTP split | 50/50 by persistent service: `svc-0000..0074` TCP, `svc-0075..0149` HTTP | Exercises both processors at equal scale |
+| Namespace / group | `public` / `DEFAULT_GROUP` | Default auth `nacos/nacos` has full permissions |
+
+## 3. Critical capacity finding (read before choosing the phase split)
+
+`crates/batata-naming/src/healthcheck/reactor.rs:44` sets
+`MAX_CHECK_TASKS = 16384` per node. The comment explicitly targets "16K persistent
+instances alongside the 50K ephemeral scale target".
+
+`ActiveCheckScheduler::reconcile_once()` (`active_scheduler.rs:104-160`) submits one
+`Schedule` for **every** persistent enabled instance on **every** node (Raft replicates
+the naming state), and `schedule_task_loop()` (`reactor.rs:377-385`) checks
+`interceptor_chain.should_execute(task.responsible_id())` **after** spawning a sleeping
+tokio task. Therefore every node consumes one reactor handle per persistent instance
+cluster-wide; beyond 16,384 persistent instances, schedules are dropped with
+`"Health check task cap (16384) reached, dropping Schedule(...)"` and those instances
+are never actively probed.
+
+Upstream Nacos 3.3.1 has no such cap: `IpPortBasedClient.init()` creates one
+`HealthCheckTaskV2` per persistent `ip:port` client on each node, gated inside
+`HealthCheckTaskV2.doHealthCheck()` by `distroMapper.responsible(...)`.
+
+**Consequence for 50K**:
+- **Phase 1 (no code change, upstream-authentic)**: 50K total = **15,000 persistent
+  active-probed** (7,500 TCP + 7,500 HTTP, leaving 1,384 handle headroom for registry
+  checks) + **35,000 ephemeral heartbeat instances**. Ephemeral heartbeat checking uses
+  two global scan loops (`heartbeat.rs::UnhealthyInstanceChecker` /
+  `ExpiredInstanceChecker`), not per-instance reactor tasks, so 35K ephemeral does not
+  consume `MAX_CHECK_TASKS`.
+- **Phase 2 (full 50K persistent active probes)**: requires a Phase 0 code change —
+  push the `HealthCheckInterceptorChain` responsibility gate into
+  `ActiveCheckScheduler` before `schedule_check_async`, and raise `MAX_CHECK_TASKS`
+  from 16384 to 65536. With responsible-only submission each node holds ~16,667
+  active handles (3x fewer idle tasks than upstream's 50K/node), while
+  `RaftRequest::PersistentInstanceUpdate` still replicates every health transition to
+  all 3 nodes. Reconcile every 2s picks up membership/responsibility changes within 2s.
+
+## 4. Deterministic inventory and instance identity
+
+Manifest is generated once by the external controller (`generate_manifest.py`) as
+`instances.jsonl`, one line per instance:
+
+```
+service = "svc-{i // 100:04d}"                 # svc-0000 .. svc-0499
+instance_index = i % 100                       # 0 .. 99
+worker = instance_index % 10                   # scale-worker-{worker+1:02d}
+port = 20000 + instance_index // 10            # 20000 .. 20009 on that worker
+cluster = "TCP-CLUSTER" if service_idx < 250 else "HTTP-CLUSTER"
+ephemeral = (i >= persistent_count)            # phase-dependent
+ip = 172.18.0.(11 + worker)
+```
+
+- Each service has 100 **distinct** `ip:port` pairs: 10 workers × 10 ports.
+- Each `(workerIP, port)` pair is shared by 50 services → 1,000 distinct
+  `ip:port` values → Distro responsibility (`ip:port`) distributes ~333 keys
+  (~16,650 instances) per node, balanced within ±10%.
+- Upstream `IpPortBasedClient` also keys by `ip:port` and iterates all published
+  services of that client in one `HealthCheckTaskV2.doHealthCheck()` loop, issuing one
+  processor check per service with that service's `ClusterMetadata`. Batata creates one
+  task per `(ns, group, service, ip, port, cluster)` (`task.rs`, §44 item 7), so both
+  systems issue one probe per instance per tick; the only difference is that batata's
+  EMA interval is per-task rather than shared per `ip:port`.
+
+## 5. Topology
+
+```
+                  external controller (host / control container)
+                  manifest + phase timers + metrics + assertions
+                       | podman exec / HTTP control
+   +-------------------+-------------------+-------------------+
+   | scale-worker-01..10 (Go CLI image)                        |
+   |  - nacos-scale-cli register/deregister/beat (v2.3.6 SDK)  |
+   |  - probe-echo listener on 20000..20099 (200 / 503)        |
+   +-------------------+-------------------+-------------------+
+                       | gRPC +1000 (9848/9858/9868) + HTTP 8848
+   +-------------------+-------------------+-------------------+
+   | batata-node1:8848 | batata-node2:8858 | batata-node3:8868 |
+   |  Raft / embedded RocksDB / default auth nacos:nacos       |
+   +-----------------------------------------------------------+
+```
+
+- Cluster startup derived from `deploy/compose/podman-compose.yml --profile cluster`
+  (`--batata.member.list=batata-node1:8848?node_id=1,batata-node2:8858?node_id=2,batata-node3:8868?node_id=3`),
+   with Nacos-only plugins enabled (Apollo/Consul/MCP off to reduce noise) and **auth
+   defaults untouched**. The compose cluster profile does not seed the initial admin
+   user, so run `bash scripts/init-admin.sh nacos nacos http://127.0.0.1:8848` once
+   after node1 is live (idempotent; 409 if already created). Admin calls then obtain
+   a token from `POST /nacos/v1/auth/users/login` and pass `accessToken`.
+- Cluster checker setup (before registration, via `/nacos/v3/admin/ns/cluster` upstream
+  wire shape verified in §44):
+  - TCP services: `healthChecker={"type":"TCP"}`, `useInstancePort4Check=true`
+  - HTTP services: `healthChecker={"type":"HTTP","path":"/health","expectedResponseCode":200}`,
+    `useInstancePort4Check=true`
+  - `checkTimes=3`, `TcpHealthParams.min=1000`, `HttpHealthParams.min=500`, factor
+    0.75 / 0.85, initial nested-random delay (mean ~3250ms).
+- Probe echo listener in each worker binds `0.0.0.0:20000..20099`, replies HTTP 200 on
+  `/health`, HTTP 503 on `/sick`, and accepts raw TCP connect. Both TCP and HTTP probes
+  therefore hit an in-network target that the controller can flip per `(worker, port)`.
+
+## 6. Go CLI image (`batata-scale50k-cli`)
+
+Build context: `tools/scale50k/` (new, outside `scripts/`, never edited during `--full`).
+Base: `golang:1.23-bookworm` (matching `sdk-tests/nacos-go-tests/Containerfile`),
+`go.mod` requiring `nacos-sdk-go/v2 v2.3.6`, compiled to `/app/nacos-scale-cli`.
+
+SDK client config per worker (mirroring `sdk-tests/nacos-go-tests/helpers_test.go`):
+```go
+constant.ClientConfig{
+    TimeoutMs:           10000,
+    NamespaceId:         "public",
+    Username:            "nacos",
+    Password:            "nacos",
+    NotLoadCacheAtStart: true,
+    DisableUseSnapShot:  true,
+    CacheDir:            "/tmp/scale-cache",
+    LogDir:              "/tmp/scale-log",
+    LogLevel:            "error",
+}
+constant.ServerConfig{{IpAddr: "batata-node1", Port: 8848, GrpcPort: 9848,
+                       Scheme: "http", ContextPath: "/nacos"}}
+```
+One `INamingClient` per worker (gRPC connection multiplexing), bounded worker goroutine
+pool for registration (`--concurrency`, default 64), retry on transient gRPC errors
+with exponential backoff, per-call latency histogram.
+
+Subcommands:
+| Command | Purpose |
+|---|---|
+| `probe-echo --ports 20000-20099 --state healthy` | 100-port TCP+HTTP listener, `/health`→200, `/sick`→503 |
+| `register --manifest /data/manifest.jsonl --shard <id> --concurrency 64 --rate <n>` | Persistent instances via `POST /nacos/v2/ns/instance` (`ephemeral=false`, `accessToken` in query); ephemeral instances via Go SDK `BatchRegisterInstance` (100/batch). `nacos-sdk-go v2.3.6` sends `ephemeral=false` over legacy `/v1/ns/instance`, which Nacos 3.x and batata no longer serve; `/v2/ns/instance` is supported by both, keeping A/B parity |
+| `deregister --manifest ... --shard <id>` | `DeregisterInstance` (or batched ephemeral deregister) for the same inventory |
+| `stop-beats` / `restart-beats` | `INamingClient` has no public `SendHeartBeat`; its internal `BeatReactor` automatically beats ephemeral registrations. Stopping beats = closing/recreating that worker's naming client, driven by the controller for TTL verification |
+| `sick --ports 20000-20009` / `heal --ports ...` | Flip echo listener response for fault injection |
+| `stats` | JSON: registered/deregistered counts, error counts, latency p50/p95/p99 |
+
+Using `BatchRegisterInstance` for the 35K ephemeral instances reduces those registrations
+to ~350 gRPC calls; the 15K persistent instances still require individual
+`RegisterInstance` calls (matching upstream `InstanceRequestHandler`).
+
+## 7. External controller (why, and what it does)
+
+Node operations are controlled **outside** the client containers (as agreed):
+
+- **Single source of truth**: controller generates the deterministic manifest, assigns
+  shards to workers, tracks expected state (registered / deregistered / sick / healthy).
+- **Deterministic phase synchronization**: no worker decides timing on its own; the
+  controller issues `podman exec` commands (or HTTP POST to a tiny control port on each
+  worker) and waits for all 10 workers to acknowledge a phase barrier before proceeding.
+  This prevents thundering herds and makes batata-vs-upstream A/B reproducible.
+- **Fault injection**: controller alone flips `sick`/`heal` on a chosen `(worker, port)`
+  and measures the resulting health transition on all 3 nodes.
+- **Clean teardown / crash recovery**: controller deregisters the exact manifest even if
+  a worker process was killed, then stops echo listeners and verifies zero residue.
+- **Reusable A/B harness**: same manifest + controller can target upstream Nacos 3.3.1
+  by swapping only the server endpoints/credentials, with no proxy layer.
+
+Controller phases:
+1. `preflight`: clean ports, 3-node liveness + Raft leader known to every node, auth
+   login, workers + echo listeners healthy.
+2. `configure-clusters`: set TCP/HTTP `ClusterMetadata` for all 500 services (batched,
+   using upstream wire shape and `accessToken`).
+3. `ramp`: 1K → 5K → 10K → 50K (Phase 1: 15K persistent + 35K ephemeral), paced at
+   200–500 reg/s aggregate initially, raising to ~2K/s only once Raft write latency is
+   stable (`client_write_timeout` anomaly must stay 0; `R=5000`, `C=7s`,
+   `client_write=14s`).
+4. `steady`: hold 5 min; sample CPU/RSS, Raft log growth, registration/query latency,
+   probe rate, and verify all 50K instances visible on all 3 nodes.
+5. `fault`: flip `/health`→`/sick` (HTTP) and kill TCP accept on selected worker ports;
+   assert upstream-aligned flip timings and cross-node health consistency; heal and
+   assert recovery.
+6. `teardown`: deregister all 50K via controller, verify 0 instances on all nodes, stop
+   workers and echo listeners.
+
+## 8. Acceptance criteria / measurements
+
+| Check | Threshold |
+|---|---|
+| Registration completeness | 50,000 / 50,000 visible on **each** of the 3 nodes; 0 missing, 0 duplicate |
+| Persistent health state | All persistent `healthy=true` at steady; selected target flips `healthy=false` on all 3 nodes via `PersistentInstanceUpdate` |
+| HTTP fail/recover parity | 503 → unhealthy within 3 consecutive failures (EMA min 500ms; fresh-task band ~6–16s as measured in §44), 200 → healthy after 3 consecutive successes |
+| TCP immediate-fail parity | Connection refused → unhealthy on first probe; timeout → 3 consecutive failures; min interval 1000ms |
+| Ephemeral TTL parity | Ephemeral instances with active checker remain healthy under heartbeats; stop heartbeats → unhealthy/delete by v3 admin heartbeat TTL |
+| Distro balance | Per-node responsible tasks within ±10% of 1/3; **zero** `"Health check task cap reached"` log lines |
+| Raft health | 0 anomalies (steady_state_election, apply_wait_timeout, client_write_timeout, leaderless_give_up), telemetry active — same blocker categories as `regression.sh --full` |
+| Resource envelope | Record per-node peak RSS/CPU, Raft log + RocksDB disk, p99 register/deregister latency, total probes/s; no OOM or listener exhaustion |
+| Cleanup | 0 instances remaining on all nodes; no leftover worker/echo processes or podman port forwards |
+
+Steady-state probe-rate estimate (upstream defaults): HTTP min 500ms, TCP min 1000ms.
+For 7,500 HTTP + 7,500 TCP persistent (Phase 1) ≈ **22,500 probes/s** cluster-wide;
+for 25K + 25K (Phase 2) ≈ **75,000 probes/s**. All probes are loopback/podman-network
+connections to the worker echo listeners, so CPU and ephemeral port availability on the
+host are the binding constraints — not the registry write path.
+
+## 9. Phased execution order
+
+- **Phase 0 (only if Phase 2 / 50K persistent is chosen)**: move the
+  `HealthCheckInterceptorChain` responsibility gate ahead of task spawn in
+  `ActiveCheckScheduler`, raise `MAX_CHECK_TASKS` to 65536, add unit tests + mutant
+  check, re-verify small-scale upstream parity, commit.
+- **Phase 1 (harness + smoke)**: create `tools/scale50k/` (Go CLI `Containerfile`,
+  `main.go`, `go.mod`, `generate_manifest.py`, `controller.py`), build image, smoke
+  100 instances on the 3-node cluster.
+- **Phase 2 (50K static Phase-1 split)**: 15K persistent (TCP+HTTP) + 35K ephemeral;
+  ramp, steady measurement, fault injection, teardown.
+- **Phase 3 (optional 50K persistent full stress + upstream A/B)**: after Phase 0,
+  run all 50K with active probes, then repeat the identical manifest against
+  `docker.io/nacos/nacos-server:v3.3.1` 3-node + MySQL and compare health transition
+  semantics and latency distributions (no proxy).
+
+## 10. Confirmed decisions and podman implementation notes
+
+1. Split: **Phase-1 (15K persistent + 35K ephemeral)**; Phase-2 (50K persistent,
+   needs Phase 0 cap fix) remains optional follow-up.
+2. Worker container count: **10** (`scale-worker-01..10`), 100 probe ports each.
+3. Harness location: `tools/scale50k/` in the repository (not `/tmp`).
+4. macOS podman runs in a VM: a host `/tmp/...` bind mount is **not** the VM's
+   `/tmp`, so workers mount the shared named volume `scale50k-data:/data` and
+   `controller.py` copies the active manifest into it via `podman cp`.
+5. On the local podman bridge the first gRPC `ServerCheckRequest` takes ~4s;
+   the Go SDK's default 3s initial gRPC timeout aborts startup, so workers set
+   `nacos.remote.client.grpc.timeout=15000` (SDK-native env var, no batata change).
+6. Ephemeral instances are tied to the owning gRPC connection (upstream Nacos
+   removes them on disconnect). A one-shot CLI therefore cannot represent a
+   steady-state mixed deployment: each worker runs a long-lived
+   `nacos-scale-cli agent` holding one `INamingClient`, and the external
+   controller drives `/register` and `/deregister` over a host-published control
+   port (`127.0.0.1:19998..20007 -> 19998`).
+7. `BatchInstanceRequest` must replace only the calling connection's prior
+   publication for the service (see `docs/compat/review-report.md` §44.2), not
+   clear the whole service; otherwise concurrent workers and Distro replicas
+   erase each other.
+8. `controller.py` polls Distro convergence after ramp and after teardown
+   because syncs are delayed by `sync_delay` plus the verify cycle.
+9. For strict upstream A/B parity the shared harness uses only APIs served by
+   both targets: `POST/DELETE /nacos/v3/admin/ns/instance` for persistent
+   registration (upstream 3.3.1 returns 404 for `/v2/ns/instance`), and
+   `PUT /nacos/v3/admin/ns/cluster` with the required `checkPort` field.
+   Upstream 3.3.1 requires the owning service to exist before cluster metadata
+   can be updated, so `all` runs `ramp` before `configure-clusters` on both
+   targets; default TCP checks govern the persistent instances until the TCP/HTTP
+   checkers are applied.
+
+## 11. Phase-1 full run result (2026-12-24, `17b0b003-fix3`)
+
+`python3 tools/scale50k/controller.py --rate 2000 all` (log:
+`/tmp/scale50k/full50k-fix3.log`):
+
+- `configure-clusters`: 150 persistent services (75 TCP + 75 HTTP), 200 OK.
+- `ramp`: 15,000 persistent + 35,000 ephemeral (3,500 batches), 0 errors,
+  max p99 latency 21 ms; all 3 nodes converged to **50,000 / 50,000 healthy**.
+- `verify`: 50,000 total / 50,000 healthy / 0 unhealthy on `8848`, `8858`, `8868`.
+- `fault` (worker 1, TCP+HTTP ports `20000-20004`, 750 persistent instances):
+  unhealthy propagation `5.2s / 5.6s / 6.1s`, recovery `0.5s / 0.9s / 1.3s`
+  on all 3 nodes.
+- `teardown`: 15,000 persistent + 35,000 ephemeral deregistered, 0 errors,
+  0 instances remaining on all 3 nodes.
+
+## 12. Upstream A/B parity (2026-12-24, identical manifest/controller)
+
+Baseline: `docker.io/nacos/nacos-server:v3.3.1`, 3-node cluster on `10.90.0.3/4/5`
+(`8848/8858/8868`, gRPC `9848/9858/9868`, ports offset via `JAVA_OPT_EXT`
+Spring args), external MySQL 8.4 database `nacos331_scale` initialized from
+upstream `conf/mysql-schema.sql`, default auth (`nacos/nacos` admin created via
+`/nacos/v3/auth/user/admin`), no proxy. Harness:
+`tools/scale50k/podman-compose.upstream.yml` + `controller.py --rate 2000 all`.
+
+| Phase | Upstream Nacos 3.3.1 | batata `17b0b003-fix3` |
+|---|---|---|
+| `ramp` | 15,000 persistent + 35,000 ephemeral, 0 errors, max p99 564 ms | same, 0 errors, max p99 17 ms |
+| `ramp converged` | 50,000/50,000 healthy on all 3 nodes | 50,000/50,000 healthy on all 3 nodes |
+| `configure-clusters` | 150 services (75 TCP + 75 HTTP), 200 OK | same |
+| `verify` | 50,000 total on all 3; 1 transient unhealthy on `8858`/`8868` | 50,000/50,000 healthy on all 3 |
+| `fault` unhealthy propagation | `8.5 / 9.8 / 12.1 s` | `4.4 / 5.3 / 6.1 s` |
+| `fault` recovery | `1.3 / 2.6 / 3.9 s` | `0.8 / 1.7 / 2.5 s` |
+| `teardown` | 0 errors, 0 residue | 0 errors, 0 residue |
+
+Logs: `/tmp/scale50k/full50k-upstream331.log`,
+`/tmp/scale50k/full50k-batata-parity.log`. Both targets converge to the same
+50K steady state with identical registration, health-transition and cleanup
+semantics; batata's active-probe transitions are faster, and upstream showed
+one transient unhealthy instance under the 50K checker load.

@@ -166,7 +166,31 @@ impl NamingServiceProvider for NamingService {
         service_name: &str,
         instances: Vec<Instance>,
     ) -> bool {
-        self.batch_register_instances(namespace, group_name, service_name, instances)
+        NamingService::batch_register_instances(
+            self,
+            namespace,
+            group_name,
+            service_name,
+            instances,
+        )
+    }
+
+    fn batch_register_instances_for_connection(
+        &self,
+        namespace: &str,
+        group_name: &str,
+        service_name: &str,
+        instances: Vec<Instance>,
+        connection_id: &str,
+    ) -> bool {
+        NamingService::batch_register_instances_for_connection(
+            self,
+            namespace,
+            group_name,
+            service_name,
+            instances,
+            connection_id,
+        )
     }
 
     fn replace_ephemeral_instances(

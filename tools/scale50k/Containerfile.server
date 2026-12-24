@@ -1,0 +1,22 @@
+# Fast local server image for the 50K harness: packages the host-built
+# release binary from commit 17b0b003 (no in-container Rust rebuild).
+#
+# Prepare an isolated build context (root .containerignore excludes target/):
+#   mkdir -p /tmp/scale50k/server-context/bin
+#   cp target/release/batata-server /tmp/scale50k/server-context/bin/
+#   cp -r conf /tmp/scale50k/server-context/
+#   podman build -f tools/scale50k/Containerfile.server \
+#       -t localhost/batata-scale:17b0b003 /tmp/scale50k/server-context
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY bin/batata-server /app/bin/batata-server
+COPY conf/ /app/conf/
+
+ENV RUST_LOG=warn
+EXPOSE 8848 8081 8080 9848 9849 8500 9080
+ENTRYPOINT ["/app/bin/batata-server"]

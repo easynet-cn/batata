@@ -3952,3 +3952,86 @@ nested-random initial delay (mean ~3250ms) and EMA convergence to the HTTP
 500ms min interval, with remaining variance from random initial delay and
 runtime scheduling rather than a semantic drift. Existing `RaftNode` naming
 hook remains single-owner by design.
+
+### 44.1 50K cluster-scale findings: Raft health propagation and heartbeat polarity (2026-12-24)
+
+Running the 50K harness (`tools/scale50k/`, 3-node cluster + 10 Go SDK workers,
+default auth) exposed two cluster-only divergences from upstream Nacos 3.3.1:
+
+1. **Production reactor dropped the Raft handle.** `HealthCheckManager` receives
+   `Option<Arc<RaftNode>>` and `ActiveCheckScheduler` passes it into
+   `HealthCheckTask::new`, but `HealthCheckReactor::schedule_instance_checks()`
+   constructed tasks with `None`; Raft health propagation therefore never ran
+   even though `task.rs` implemented `RaftRequest::PersistentInstanceUpdate`.
+   `HealthCheckReactor` now holds a `set_raft_node()` handle wired by
+   `HealthCheckManager::new`, so persistent probe transitions replicate on every
+   node (`NamingApplyHookImpl::on_update`), matching upstream
+   `PersistentHealthStatusSynchronizer`.
+2. **Heartbeat TTL checker expired persistent instances.** Upstream
+   `IpPortBasedClient.init()` schedules `ClientBeatCheckTaskV2` only for
+   `ephemeral=true` clients; persistent clients use `HealthCheckTaskV2`.
+   Batata's `UnhealthyInstanceChecker` iterated all `heartbeat_map` entries
+   without checking `entry.ephemeral` (whereas `ExpiredInstanceChecker` already
+   did), and `POST /nacos/v2/ns/instance` unconditionally called
+   `record_heartbeat`. Persistent instances registered via v2 OpenAPI were
+   therefore marked unhealthy after 15s without client beats on the responsible
+   node, with no Raft replication. Fixed by guarding both the v2 register
+   heartbeat call and `collect_timed_out_heartbeats()` with `ephemeral`,
+   plus a regression unit test (`test_heartbeat_timeout_ignores_persistent_entries`).
+
+Also confirmed upstream service-level polarity: `EphemeralClientOperationServiceImpl`
+rejects batch ephemeral registration on a persistent service, so the 50K manifest
+uses disjoint service sets (150 persistent services × 100 = 15K active-probed,
+350 ephemeral services × 100 = 35K heartbeat-governed) rather than mixing
+ephemeral and persistent instances within one service.
+
+### 44.2 50K cluster-scale findings: client-scoped batch registration (2026-12-24)
+
+The first full 50K Phase-1 run registered 15K persistent + 35K ephemeral with
+zero errors, but each node saw only ~15.5K instances. Two independent causes
+were isolated:
+
+1. **Batch registration cleared the whole service.** `NamingService::batch_register_instances`
+   called `entry.clear()` before inserting the new batch, so every
+   `BatchInstanceRequest` wiped all other connections' instances *and* every
+   Distro replica already held for that service. Upstream
+   `EphemeralClientOperationServiceImpl#batchRegisterInstance` builds a
+   `BatchInstancePublishInfo` and calls `client.addServiceInstance(singleton, ...)`,
+   which in `AbstractClient` does `publishers.put(service, instancePublishInfo)`:
+   only **that client's** previous publication for the service is replaced.
+   Fixed by adding `batch_register_instances_for_connection()` +
+   `take_connection_service_instance_keys()` (client-scoped replacement using
+   the existing `connection_instances` tracking) and routing the gRPC
+   `BatchInstanceRequest` handler through it. Regression test:
+   `batch_register_for_connection_preserves_other_clients_and_replicas`.
+   The legacy service-wide `batch_register_instances` remains for non-connection
+   callers/tests only.
+2. **Harness clients disconnected before verification.** Upstream Nacos (and
+   batata's `NamingDisconnectListener`) remove gRPC-registered ephemeral
+   instances when the owning connection closes. The one-shot CLI closed its
+   client at process exit, so ephemeral instances were gone before `verify`.
+   The harness now runs one long-lived `nacos-scale-cli agent` per worker that
+   holds the SDK connection and heartbeats while the external controller drives
+   `/register` and `/deregister` over a local control port.
+
+### 44.3 50K A/B parity against Nacos 3.3.1 (2026-12-24)
+
+Ran the identical manifest/controller (`tools/scale50k/`) against
+`docker.io/nacos/nacos-server:v3.3.1` (3-node cluster, MySQL 8.4, default auth,
+no proxy) and batata `17b0b003-fix3`. Both reached 50,000/50,000 healthy on all
+3 nodes, propagated 750 persistent fault transitions and recovered them, and
+tore down with zero residue (see `docs/perf/50k-static-scale-plan.md` §12).
+
+Upstream wire constraints observed while aligning the shared harness (no batata
+code change was needed):
+
+- `/nacos/v2/ns/instance` is served by batata but **404 on upstream 3.3.1**;
+  persistent registration therefore uses `POST/DELETE /nacos/v3/admin/ns/instance`
+  with `ephemeral=false`, which both targets serve identically.
+- `PUT /nacos/v3/admin/ns/cluster` requires `checkPort` on upstream 3.3.1
+  (`UpdateClusterForm.validate()`), and the owning service must already exist
+  (`ClusterOperatorV2Impl.updateClusterMetadata` throws "service not found"),
+  so the shared controller ramps instances before configuring cluster checkers.
+- Upstream `JAVA_OPT_EXT` is appended after `-jar`, so custom node main/console
+  ports must be passed as Spring args (`--nacos.server.main.port=8858`), not
+  `-D` system properties; upstream derives gRPC/raft ports by ±1000 offsets.

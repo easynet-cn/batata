@@ -1,0 +1,180 @@
+# 50K static scale harness: 3-node batata cluster + 10 Go SDK worker containers.
+# All auth defaults (nacos/nacos) are preserved; no proxy is inserted.
+#
+#   podman-compose -f tools/scale50k/podman-compose.scale.yml up -d
+#   podman-compose -f tools/scale50k/podman-compose.scale.yml down -v
+
+x-batata: &batata
+  image: localhost/batata-scale:17b0b003-fix3
+  environment:
+    BATATA_SERVER_IP: ${BATATA_SERVER_IP:-batata-node1}
+    BATATA_LOG_LEVEL: warn
+  volumes:
+    - ../../conf:/app/conf:ro
+  networks: [scale-net]
+
+services:
+  batata-node1:
+    <<: *batata
+    container_name: batata-node1
+    environment:
+      BATATA_SERVER_IP: batata-node1
+      BATATA_LOG_LEVEL: warn
+    ports: ["8848:8848", "9848:9848", "9849:9849"]
+    command:
+      - "--batata.sql.init.platform=embedded"
+      - "-m"
+      - "cluster"
+      - "--batata.member.list=batata-node1:8848?node_id=1,batata-node2:8858?node_id=2,batata-node3:8868?node_id=3"
+    volumes:
+      - cluster-scale-node1:/app/data
+      - ../../conf:/app/conf:ro
+    networks:
+      scale-net: {ipv4_address: 10.90.0.3}
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8848/nacos/v3/admin/core/state/liveness"]
+      interval: 10s
+      timeout: 5s
+      start_period: 45s
+      retries: 10
+
+  batata-node2:
+    <<: *batata
+    container_name: batata-node2
+    environment:
+      BATATA_SERVER_IP: batata-node2
+      BATATA_LOG_LEVEL: warn
+    ports: ["8858:8858", "9858:9858", "9859:9859"]
+    command:
+      - "--batata.sql.init.platform=embedded"
+      - "-m"
+      - "cluster"
+      - "--batata.member.list=batata-node1:8848?node_id=1,batata-node2:8858?node_id=2,batata-node3:8868?node_id=3"
+      - "--batata.server.main.port=8858"
+      - "--batata.console.port=8091"
+    volumes:
+      - cluster-scale-node2:/app/data
+      - ../../conf:/app/conf:ro
+    networks:
+      scale-net: {ipv4_address: 10.90.0.4}
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8858/nacos/v3/admin/core/state/liveness"]
+      interval: 10s
+      timeout: 5s
+      start_period: 45s
+      retries: 10
+
+  batata-node3:
+    <<: *batata
+    container_name: batata-node3
+    environment:
+      BATATA_SERVER_IP: batata-node3
+      BATATA_LOG_LEVEL: warn
+    ports: ["8868:8868", "9868:9868", "9869:9869"]
+    command:
+      - "--batata.sql.init.platform=embedded"
+      - "-m"
+      - "cluster"
+      - "--batata.member.list=batata-node1:8848?node_id=1,batata-node2:8858?node_id=2,batata-node3:8868?node_id=3"
+      - "--batata.server.main.port=8868"
+      - "--batata.console.port=8101"
+    volumes:
+      - cluster-scale-node3:/app/data
+      - ../../conf:/app/conf:ro
+    networks:
+      scale-net: {ipv4_address: 10.90.0.5}
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8868/nacos/v3/admin/core/state/liveness"]
+      interval: 10s
+      timeout: 5s
+      start_period: 45s
+      retries: 10
+
+  scale-worker-01: &worker
+    image: localhost/batata-scale50k-cli:local
+    container_name: scale-worker-01
+    environment:
+      NACOS_SERVER: "batata-node1:8848,batata-node2:8858,batata-node3:8868"
+      NACOS_USERNAME: nacos
+      NACOS_PASSWORD: nacos
+      NACOS_NAMESPACE: public
+      SCALE_STATE_DIR: /tmp/scale-state
+      # Local podman bridge cold gRPC ServerCheck takes ~4s; default SDK initial
+      # timeout (3s) aborts startup before the first connection completes.
+      nacos.remote.client.grpc.timeout: "15000"
+    volumes:
+      - scale50k-data:/data
+    # Agent control port is exposed to the host so the external controller can
+    # drive register/deregister while each worker's SDK client stays connected.
+    ports: ["127.0.0.1:19998:19998"]
+    command: ["probe-echo", "--ports", "20000-20099", "--state", "healthy"]
+    networks:
+      scale-net: {ipv4_address: 10.90.0.11}
+
+  scale-worker-02:
+    <<: *worker
+    container_name: scale-worker-02
+    ports: ["127.0.0.1:19999:19998"]
+    networks:
+      scale-net: {ipv4_address: 10.90.0.12}
+  scale-worker-03:
+    <<: *worker
+    container_name: scale-worker-03
+    ports: ["127.0.0.1:20000:19998"]
+    networks:
+      scale-net: {ipv4_address: 10.90.0.13}
+  scale-worker-04:
+    <<: *worker
+    container_name: scale-worker-04
+    ports: ["127.0.0.1:20001:19998"]
+    networks:
+      scale-net: {ipv4_address: 10.90.0.14}
+  scale-worker-05:
+    <<: *worker
+    container_name: scale-worker-05
+    ports: ["127.0.0.1:20002:19998"]
+    networks:
+      scale-net: {ipv4_address: 10.90.0.15}
+  scale-worker-06:
+    <<: *worker
+    container_name: scale-worker-06
+    ports: ["127.0.0.1:20003:19998"]
+    networks:
+      scale-net: {ipv4_address: 10.90.0.16}
+  scale-worker-07:
+    <<: *worker
+    container_name: scale-worker-07
+    ports: ["127.0.0.1:20004:19998"]
+    networks:
+      scale-net: {ipv4_address: 10.90.0.17}
+  scale-worker-08:
+    <<: *worker
+    container_name: scale-worker-08
+    ports: ["127.0.0.1:20005:19998"]
+    networks:
+      scale-net: {ipv4_address: 10.90.0.18}
+  scale-worker-09:
+    <<: *worker
+    container_name: scale-worker-09
+    ports: ["127.0.0.1:20006:19998"]
+    networks:
+      scale-net: {ipv4_address: 10.90.0.19}
+  scale-worker-10:
+    <<: *worker
+    container_name: scale-worker-10
+    ports: ["127.0.0.1:20007:19998"]
+    networks:
+      scale-net: {ipv4_address: 10.90.0.20}
+
+networks:
+  scale-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 10.90.0.0/24
+
+volumes:
+  cluster-scale-node1:
+  cluster-scale-node2:
+  cluster-scale-node3:
+  scale50k-data:

@@ -212,6 +212,19 @@ pub trait NamingServiceProvider: Send + Sync {
         instances: Vec<Instance>,
     ) -> bool;
 
+    /// Client-scoped batch registration (upstream `batchRegisterInstance`).
+    ///
+    /// Replaces only the instances this `connection_id` previously published
+    /// for the service; other connections and Distro replicas are preserved.
+    fn batch_register_instances_for_connection(
+        &self,
+        namespace: &str,
+        group_name: &str,
+        service_name: &str,
+        instances: Vec<Instance>,
+        connection_id: &str,
+    ) -> bool;
+
     /// The `replace_ephemeral_instances` method.
     fn replace_ephemeral_instances(
         &self,

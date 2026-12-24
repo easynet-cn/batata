@@ -174,7 +174,6 @@ impl UnhealthyInstanceChecker {
             }
 
             let now = batata_common::datetime::Utc::now().timestamp_millis();
-            let mut unhealthy_instances = Vec::new();
 
             // Check all tracked instances (only those this node is responsible for)
             let chain = self
@@ -182,18 +181,7 @@ impl UnhealthyInstanceChecker {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            for entry in heartbeat_map.iter() {
-                // Responsibility check: skip instances assigned to other nodes.
-                // The id is precomputed on the entry, so no per-tick `format!`.
-                if !chain.should_execute(&entry.responsible_id) {
-                    continue;
-                }
-
-                let elapsed = now - entry.last_heartbeat;
-                if elapsed > entry.heartbeat_timeout {
-                    unhealthy_instances.push((entry.key().clone(), elapsed));
-                }
-            }
+            let unhealthy_instances = collect_timed_out_heartbeats(&heartbeat_map, &chain, now);
 
             // Mark unhealthy instances
             let mut marked_count = 0usize;
@@ -284,6 +272,33 @@ impl UnhealthyInstanceChecker {
     pub fn get_tracked_count(&self) -> usize {
         self.heartbeat_map.len()
     }
+}
+
+/// Collect heartbeat-expired ephemeral entries this node is responsible for.
+///
+/// Upstream `IpPortBasedClient.init()` schedules `ClientBeatCheckTaskV2` only
+/// when `ephemeral == true`; persistent instances are governed by active
+/// `HealthCheckTaskV2` probes and must never be expired by client heartbeats.
+fn collect_timed_out_heartbeats(
+    heartbeat_map: &DashMap<InstanceKey, HeartbeatEntry>,
+    chain: &HealthCheckInterceptorChain,
+    now: i64,
+) -> Vec<(InstanceKey, i64)> {
+    let mut out = Vec::new();
+    for entry in heartbeat_map.iter() {
+        if !entry.ephemeral {
+            continue;
+        }
+        // The id is precomputed on the entry, so no per-tick `format!`.
+        if !chain.should_execute(&entry.responsible_id) {
+            continue;
+        }
+        let elapsed = now - entry.last_heartbeat;
+        if elapsed > entry.heartbeat_timeout {
+            out.push((entry.key().clone(), elapsed));
+        }
+    }
+    out
 }
 
 /// Expired instance checker (matches Nacos ExpiredInstanceChecker)
@@ -499,6 +514,48 @@ mod tests {
         );
 
         assert_eq!(checker.get_tracked_count(), 0);
+    }
+
+    #[test]
+    fn test_heartbeat_timeout_ignores_persistent_entries() {
+        let naming_service = Arc::new(NamingService::new());
+        let config = Arc::new(HealthCheckConfig::default());
+        let checker = UnhealthyInstanceChecker::new(naming_service, config, test_chain());
+        let now = batata_common::datetime::Utc::now().timestamp_millis();
+
+        checker.record_heartbeat(
+            "public",
+            "DEFAULT_GROUP",
+            "test-service",
+            "127.0.0.1",
+            8080,
+            "DEFAULT",
+            15000,
+            30000,
+            true,
+        );
+        checker.record_heartbeat(
+            "public",
+            "DEFAULT_GROUP",
+            "test-service",
+            "127.0.0.1",
+            8081,
+            "DEFAULT",
+            15000,
+            30000,
+            false,
+        );
+        for mut entry in checker.heartbeat_map.iter_mut() {
+            entry.last_heartbeat = now - 60_000;
+        }
+
+        let expired = collect_timed_out_heartbeats(
+            &checker.heartbeat_map,
+            &checker.interceptor_chain.read().unwrap(),
+            now,
+        );
+        assert_eq!(expired.len(), 1);
+        assert!(expired[0].0.contains("8080"), "{:?}", expired[0].0);
     }
 
     #[test]

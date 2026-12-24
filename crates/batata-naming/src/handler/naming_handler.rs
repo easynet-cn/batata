@@ -505,11 +505,12 @@ impl PayloadHandler for BatchInstanceRequestHandler {
                 true,
             );
             let ok = if service_is_ephemeral {
-                self.naming_service.batch_register_instances(
+                self.naming_service.batch_register_instances_for_connection(
                     namespace,
                     group_name,
                     service_name,
                     instances,
+                    connection_id,
                 )
             } else {
                 warn!(

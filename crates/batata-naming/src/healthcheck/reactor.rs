@@ -12,6 +12,7 @@ use super::registry::InstanceCheckRegistry;
 use super::registry_task::RegistryCheckTask;
 use super::task::HealthCheckTask;
 use crate::service::{ClusterConfig, NamingService};
+use batata_consistency::raft::RaftNode;
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::sync::Arc;
@@ -116,6 +117,12 @@ pub struct HealthCheckReactor {
     /// Wrapped in Arc<RwLock<>> so the event loop always sees the latest chain
     /// even after `upgrade_to_cluster()` replaces it.
     interceptor_chain: Arc<RwLock<Arc<HealthCheckInterceptorChain>>>,
+
+    /// Raft node for authoritative persistent-instance health transitions.
+    /// Set by `HealthCheckManager` when constructed in cluster mode; `None` in
+    /// standalone/tests. Without this, active probes would mutate only the
+    /// local `NamingService` and diverge across Raft replicas.
+    raft_node: Arc<RwLock<Option<Arc<RaftNode>>>>,
 }
 
 impl HealthCheckReactor {
@@ -155,6 +162,7 @@ impl HealthCheckReactor {
             task_handles: Arc::new(DashMap::new()),
             registry: Arc::new(RwLock::new(None)),
             interceptor_chain: Arc::new(RwLock::new(standalone_chain)),
+            raft_node: Arc::new(RwLock::new(None)),
         };
 
         // Start the reactor event loop
@@ -173,6 +181,12 @@ impl HealthCheckReactor {
     /// Must be called **before** health check tasks are scheduled.
     pub fn set_interceptor_chain(&self, chain: Arc<HealthCheckInterceptorChain>) {
         *self.interceptor_chain.write() = chain;
+    }
+
+    /// Attach the Raft handle used by persistent-instance health check tasks.
+    /// Must be called before scheduling active check tasks in cluster mode.
+    pub fn set_raft_node(&self, raft_node: Option<Arc<RaftNode>>) {
+        *self.raft_node.write() = raft_node;
     }
 
     /// Start the reactor event loop
@@ -589,7 +603,7 @@ impl HealthCheckReactor {
                 cluster_config,
                 self.config.clone(),
                 naming_service.clone(),
-                None,
+                self.raft_node.read().clone(),
             );
 
             // Schedule the task
