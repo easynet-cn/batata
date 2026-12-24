@@ -64,11 +64,11 @@ public final class JavaAgent {
     }
 
     @FunctionalInterface
-    private interface ThrowingTask {
+    interface ThrowingTask {
         void run() throws Exception;
     }
 
-    private static final class Latency {
+    static final class Latency {
         private final List<Long> samples = new ArrayList<>();
 
         synchronized void add(long ms) {
@@ -89,7 +89,7 @@ public final class JavaAgent {
         }
     }
 
-    private static final class Pacer {
+    static final class Pacer {
         private final long intervalNanos;
         private long nextNanos;
 
@@ -121,7 +121,7 @@ public final class JavaAgent {
         }
     }
 
-    private static final class Stats {
+    static final class Stats {
         final AtomicLong persistentOk = new AtomicLong();
         final AtomicLong persistentErr = new AtomicLong();
         final AtomicLong ephemeralOk = new AtomicLong();
@@ -179,12 +179,19 @@ public final class JavaAgent {
             }
         }
 
+        ConfigAgent.init(shard);
+
         HttpServer server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 128);
         server.setExecutor(Executors.newCachedThreadPool());
         server.createContext("/healthz", JavaAgent::handleHealthz);
         server.createContext("/register", JavaAgent::handleRegister);
         server.createContext("/deregister", JavaAgent::handleDeregister);
         server.createContext("/churn", JavaAgent::handleChurn);
+        server.createContext("/config-publish", JavaAgent::handleConfigPublish);
+        server.createContext("/config-delete", JavaAgent::handleConfigDelete);
+        server.createContext("/config-listen", JavaAgent::handleConfigListen);
+        server.createContext("/config-fanout", JavaAgent::handleConfigFanout);
+        server.createContext("/config-cas-once", JavaAgent::handleConfigCasOnce);
         server.createContext("/shutdown", JavaAgent::handleShutdown);
         server.start();
         System.out.printf(Locale.ROOT, "java agent ready: shard=%d ctl=0.0.0.0:%d%n", shard, port);
@@ -192,10 +199,11 @@ public final class JavaAgent {
 
         SHUTDOWN.await();
         server.stop(0);
+        ConfigAgent.shutdown();
         naming.shutDown();
     }
 
-    private static String env(String key, String fallback) {
+    static String env(String key, String fallback) {
         String v = System.getenv(key);
         return v == null || v.isBlank() ? fallback : v.trim();
     }
@@ -311,6 +319,82 @@ public final class JavaAgent {
         }
     }
 
+    private static void handleConfigPublish(HttpExchange ex) throws IOException {
+        handleConfigBulk(ex, false);
+    }
+
+    private static void handleConfigDelete(HttpExchange ex) throws IOException {
+        handleConfigBulk(ex, true);
+    }
+
+    private static void handleConfigBulk(HttpExchange ex, boolean del) throws IOException {
+        Map<String, String> q = query(ex);
+        String manifest = q.getOrDefault("manifest", defaultManifest);
+        if (manifest.isBlank()) {
+            manifest = defaultManifest;
+        }
+        OP_LOCK.lock();
+        try {
+            writeJson(ex, 200, ConfigAgent.doBulk(manifest, q.getOrDefault("token", ""),
+                intParam(q, "concurrency", 32), intParam(q, "rate", 0), del));
+        } catch (Exception e) {
+            writeJson(ex, 500, Map.of("error", String.valueOf(e)));
+        } finally {
+            OP_LOCK.unlock();
+        }
+    }
+
+    private static void handleConfigListen(HttpExchange ex) throws IOException {
+        Map<String, String> q = query(ex);
+        List<String> keys = new ArrayList<>();
+        for (String k : q.getOrDefault("keys", "").split(",")) {
+            if (!k.isBlank()) {
+                keys.add(k.trim());
+            }
+        }
+        if (keys.isEmpty()) {
+            writeJson(ex, 400, Map.of("error", "missing keys"));
+            return;
+        }
+        OP_LOCK.lock();
+        try {
+            writeJson(ex, 200, ConfigAgent.doListen(keys, intParam(q, "hold_ms", 10000)));
+        } catch (Exception e) {
+            writeJson(ex, 500, Map.of("error", String.valueOf(e)));
+        } finally {
+            OP_LOCK.unlock();
+        }
+    }
+
+    private static void handleConfigFanout(HttpExchange ex) throws IOException {
+        Map<String, String> q = query(ex);
+        OP_LOCK.lock();
+        try {
+            writeJson(ex, 200, ConfigAgent.doFanout(q.getOrDefault("group", "DEFAULT_GROUP"),
+                q.getOrDefault("dataId", "scale-hot.properties"),
+                q.getOrDefault("payload", "scale-hot"),
+                intParam(q, "updates", 5), intParam(q, "interval_ms", 1000)));
+        } catch (Exception e) {
+            writeJson(ex, 500, Map.of("error", String.valueOf(e)));
+        } finally {
+            OP_LOCK.unlock();
+        }
+    }
+
+    private static void handleConfigCasOnce(HttpExchange ex) throws IOException {
+        Map<String, String> q = query(ex);
+        OP_LOCK.lock();
+        try {
+            writeJson(ex, 200, ConfigAgent.doCasOnce(q.getOrDefault("group", "DEFAULT_GROUP"),
+                q.getOrDefault("dataId", "scale-cas.properties"),
+                q.getOrDefault("content", ""), q.getOrDefault("casMd5", "")));
+        } catch (Exception e) {
+            writeJson(ex, 500, Map.of("error", String.valueOf(e)));
+        } finally {
+            OP_LOCK.unlock();
+        }
+    }
+
     private static List<Rec> loadManifest(String path, int shardId) throws IOException {
         List<Rec> out = new ArrayList<>();
         try (BufferedReader br = new BufferedReader(new InputStreamReader(
@@ -343,7 +427,7 @@ public final class JavaAgent {
         return inst;
     }
 
-    private static void retry(int attempts, ThrowingTask fn) throws Exception {
+    static void retry(int attempts, ThrowingTask fn) throws Exception {
         Exception last = null;
         for (int i = 0; i < attempts; i++) {
             try {
@@ -360,7 +444,7 @@ public final class JavaAgent {
     private static final Runnable POISON = () -> {
     };
 
-    private static void runPool(int concurrency, java.util.function.Consumer<BlockingQueue<Runnable>> produce)
+    static void runPool(int concurrency, java.util.function.Consumer<BlockingQueue<Runnable>> produce)
             throws InterruptedException {
         int n = Math.max(1, concurrency);
         BlockingQueue<Runnable> q = new ArrayBlockingQueue<>(n * 4);
@@ -391,7 +475,7 @@ public final class JavaAgent {
         }
     }
 
-    private static Map<String, Object> summary(Stats s, long elapsedMs) {
+    static Map<String, Object> summary(Stats s, long elapsedMs) {
         long[] p = s.latency.percentiles();
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("shard", shard);
@@ -410,7 +494,7 @@ public final class JavaAgent {
     }
 
     // Count only the final outcome after retries, mirroring the Go agent.
-    private static void execute(Stats s, Pacer pacer, RunnableWithError task,
+    static void execute(Stats s, Pacer pacer, RunnableWithError task,
                                 Runnable onSuccess, Runnable onFailure) {
         pacer.waitTurn();
         long t0 = System.nanoTime();
@@ -425,7 +509,7 @@ public final class JavaAgent {
     }
 
     @FunctionalInterface
-    private interface RunnableWithError extends ThrowingTask {
+    interface RunnableWithError extends ThrowingTask {
     }
 
     private static Map<String, Object> doRegister(String manifest, int concurrency, int rate, int batchSize)
@@ -598,7 +682,7 @@ public final class JavaAgent {
         return summary(s, System.currentTimeMillis() - start);
     }
 
-    private static void put(BlockingQueue<Runnable> q, Runnable r) {
+    static void put(BlockingQueue<Runnable> q, Runnable r) {
         try {
             q.put(r);
         } catch (InterruptedException e) {

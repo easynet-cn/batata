@@ -376,3 +376,25 @@ ephemeral_ok 3,314 / 16,901 / 31,953). Convergence is comparable (~3.3 s vs
 accuracy/convergence defect. Logs:
 `/tmp/scale50k/full50k-java-n3-upstream331-v2.log`,
 `/tmp/scale50k/full50k-java-n3-batata-v2.log`.
+
+## 15. N3 dynamic churn A/B (2026-12-24, Go SDK v2.3.6, same event stream)
+
+`--client go` runs the identical deterministic event stream from §14 through
+the Go agent's `/churn` endpoint (persistent `/v3/admin/ns/instance` shared
+API + ephemeral gRPC `BatchInstanceRequest`), confirming the Go client family
+is covered as well as Java.
+
+| Tier | Events / batches | Upstream Nacos 3.3.1 | batata `23a6ffd6` |
+|---|---|---|---|
+| 1% | 502 / 342 | conv 3.6 s, reconv 3.5 s, max p99 27 ms, 0 err | conv 3.3 s, reconv 3.3 s, max p99 17 ms, 0 err |
+| 5% | 2,457 / 1,753 | conv 3.5 s, reconv 3.5 s, max p99 7 ms, 0 err | conv 3.3 s, reconv 3.2 s, max p99 41 ms, 0 err |
+| 10% | 4,687 / 3,325 | conv 3.5 s, reconv 3.5 s, max p99 7 ms, 0 err | conv 3.3 s, reconv 3.2 s, max p99 59 ms, 0 err |
+| Exact convergence | every tier + reconnect | `missing=0 / extra=0` × 3 nodes | `missing=0 / extra=0` × 3 nodes |
+| `teardown` | 50,000 deregistered | 0 errors, 0 residue | 0 errors, 0 residue |
+
+Identical operation counts on both sides (persistent_ok 160 / 704 / 1,362;
+ephemeral_ok 3,314 / 16,901 / 31,953). batata converges ~0.2–0.3 s faster;
+upstream shows lower SDK p99 at high churn (7 ms vs 41/59 ms), the same
+advisory latency-debt pattern seen in §14. Logs:
+`/tmp/scale50k/full50k-go-n3-upstream331.log`,
+`/tmp/scale50k/full50k-go-n3-batata.log`.

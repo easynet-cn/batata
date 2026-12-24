@@ -1,20 +1,51 @@
 #!/usr/bin/env python3
-"""Generate the deterministic 50K static-load instance manifest.
+"""Generate deterministic service or config manifests for the scale harness.
 
-Default Phase-1 split: 500 services x 100 instances = 50,000.
-Services 0..149 are persistent (15,000 instances; 75 TCP + 75 HTTP active-probed);
-services 150..499 are ephemeral (35,000 instances; heartbeat-governed).
-Persistent and ephemeral instances MUST NOT share a service: upstream Nacos
-3.3.1 and batata both enforce service-level polarity (EphemeralClientOperation
-ServiceImpl#batchRegisterInstance rejects a persistent service).
+Service (default): 500 services x 100 instances = 50,000. Services 0..149 are
+persistent (15,000 instances; 75 TCP + 75 HTTP active-probed); services
+150..499 are ephemeral (35,000 instances; heartbeat-governed). Persistent and
+ephemeral instances MUST NOT share a service: upstream Nacos 3.3.1 and batata
+both enforce service-level polarity (EphemeralClientOperationServiceImpl#
+batchRegisterInstance rejects a persistent service).
+
+Config (--kind config): deterministic namespace/group/dataId plan with a
+1 KB / 10 KB / 64 KB payload mix, evenly sharded across workers.
 """
 
 import argparse
 import json
 
 
+def write_configs(args):
+    assert args.configs > 0 and args.workers > 0
+    with open(args.out, "w") as f:
+        for idx in range(args.configs):
+            ns = args.namespace if args.namespaces == 1 else f"ns-{idx % args.namespaces:02d}"
+            grp = (args.group if args.groups_per_ns == 1
+                   else f"G-{idx // args.namespaces % args.groups_per_ns:02d}")
+            r = idx % 20
+            size = 1024 if r < 16 else (10 * 1024 if r < 19 else 64 * 1024)
+            marker = f"scale-config:{idx:05d}:v0\n"
+            pad_line = f"# {idx:05d} " + "x" * 20 + "\n"
+            content = (marker + pad_line * ((size // len(pad_line)) + 1))[:size]
+            rec = {
+                "index": idx,
+                "namespace": ns,
+                "group": grp,
+                "dataId": f"scale-cfg-{idx:05d}.properties",
+                "content": content,
+                "type": "text",
+                "configTags": "scale=50k",
+                "payload_bytes": len(content),
+                "worker": idx % args.workers,
+            }
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+    print(f"wrote {args.configs} config records to {args.out}")
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--kind", choices=["service", "config"], default="service")
     ap.add_argument("--out", required=True)
     ap.add_argument("--services", type=int, default=500)
     ap.add_argument("--instances-per-service", type=int, default=100)
@@ -25,7 +56,14 @@ def main():
     ap.add_argument("--ip-base", default="10.90.0.11")
     ap.add_argument("--namespace", default="public")
     ap.add_argument("--group", default="DEFAULT_GROUP")
+    ap.add_argument("--configs", type=int, default=1000)
+    ap.add_argument("--namespaces", type=int, default=1)
+    ap.add_argument("--groups-per-ns", type=int, default=10)
     args = ap.parse_args()
+
+    if args.kind == "config":
+        write_configs(args)
+        return
 
     ip_prefix, ip_last = args.ip_base.rsplit(".", 1)
     ip_last = int(ip_last)

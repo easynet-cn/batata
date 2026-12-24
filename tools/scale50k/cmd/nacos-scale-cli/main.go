@@ -934,6 +934,11 @@ func runAgent(args []string) error {
 		client.CloseClient()
 		return err
 	}
+	cfg, err := newConfigAgent(*shard)
+	if err != nil {
+		client.CloseClient()
+		return err
+	}
 
 	var opMu sync.Mutex
 	mux := http.NewServeMux()
@@ -992,6 +997,76 @@ func runAgent(args []string) error {
 		opMu.Lock()
 		s, err := doChurn(client, pHttp, manifest, *shard,
 			intParam(q, "rate", 0), r.URL.Query().Get("churn"))
+		opMu.Unlock()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		json.NewEncoder(w).Encode(s)
+	})
+	mux.HandleFunc("/config-publish", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		manifest := q.Get("manifest")
+		if manifest == "" {
+			manifest = *defaultManifest
+		}
+		opMu.Lock()
+		s, err := cfg.doBulk(manifest, q.Get("token"), intQuery(q, "concurrency", 32), intQuery(q, "rate", 0), false)
+		opMu.Unlock()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		json.NewEncoder(w).Encode(s)
+	})
+	mux.HandleFunc("/config-delete", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		manifest := q.Get("manifest")
+		if manifest == "" {
+			manifest = *defaultManifest
+		}
+		opMu.Lock()
+		s, err := cfg.doBulk(manifest, q.Get("token"), intQuery(q, "concurrency", 32), 0, true)
+		opMu.Unlock()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		json.NewEncoder(w).Encode(s)
+	})
+	mux.HandleFunc("/config-listen", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		keys := queryList(q, "keys")
+		if len(keys) == 0 {
+			http.Error(w, "missing keys", 400)
+			return
+		}
+		opMu.Lock()
+		s, err := cfg.doListen(keys, intQuery(q, "hold_ms", 10000))
+		opMu.Unlock()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		json.NewEncoder(w).Encode(s)
+	})
+	mux.HandleFunc("/config-fanout", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		opMu.Lock()
+		s, err := cfg.doFanout(q.Get("namespace"), q.Get("group"), q.Get("dataId"), q.Get("payload"),
+			intQuery(q, "updates", 5), intQuery(q, "interval_ms", 1000))
+		opMu.Unlock()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		json.NewEncoder(w).Encode(s)
+	})
+	mux.HandleFunc("/config-cas-once", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		opMu.Lock()
+		s, err := cfg.doCasOnce(q.Get("namespace"), q.Get("group"), q.Get("dataId"),
+			q.Get("content"), q.Get("casMd5"))
 		opMu.Unlock()
 		if err != nil {
 			http.Error(w, err.Error(), 500)

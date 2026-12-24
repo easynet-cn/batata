@@ -8,6 +8,7 @@ health assertions and clean teardown.
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import math
 import os
@@ -600,6 +601,280 @@ def cmd_churn(args, token):
     return out
 
 
+# Config scenarios (C1/C2/C3/C4/C8) share the same worker control API on
+# both client families. Bulk publish/delete use v3 admin OpenAPI; listeners,
+# fanout and CAS use each worker's real SDK config client.
+CONFIG_HOT = {"namespace": "public", "group": "DEFAULT_GROUP", "dataId": "scale-hot.properties"}
+CONFIG_CAS = {"namespace": "public", "group": "DEFAULT_GROUP", "dataId": "scale-cas.properties"}
+
+
+def content_md5(content):
+    return hashlib.md5(content.encode("utf-8")).hexdigest()
+
+
+def config_params(rec):
+    return {"dataId": rec["dataId"], "groupName": rec["group"], "namespaceId": rec["namespace"]}
+
+
+def config_content(port, rec, token):
+    try:
+        res = admin_get(port, "/v3/admin/cs/config", token, config_params(rec), timeout=30)
+    except RuntimeError:
+        return None
+    if isinstance(res, dict):
+        return res.get("content")
+    return res if isinstance(res, str) else None
+
+
+def config_delete_admin(port, rec, token):
+    q = dict(config_params(rec))
+    q["accessToken"] = token
+    http_request(f"http://127.0.0.1:{port}/nacos/v3/admin/cs/config?" + urllib.parse.urlencode(q),
+                 method="DELETE", timeout=30)
+
+
+def config_verify_all(token, recs, timeout=60, sample=0):
+    """Assert identical content on all 3 nodes (and against manifest expectation)."""
+    if sample:
+        recs = recs[:sample]
+    deadline = time.time() + timeout
+    while True:
+        res = {"checked": len(recs), "per_node": {}, "mismatch": []}
+        for port in NODES:
+            def one(rec, p=port):
+                return config_content(p, rec, token)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                got = list(ex.map(one, recs))
+            res["per_node"][str(port)] = sum(1 for v in got if v is not None)
+            for rec, v in zip(recs, got):
+                if "content" in rec and v != rec["content"]:
+                    res["mismatch"].append({"port": port, "dataId": rec["dataId"],
+                                            "want_len": len(rec["content"]),
+                                            "got_len": len(v) if isinstance(v, str) else None})
+        res["ok"] = (all(v == len(recs) for v in res["per_node"].values())
+                     and not res["mismatch"])
+        if res["ok"] or time.time() >= deadline:
+            return res
+        time.sleep(1.0)
+
+
+def cmd_c1_bulk(args, token):
+    recs = load_active_records(args)
+    s = run_parallel_workers(args, "config-publish", {"token": token})
+    assert s["persistent_err"] == 0, s
+    v = config_verify_all(token, recs, timeout=args.wait, sample=args.sample)
+    assert v["ok"], v
+    out = {"publish": s, "verify": v}
+    print("c1-bulk: " + json.dumps(out), flush=True)
+    return out
+
+
+def config_keys_for_worker(recs, worker, cap=10):
+    keys = []
+    for r in recs:
+        if r["worker"] == worker and r["namespace"] == "public":
+            keys.append(f"{r['namespace']}|{r['group']}|{r['dataId']}")
+        if len(keys) >= cap:
+            break
+    return keys
+
+
+def config_listen_all(args, keys_by_worker, hold_ms):
+    def one(w):
+        return agent_call(w, "config-listen",
+                          {"keys": ",".join(keys_by_worker[w]), "hold_ms": str(hold_ms)},
+                          timeout=max(120, hold_ms // 1000 + 60))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        return list(ex.map(one, range(WORKERS)))
+
+
+def cmd_c2_subscribe(args, token):
+    recs = load_active_records(args)
+    keys = {w: config_keys_for_worker(recs, w) for w in range(WORKERS)}
+    assert all(len(v) > 0 for v in keys.values()), "no public-namespace keys in manifest"
+    results = config_listen_all(args, keys, args.listen_ms)
+    out = {
+        "listeners": sum(r["listeners"] for r in results),
+        "err": sum(r["err"] for r in results),
+        "events": sum(r["events"] for r in results),
+        "per_worker_listeners": [r["listeners"] for r in results],
+    }
+    assert out["err"] == 0 and out["listeners"] == sum(len(v) for v in keys.values()), out
+    print("c2-subscribe: " + json.dumps(out), flush=True)
+    return out
+
+
+def cmd_c3_fanout(args, token):
+    key = f"{CONFIG_HOT['namespace']}|{CONFIG_HOT['group']}|{CONFIG_HOT['dataId']}"
+    # Each agent serializes operations with a per-worker op lock, so the
+    # publisher must be a separate worker from all listening workers.
+    publisher = WORKERS - 1
+    listeners_w = list(range(WORKERS - 1))
+    # Java SDK addListener only establishes the cache/md5 baseline when the
+    # config already exists; seed the hot key before registering listeners so
+    # the subsequent version flips are delivered as real push notifications.
+    agent_call(publisher, "config-fanout", {
+        "group": CONFIG_HOT["group"], "dataId": CONFIG_HOT["dataId"],
+        "payload": "scale-hot-seed", "updates": "1", "interval_ms": "0",
+    }, timeout=120)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(listeners_w) + 1) as ex:
+        listeners = [ex.submit(agent_call, w, "config-listen",
+                               {"keys": key, "hold_ms": str(args.listen_ms)},
+                               timeout=max(180, args.listen_ms // 1000 + 90))
+                     for w in listeners_w]
+        time.sleep(2.0)
+        pub = ex.submit(agent_call, publisher, "config-fanout", {
+            "group": CONFIG_HOT["group"], "dataId": CONFIG_HOT["dataId"],
+            "payload": "scale-hot", "updates": str(args.updates),
+            "interval_ms": str(args.interval_ms),
+        }, timeout=600)
+        fanout = pub.result()
+        received = [f.result() for f in listeners]
+    assert fanout["persistent_err"] == 0, fanout
+    want = {v["content"] for v in fanout["versions"]}
+    pub_ts = {v["content"]: v["ts_ms"] for v in fanout["versions"]}
+    latencies = []
+    per_worker = []
+    for w, r in zip(listeners_w, received):
+        got = {}
+        for ev in r.get("received", []):
+            c = ev["content"]
+            if c in pub_ts and (c not in got or ev["ts_ms"] < got[c]):
+                got[c] = ev["ts_ms"]
+        missing = sorted(want - set(got))
+        latencies.extend(max(0, got[c] - pub_ts[c]) for c in got)
+        per_worker.append({"worker": w + 1, "received": len(got), "missing": missing})
+        assert not missing, (w, missing, fanout, r)
+    for port in NODES:
+        got = config_content(port, CONFIG_HOT, token)
+        assert got == fanout["versions"][-1]["content"], (port, got)
+    latencies.sort()
+    p99 = latencies[int((len(latencies) - 1) * 0.99)] if latencies else 0
+    out = {
+        "published": len(want), "publish_max_p99_ms": fanout["p99_ms"],
+        "push_p50_ms": latencies[len(latencies) // 2] if latencies else 0,
+        "push_p99_ms": p99, "per_worker": per_worker,
+    }
+    print("c3-fanout: " + json.dumps(out), flush=True)
+    return out
+
+
+def cmd_c4_cas(args, token):
+    seed = agent_call(0, "config-fanout", {
+        "group": CONFIG_CAS["group"], "dataId": CONFIG_CAS["dataId"],
+        "payload": "cas-seed", "updates": "1", "interval_ms": "0",
+    }, timeout=120)
+    assert seed["persistent_err"] == 0, seed
+    current_content = seed["versions"][0]["content"]
+    current_md5 = content_md5(current_content)
+    rounds = []
+
+    def race(md5, tag):
+        def one(w):
+            return agent_call(w, "config-cas-once", {
+                "group": CONFIG_CAS["group"], "dataId": CONFIG_CAS["dataId"],
+                "content": f"{tag}-w{w}", "casMd5": md5,
+            }, timeout=120)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as ex:
+            return [(w, r["won"]) for w, r in zip(range(WORKERS), ex.map(one, range(WORKERS)))]
+
+    for r in range(1, args.cas_rounds + 1):
+        stale_md5 = current_md5
+        winners = [w for w, won in race(current_md5, f"cas-r{r}") if won]
+        assert len(winners) == 1, (r, winners)
+        current_content = f"cas-r{r}-w{winners[0]}"
+        current_md5 = content_md5(current_content)
+        for port in NODES:
+            got = config_content(port, CONFIG_CAS, token)
+            assert got == current_content, (r, port, got, current_content)
+        stale_winners = [w for w, won in race(stale_md5, f"stale-r{r}") if won]
+        assert not stale_winners, (r, stale_winners)
+        rounds.append({"round": r, "winner_worker": winners[0] + 1, "stale_winners": 0})
+
+    out = {"rounds": rounds, "final_content": current_content, "final_md5": current_md5}
+    print("c4-cas: " + json.dumps(out), flush=True)
+    return out
+
+
+def node_container(n):
+    """Resolve the actual server container name (batata or upstream Nacos)."""
+    for prefix in ("batata-node", "nacos-node"):
+        name = f"{prefix}{n}"
+        if subprocess.run(["podman", "inspect", name],
+                          capture_output=True).returncode == 0:
+            return name
+    raise RuntimeError(f"no server container found for node {n}")
+
+
+def cmd_c8_restart(args, token):
+    name = node_container(args.restart_node)
+    subprocess.run(["podman", "restart", name], check=True, capture_output=True, text=True)
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        try:
+            for port in NODES:
+                http_request(f"http://127.0.0.1:{port}/nacos/v3/admin/core/state/liveness", timeout=5)
+            token = login()
+            break
+        except Exception:
+            time.sleep(2.0)
+    else:
+        raise RuntimeError(f"cluster did not recover after {name} restart")
+    recs = load_active_records(args)
+    v = config_verify_all(token, recs, timeout=args.wait, sample=args.sample)
+    assert v["ok"], v
+
+    # Listener re-establishment after restart: one fresh publish must reach
+    # all listening workers (publisher is a dedicated separate worker).
+    key = f"{CONFIG_HOT['namespace']}|{CONFIG_HOT['group']}|{CONFIG_HOT['dataId']}"
+    publisher = WORKERS - 1
+    listeners_w = list(range(WORKERS - 1))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(listeners_w) + 1) as ex:
+        listeners = [ex.submit(agent_call, w, "config-listen",
+                               {"keys": key, "hold_ms": "8000"}, timeout=120)
+                     for w in listeners_w]
+        time.sleep(2.0)
+        pub = ex.submit(agent_call, publisher, "config-fanout", {
+            "group": CONFIG_HOT["group"], "dataId": CONFIG_HOT["dataId"],
+            "payload": "scale-restart", "updates": "1", "interval_ms": "0",
+        }, timeout=120)
+        fanout = pub.result()
+        received = [f.result() for f in listeners]
+    want = fanout["versions"][0]["content"]
+    got_workers = [w + 1 for w, r in zip(listeners_w, received)
+                   if any(e["content"] == want for e in r.get("received", []))]
+    assert len(got_workers) == len(listeners_w), (want, got_workers)
+    out = {"restarted": name, "durability": v, "listener_reestablished": got_workers}
+    print("c8-restart: " + json.dumps(out), flush=True)
+    return out
+
+
+def cmd_config_teardown(args, token):
+    recs = load_active_records(args)
+    s = run_parallel_workers(args, "config-delete", {"token": token})
+    assert s["persistent_err"] == 0, s
+    for port in NODES:
+        config_delete_admin(port, CONFIG_HOT, token)
+        config_delete_admin(port, CONFIG_CAS, token)
+    deadline = time.time() + args.wait
+    while True:
+        left = []
+        for port in NODES:
+            for rec in recs[:args.sample or len(recs)] + [CONFIG_HOT, CONFIG_CAS]:
+                if config_content(port, rec, token) is not None:
+                    left.append((port, rec["dataId"]))
+        if not left or time.time() >= deadline:
+            break
+        time.sleep(1.0)
+    assert not left, left[:10]
+    out = {"deleted": s["persistent_ok"], "err": s["persistent_err"], "residue": 0}
+    print("config-teardown: " + json.dumps(out), flush=True)
+    return out
+
+
 def cmd_teardown(args, token):
     s = run_parallel_workers(args, "deregister", [])
     assert s["persistent_err"] == 0 and s["ephemeral_err"] == 0, s
@@ -618,10 +893,18 @@ def main():
     ap.add_argument("--offset", type=int, default=0, help="record offset for smoke runs")
     ap.add_argument("--rate", type=int, default=2000, help="aggregate ops/sec across 10 workers (0=unlimited)")
     ap.add_argument("--concurrency", type=int, default=64)
-    ap.add_argument("phase", choices=["preflight", "configure-clusters", "ramp", "verify", "fault", "churn", "teardown", "all"])
+    ap.add_argument("phase", choices=["preflight", "configure-clusters", "ramp", "verify", "fault",
+                                      "churn", "teardown", "all", "c1-bulk", "c2-subscribe",
+                                      "c3-fanout", "c4-cas", "c8-restart", "config-teardown", "config-all"])
     ap.add_argument("--worker", type=int, default=0)
     ap.add_argument("--ports", default="20000-20004")
     ap.add_argument("--wait", type=int, default=90)
+    ap.add_argument("--listen-ms", type=int, default=10000)
+    ap.add_argument("--updates", type=int, default=5)
+    ap.add_argument("--interval-ms", type=int, default=1200)
+    ap.add_argument("--cas-rounds", type=int, default=5)
+    ap.add_argument("--sample", type=int, default=0, help="verify only N configs (0=all)")
+    ap.add_argument("--restart-node", type=int, default=2, choices=[1, 2, 3])
     ap.add_argument("--client", choices=["go", "java"], default="go",
                     help="worker SDK client family (go=v2.3.6, java=3.3.1)")
     args = ap.parse_args()
@@ -638,10 +921,20 @@ def main():
         cmd_verify(args, token)
         cmd_fault(args, token)
         cmd_teardown(args, token)
+    elif phase == "config-all":
+        cmd_c1_bulk(args, token)
+        cmd_c2_subscribe(args, token)
+        cmd_c3_fanout(args, token)
+        cmd_c4_cas(args, token)
+        cmd_c8_restart(args, token)
+        cmd_config_teardown(args, token)
     else:
         {"preflight": lambda a, t: None, "configure-clusters": cmd_configure_clusters,
          "ramp": cmd_ramp, "verify": cmd_verify, "fault": cmd_fault,
-         "churn": cmd_churn, "teardown": cmd_teardown}[phase](args, token)
+         "churn": cmd_churn, "teardown": cmd_teardown,
+         "c1-bulk": cmd_c1_bulk, "c2-subscribe": cmd_c2_subscribe,
+         "c3-fanout": cmd_c3_fanout, "c4-cas": cmd_c4_cas,
+         "c8-restart": cmd_c8_restart, "config-teardown": cmd_config_teardown}[phase](args, token)
     print(f"phase {phase} DONE")
 
 
