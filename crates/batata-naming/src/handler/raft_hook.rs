@@ -12,6 +12,9 @@ use std::sync::Arc;
 use batata_consistency::raft::NamingApplyHook;
 use batata_consistency::raft::state_machine::StoredInstance;
 
+use crate::healthcheck::active_scheduler::{
+    ActiveCheckEvent, ActiveCheckNotifier, active_check_task_id,
+};
 use crate::model::Instance;
 use crate::service::NamingService;
 use crate::service::build_instance_key_parts;
@@ -19,9 +22,9 @@ use crate::service::build_instance_key_parts;
 /// Represents a `NamingApplyHookImpl`.
 pub struct NamingApplyHookImpl {
     naming: Arc<NamingService>,
-    /// When wired, wakes the active-health-check scheduler on persistent
-    /// instance registration / snapshot load.
-    active_check_notify: Option<Arc<tokio::sync::Notify>>,
+    /// When wired, drives the active-health-check scheduler with incremental
+    /// create/cancel events on the synchronous Raft apply thread.
+    active_check_notifier: Option<ActiveCheckNotifier>,
 }
 
 impl NamingApplyHookImpl {
@@ -29,19 +32,25 @@ impl NamingApplyHookImpl {
     pub fn new(naming: Arc<NamingService>) -> Self {
         Self {
             naming,
-            active_check_notify: None,
+            active_check_notifier: None,
         }
     }
 
     /// Attach the active-health-check scheduler's wake-up handle.
-    pub fn with_active_check_notify(mut self, notify: Arc<tokio::sync::Notify>) -> Self {
-        self.active_check_notify = Some(notify);
+    pub fn with_active_check_notifier(mut self, notifier: ActiveCheckNotifier) -> Self {
+        self.active_check_notifier = Some(notifier);
         self
     }
 
-    fn wake_active_checks(&self) {
-        if let Some(notify) = &self.active_check_notify {
-            notify.notify_one();
+    fn active_check_event(&self, event: ActiveCheckEvent) {
+        if let Some(notifier) = &self.active_check_notifier {
+            notifier.notify_event(event);
+        }
+    }
+
+    fn wake_full_active_checks(&self) {
+        if let Some(notifier) = &self.active_check_notifier {
+            notifier.notify_full();
         }
     }
 }
@@ -143,7 +152,7 @@ impl NamingApplyHook for NamingApplyHookImpl {
             expected.len(),
             removed
         );
-        self.wake_active_checks();
+        self.wake_full_active_checks();
     }
 
     fn on_register(
@@ -172,9 +181,15 @@ impl NamingApplyHook for NamingApplyHookImpl {
             service_name: service_name.to_string(),
             metadata: parse_metadata(metadata),
         };
+        let event_instance = instance.clone();
         self.naming
             .register_instance(namespace_id, group_name, service_name, instance);
-        self.wake_active_checks();
+        self.active_check_event(ActiveCheckEvent::Register {
+            namespace: namespace_id.to_string(),
+            group: group_name.to_string(),
+            service: service_name.to_string(),
+            instance: Box::new(event_instance),
+        });
     }
 
     fn on_deregister(
@@ -201,6 +216,14 @@ impl NamingApplyHook for NamingApplyHookImpl {
                 return;
             }
         };
+        let task_id = active_check_task_id(
+            namespace_id,
+            group_name,
+            service_name,
+            &ip,
+            port,
+            &cluster_name,
+        );
         let instance = Instance {
             ip,
             port,
@@ -209,6 +232,7 @@ impl NamingApplyHook for NamingApplyHookImpl {
         };
         self.naming
             .deregister_instance(namespace_id, group_name, service_name, &instance);
+        self.active_check_event(ActiveCheckEvent::Deregister { task_id });
     }
 
     fn on_update(
@@ -240,6 +264,10 @@ impl NamingApplyHook for NamingApplyHookImpl {
             return;
         };
 
+        let old_ip = existing.ip.clone();
+        let old_port = existing.port;
+        let old_enabled = existing.enabled;
+
         if let Some(ip) = ip {
             existing.ip = ip.to_string();
         }
@@ -266,15 +294,40 @@ impl NamingApplyHook for NamingApplyHookImpl {
         // Persistent instances never flip to ephemeral via update.
         existing.ephemeral = false;
 
+        // Only emit active-check events when the task identity or desirability
+        // changes. Health-only updates (the dominant persistent-instance update
+        // path) must NOT wake the scheduler or they would trigger a task churn.
+        let moved = existing.ip != old_ip || existing.port != old_port;
+        let enabled_changed = existing.enabled != old_enabled;
+        let event_instance = existing.clone();
         self.naming
             .register_instance(namespace_id, group_name, service_name, existing);
+        if moved {
+            self.active_check_event(ActiveCheckEvent::Deregister {
+                task_id: active_check_task_id(
+                    namespace_id,
+                    group_name,
+                    service_name,
+                    &old_ip,
+                    old_port,
+                    &event_instance.cluster_name,
+                ),
+            });
+        }
+        if moved || enabled_changed {
+            self.active_check_event(ActiveCheckEvent::Register {
+                namespace: namespace_id.to_string(),
+                group: group_name.to_string(),
+                service: service_name.to_string(),
+                instance: Box::new(event_instance),
+            });
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn stored_instance(instance_id: &str, ip: &str, port: u16) -> StoredInstance {
         StoredInstance {
@@ -372,18 +425,23 @@ mod tests {
         assert_eq!(keys, vec!["10.0.0.1#8080#DEFAULT".to_string()]);
     }
 
-    #[tokio::test]
-    async fn on_register_wakes_active_check_scheduler() {
-        use tokio::sync::Notify;
-
-        let naming = Arc::new(NamingService::new());
-        let notify = Arc::new(Notify::new());
+    fn register_hook(
+        naming: &Arc<NamingService>,
+    ) -> (
+        NamingApplyHookImpl,
+        ActiveCheckNotifier,
+        tokio::sync::mpsc::Receiver<ActiveCheckEvent>,
+    ) {
+        let (notifier, rx) = ActiveCheckNotifier::new_for_test(16);
         let hook =
-            NamingApplyHookImpl::new(naming.clone()).with_active_check_notify(notify.clone());
+            NamingApplyHookImpl::new(naming.clone()).with_active_check_notifier(notifier.clone());
+        (hook, notifier, rx)
+    }
 
-        // Without a registration, no wake-up is pending.
-        let idle = tokio::time::timeout(Duration::from_millis(20), notify.notified()).await;
-        assert!(idle.is_err(), "unexpected wake-up before registration");
+    #[test]
+    fn on_register_emits_delta_event() {
+        let naming = Arc::new(NamingService::new());
+        let (hook, _notifier, mut rx) = register_hook(&naming);
 
         hook.on_register(
             "public",
@@ -399,11 +457,22 @@ mod tests {
             "DEFAULT",
         );
 
-        let woken = tokio::time::timeout(Duration::from_millis(100), notify.notified()).await;
-        assert!(
-            woken.is_ok(),
-            "on_register must wake the active check scheduler"
-        );
+        match rx.try_recv().expect("on_register must emit a delta event") {
+            ActiveCheckEvent::Register {
+                namespace,
+                group,
+                service,
+                instance,
+            } => {
+                assert_eq!(namespace, "public");
+                assert_eq!(group, "DEFAULT_GROUP");
+                assert_eq!(service, "svc-a");
+                assert_eq!(instance.ip, "10.0.0.1");
+                assert_eq!(instance.port, 8080);
+                assert_eq!(instance.cluster_name, "DEFAULT");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
         assert_eq!(
             naming
                 .get_instances_snapshot("public", "DEFAULT_GROUP", "svc-a", "*", false)
@@ -412,21 +481,178 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn on_snapshot_loaded_wakes_active_check_scheduler() {
-        use tokio::sync::Notify;
-
+    #[test]
+    fn on_deregister_emits_cancel_event() {
         let naming = Arc::new(NamingService::new());
-        let notify = Arc::new(Notify::new());
-        let hook =
-            NamingApplyHookImpl::new(naming.clone()).with_active_check_notify(notify.clone());
+        let (hook, _notifier, mut rx) = register_hook(&naming);
+
+        hook.on_register(
+            "public",
+            "DEFAULT_GROUP",
+            "svc-a",
+            "10.0.0.1#8080#DEFAULT",
+            "10.0.0.1",
+            8080,
+            1.0,
+            true,
+            true,
+            "{}",
+            "DEFAULT",
+        );
+        let _ = rx.try_recv();
+
+        hook.on_deregister("public", "DEFAULT_GROUP", "svc-a", "10.0.0.1#8080#DEFAULT");
+        match rx
+            .try_recv()
+            .expect("on_deregister must emit a delta event")
+        {
+            ActiveCheckEvent::Deregister { task_id } => {
+                assert_eq!(task_id, "public:DEFAULT_GROUP:svc-a:10.0.0.1:8080:DEFAULT");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn on_snapshot_loaded_signals_full_reconcile() {
+        let naming = Arc::new(NamingService::new());
+        let (hook, notifier, mut rx) = register_hook(&naming);
 
         hook.on_snapshot_loaded(vec![stored_instance("keep", "10.0.0.1", 8080)]);
-
-        let woken = tokio::time::timeout(Duration::from_millis(100), notify.notified()).await;
         assert!(
-            woken.is_ok(),
-            "on_snapshot_loaded must wake the active check scheduler"
+            rx.try_recv().is_err(),
+            "snapshot load needs a full reconcile, not a single delta"
         );
+        assert!(
+            notifier.full_reconcile_signaled().await,
+            "on_snapshot_loaded must request full active check reconciliation"
+        );
+    }
+
+    #[tokio::test]
+    async fn on_update_health_only_does_not_wake_active_checks() {
+        let naming = Arc::new(NamingService::new());
+        let (hook, notifier, mut rx) = register_hook(&naming);
+        hook.on_register(
+            "public",
+            "DEFAULT_GROUP",
+            "svc-a",
+            "10.0.0.1#8080#DEFAULT",
+            "10.0.0.1",
+            8080,
+            1.0,
+            true,
+            true,
+            "{}",
+            "DEFAULT",
+        );
+        let _ = rx.try_recv();
+
+        hook.on_update(
+            "public",
+            "DEFAULT_GROUP",
+            "svc-a",
+            "10.0.0.1#8080#DEFAULT",
+            None,
+            None,
+            Some(0.5),
+            Some(false),
+            None,
+            None,
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "health-only updates must not emit active-check delta events"
+        );
+        assert!(
+            !notifier.full_reconcile_signaled().await,
+            "health-only updates must not trigger a full reconcile"
+        );
+    }
+
+    #[test]
+    fn on_update_enabled_change_emits_register_event() {
+        let naming = Arc::new(NamingService::new());
+        let (hook, _notifier, mut rx) = register_hook(&naming);
+        hook.on_register(
+            "public",
+            "DEFAULT_GROUP",
+            "svc-a",
+            "10.0.0.1#8080#DEFAULT",
+            "10.0.0.1",
+            8080,
+            1.0,
+            true,
+            true,
+            "{}",
+            "DEFAULT",
+        );
+        let _ = rx.try_recv();
+
+        hook.on_update(
+            "public",
+            "DEFAULT_GROUP",
+            "svc-a",
+            "10.0.0.1#8080#DEFAULT",
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+        );
+        match rx.try_recv().expect("enabled change must emit an event") {
+            ActiveCheckEvent::Register { instance, .. } => assert!(!instance.enabled),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn on_update_address_change_emits_deregister_then_register() {
+        let naming = Arc::new(NamingService::new());
+        let (hook, _notifier, mut rx) = register_hook(&naming);
+        hook.on_register(
+            "public",
+            "DEFAULT_GROUP",
+            "svc-a",
+            "10.0.0.1#8080#DEFAULT",
+            "10.0.0.1",
+            8080,
+            1.0,
+            true,
+            true,
+            "{}",
+            "DEFAULT",
+        );
+        let _ = rx.try_recv();
+
+        hook.on_update(
+            "public",
+            "DEFAULT_GROUP",
+            "svc-a",
+            "10.0.0.1#8080#DEFAULT",
+            Some("10.0.0.9"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        match rx
+            .try_recv()
+            .expect("address change must cancel the old task")
+        {
+            ActiveCheckEvent::Deregister { task_id } => {
+                assert_eq!(task_id, "public:DEFAULT_GROUP:svc-a:10.0.0.1:8080:DEFAULT");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match rx
+            .try_recv()
+            .expect("address change must schedule the new task")
+        {
+            ActiveCheckEvent::Register { instance, .. } => assert_eq!(instance.ip, "10.0.0.9"),
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

@@ -392,11 +392,26 @@ impl HealthCheckTask {
                     metadata: None,
                     now_ms: batata_common::datetime::Utc::now().timestamp_millis(),
                 }));
-            match raft.write(req).await {
+            let write_started = std::time::Instant::now();
+            let outcome = raft.write(req).await;
+            let write_elapsed = write_started.elapsed();
+            match outcome {
                 Ok(resp) if resp.success => {
+                    if write_elapsed.as_millis() >= 1000 {
+                        warn!(
+                            elapsed_ms = write_elapsed.as_millis(),
+                            "Slow Raft health update commit for {}:{} -> {}",
+                            self.instance.ip,
+                            self.instance.port,
+                            healthy
+                        );
+                    }
                     debug!(
+                        elapsed_ms = write_elapsed.as_millis(),
                         "Updated persistent instance {}:{} health to {} via Raft",
-                        self.instance.ip, self.instance.port, healthy
+                        self.instance.ip,
+                        self.instance.port,
+                        healthy
                     );
                 }
                 Ok(resp) => {

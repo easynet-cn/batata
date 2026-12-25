@@ -519,3 +519,43 @@ The advisory high-churn SDK p99 debt shrank by ~2.7× on Java (96 → 33 ms)
 and Go (59 → 22 ms), while batata still converges ~0.2–0.3 s faster than
 upstream and keeps 0 errors / exact set equality at all 50K tiers. Logs:
 `/tmp/scale50k/retest-{s2,n3}-{java,go}-{batata,upstream}*.log`.
+
+## 19. Event-driven active-check wake-up revalidation (HEAD `b5aedf05` + delta)
+
+Replaced the 100 ms coalesced full-scan wake-up with a bounded (4096)
+incremental `ActiveCheckEvent` channel driven by `NamingApplyHookImpl`:
+register/enabled-change/address-change emit O(1) `Register`/`Deregister`
+deltas, `on_deregister` cancels immediately, snapshot install and channel
+overflow coalesce into one full reconcile, and health-only `on_update` emits
+no event (avoiding 300 full scans per fault). The 2 s full reconciliation
+remains as a consistency safety net. No upstream-compat parameters changed.
+
+### Service S2 fault propagation + 1% churn (fresh 3-node volumes)
+
+| Phase | batata Java (was §18) | batata Go (was §18) |
+|---|---|---|
+| ramp max SDK p99 | 53 ms (53 ms) | 12 ms (12 ms) |
+| fault unhealthy (300 persistent) | **3.2 / 3.4 / 3.6 s** (3.5 / 4.6 / 4.8 s) | **3.1 / 3.3 / 3.5 s** (4.6 / 4.7 / 4.9 s) |
+| fault recovery | 0.2 / 0.3 / 0.5 s | 0.2 / 0.3 / 0.5 s |
+| churn 1% max p99 / convergence | 12 ms / 2.5 s (11 ms / 2.5 s) | 5 ms / 2.5 s (5 ms / 2.5 s) |
+
+Node-to-node spread shrank from 1.3 s to 0.4 s. The new `Slow Raft health
+update commit` diagnostic (warn if `raft.write(PersistentInstanceUpdate)`
+exceeds 1 s) recorded **0 occurrences** on all three nodes during the 300-instance
+fault, confirming Raft health commit is not the tail-latency source; the
+remaining ~3.2–3.6 s is the upstream-compatible adaptive probe phase plus
+1 s controller polling granularity.
+
+### 50K N3 dynamic churn (fresh volumes, 0 errors, exact convergence)
+
+| Tier | batata Java (was §18) | batata Go (was §18) |
+|---|---|---|
+| 1% / 502 | **12 ms** (19 ms) | **7 ms** (5 ms) |
+| 5% / 2,457 | **21 ms** (28 ms) | **7 ms** (18 ms) |
+| 10% / 4,687 | **17 ms** (33 ms) | **12 ms** (22 ms) |
+| convergence / reconnect | 3.2 / 3.2–3.3 s | 3.3 / 3.3 s |
+
+Reusing volumes across S2 and N3 caused a stale service-polarity conflict
+(`persistent_err=7040`, `ErrCode:21004`) on the first attempt, matching the
+§18 upstream observation; `podman compose ... down -v` before S2/N3 avoids it.
+Logs: `/tmp/scale50k/delta-{s2,n3}-{java,go}-*.log`.

@@ -703,7 +703,7 @@ impl AppBuilder {
         {
             let mut hook = batata_naming::handler::raft_hook::NamingApplyHookImpl::new(ns.clone());
             if let Some(hc_manager) = &self.health_check_manager {
-                hook = hook.with_active_check_notify(hc_manager.active_check_notifier());
+                hook = hook.with_active_check_notifier(hc_manager.active_check_notifier());
             }
             let hook = std::sync::Arc::new(hook);
             raft.register_naming_hook(hook).await;

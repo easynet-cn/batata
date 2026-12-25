@@ -27,7 +27,7 @@ use std::sync::Arc;
 use batata_core::service::distro::DistroMapper;
 
 // Re-export common types
-pub use active_scheduler::ActiveCheckScheduler;
+pub use active_scheduler::{ActiveCheckEvent, ActiveCheckNotifier, ActiveCheckScheduler};
 pub use checker::{HealthCheckResult, HealthChecker};
 pub use config::{HealthCheckConfig, HttpHealthParams, TcpHealthParams};
 pub use configurer::{
@@ -196,9 +196,9 @@ impl HealthCheckManager {
             .set_distro_protocol(distro_protocol);
     }
 
-    /// Shared wake-up handle for the Raft apply hook to signal new persistent
-    /// registrations without waiting for the periodic reconcile tick.
-    pub fn active_check_notifier(&self) -> Arc<tokio::sync::Notify> {
+    /// Shared wake-up handle for the Raft apply hook to signal persistent
+    /// instance create/delete events without waiting for the periodic tick.
+    pub fn active_check_notifier(&self) -> ActiveCheckNotifier {
         self.active_scheduler.notifier()
     }
 
