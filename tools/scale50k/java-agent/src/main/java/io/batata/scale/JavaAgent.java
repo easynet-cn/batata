@@ -12,6 +12,8 @@ package io.batata.scale;
 import com.alibaba.nacos.api.PropertyKeyConst;
 import com.alibaba.nacos.api.naming.NamingFactory;
 import com.alibaba.nacos.api.naming.NamingService;
+import com.alibaba.nacos.api.naming.listener.EventListener;
+import com.alibaba.nacos.api.naming.listener.NamingEvent;
 import com.alibaba.nacos.api.naming.pojo.Instance;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
@@ -190,6 +192,7 @@ public final class JavaAgent {
         server.createContext("/config-publish", JavaAgent::handleConfigPublish);
         server.createContext("/config-delete", JavaAgent::handleConfigDelete);
         server.createContext("/config-listen", JavaAgent::handleConfigListen);
+        server.createContext("/service-subscribe", JavaAgent::handleServiceSubscribe);
         server.createContext("/config-fanout", JavaAgent::handleConfigFanout);
         server.createContext("/config-cas-once", JavaAgent::handleConfigCasOnce);
         server.createContext("/shutdown", JavaAgent::handleShutdown);
@@ -359,6 +362,63 @@ public final class JavaAgent {
         OP_LOCK.lock();
         try {
             writeJson(ex, 200, ConfigAgent.doListen(keys, intParam(q, "hold_ms", 10000)));
+        } catch (Exception e) {
+            writeJson(ex, 500, Map.of("error", String.valueOf(e)));
+        } finally {
+            OP_LOCK.unlock();
+        }
+    }
+
+    private static void handleServiceSubscribe(HttpExchange ex) throws IOException {
+        Map<String, String> q = query(ex);
+        List<String> services = new ArrayList<>();
+        for (String s : q.getOrDefault("services", "").split(",")) {
+            if (!s.isBlank()) {
+                services.add(s.trim());
+            }
+        }
+        int holdMs = intParam(q, "hold_ms", 10000);
+        int[] errors = {0};
+        List<Map<String, Object>> events = Collections.synchronizedList(new ArrayList<>());
+        OP_LOCK.lock();
+        try {
+            Map<String, EventListener> listeners = new HashMap<>();
+            for (String svc : services) {
+                EventListener listener = event -> {
+                    NamingEvent ne = (NamingEvent) event;
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("service", ne.getServiceName());
+                    row.put("count", ne.getInstances() == null ? 0 : ne.getInstances().size());
+                    row.put("ts_ms", System.currentTimeMillis());
+                    events.add(row);
+                };
+                listeners.put(svc, listener);
+                try {
+                    naming.subscribe(svc, "DEFAULT_GROUP", listener);
+                } catch (Exception e) {
+                    errors[0]++;
+                }
+            }
+            try {
+                Thread.sleep(holdMs);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            listeners.forEach((svc, listener) -> {
+                try {
+                    naming.unsubscribe(svc, "DEFAULT_GROUP", listener);
+                } catch (Exception ignored) {
+                }
+            });
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("subscriptions", services.size());
+            out.put("events", events.size());
+            out.put("err", errors[0]);
+            List<Map<String, Object>> tail = events.size() > 20
+                ? new ArrayList<>(events.subList(events.size() - 20, events.size()))
+                : new ArrayList<>(events);
+            out.put("event_samples", tail);
+            writeJson(ex, 200, out);
         } catch (Exception e) {
             writeJson(ex, 500, Map.of("error", String.valueOf(e)));
         } finally {

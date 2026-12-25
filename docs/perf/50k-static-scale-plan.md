@@ -1,11 +1,12 @@
 # 50K static scale test plan — batata 3-node cluster (Nacos Go SDK CLI)
 
-Status: **Phase-1 PASS + upstream A/B parity PASS + post-hardening revalidation PASS**
+Status: **Phase-1 PASS + upstream A/B parity PASS + post-hardening revalidation PASS + S3/extended/N2 full A/B PASS**
 (`tools/scale50k/`, 3-node cluster + 10 Go SDK workers / Java SDK 3.3.1 peer
-clients, default auth, no proxy). Current HEAD `2d98f9e8`: full regression gate
-**PASS** (`reports/regression/20261225-184437/report.md`, 4,820 unit tests,
-matrix 6/6, blockers=0); §18–§19 S2 fault and 50K N3 churn revalidations passed
-with 0 errors, exact set convergence and 0 residue.
+clients, default auth, no proxy). Final full regression gate **PASS**
+(`reports/regression/20261226-003412/report.md`, 4,824 unit tests, matrix 6/6,
+0 Raft health anomalies, blockers=0); §18–§19 S2 fault and 50K N3 churn, and §20
+S3 / C5–C9 / N4–N7 / N2 revalidations passed with 0 errors, exact set
+convergence and 0 residue.
 Baseline commit: `17b0b003` (full gate `20261224-055006` PASS, persistent active-check
 parity verified against Nacos 3.3.1 in `docs/compat/review-report.md` §44).
 Execution uncovered and fixed one further defect: the production health-check
@@ -561,3 +562,92 @@ Reusing volumes across S2 and N3 caused a stale service-polarity conflict
 (`persistent_err=7040`, `ErrCode:21004`) on the first attempt, matching the
 §18 upstream observation; `podman compose ... down -v` before S2/N3 avoids it.
 Logs: `/tmp/scale50k/delta-{s2,n3}-{java,go}-*.log`.
+
+## 20. Phase 0 capacity fix + S3 / extended / N2 full A/B matrix
+
+Three compatibility-preserving changes were made before this measurement round:
+
+1. **Phase 0 naming capacity (`crates/batata-naming/src/healthcheck/reactor.rs`).**
+   `MAX_CHECK_TASKS` was raised 16,384 → 65,536 for production (test cap stays 8).
+   The `HealthCheckReactor` responsibility gate now runs *before* spawning a
+   long-lived task: non-responsible `ip:port` keys are stored as lightweight
+   `pending` entries, and a 2 s `ReconcilePending` ticker promotes them after a
+   Raft/Distro membership change. `Cancel` / `Shutdown` clear `pending` too.
+   Previously the cap silently dropped ~33K of 50K persistent active probes.
+   Two new unit tests and mutant checks pin the gate and promotion filter.
+2. **Beta/gray absent GET parity (`crates/batata-config/src/api/v3/admin/config.rs`).**
+   `GET /v3/admin/cs/config/beta` and `GET /v3/admin/cs/config/gray/info` now
+   return HTTP 404 `RESOURCE_NOT_FOUND` when absent, matching Nacos 3.3.1
+   (previously `200 + data:null`). Covered by two unit tests + mutant check.
+3. **Target-aware scale harness** (`tools/scale50k/`): `--target {batata,upstream}`
+   so upstream receives form-only POSTs (Tomcat `getParameter` concatenates
+   query+form values), while batata echoes `namespaceId`/`groupName`/`dataId`
+   into the query for its query-only `ConfigHttpResourceParser`; run-scoped
+   `scale-*` config IDs; upstream MySQL cleanup of only scale-created rows
+   (poisoned comma-joined `namespaceId`s otherwise kill `dump all executor`);
+   Go retry accounting fix; Java `/service-subscribe` endpoint; `/mode` worker
+   probe endpoint; `_numeric_peak` for podman stats.
+
+Full report: `reports/perf/20261226-003303/ab-summary.md`. All four
+`{Java SDK 3.3.1, Go SDK v2.3.6} × {upstream 3.3.1, batata}` combinations
+passed every S3, C5–C9, N4–N7, and N2 phase.
+
+### S3 tier (100K configs / 10K listeners / 1000 services / 100K instances / 5% churn)
+
+| Tier | Upstream Java | batata Java | Upstream Go | batata Go |
+|---|---|---|---|---|
+| steady probes/s | 26,259.2 | 17,296.0 | 26,746.9 | 17,303.5 |
+| query p99 ms | 5.74 | **2.24** | 4.49 | **2.28** |
+| peak CPU (3 nodes) | 89–94% | 18.5–23.4% | 143–189% | 11.2–21.0% |
+| peak RSS (3 nodes) | 1.81–1.88 GB | 235–340 MB | 1.90–2.02 GB | 236–254 MB |
+| config publish p99 ms | 1,553 | **156** | 1,448 | **81** |
+| config push p50/p99 ms | 79 / 123 | **26 / 85** | 40 / 74 | **11 / 52** |
+| 5% churn max SDK p99 ms | 12 | 28 | 10 | 16 |
+| 5% churn convergence s | 5.2 | 4.7 | 5.3 | 4.8 |
+
+100K config publish/verify, 10K listeners, CAS 0 stale winners, node-restart
+durability 100K/100K, listener re-establishment on all surviving workers, and
+100K config deletion with 0 residue passed on both targets. Steady sampling
+recorded 0 cap-hit / slow-commit / OOM warnings on all nodes. Lower batata
+probe rate in the mixed S3 tier is an intentional consequence of the
+upstream-pinned adaptive probe interval (§44), while CPU, RSS, query p99 and
+config publish/push latency are materially better.
+
+### Extended scenario matrix (C5–C9, N4, N7, N5, N6)
+
+32/32 phase executions passed (4 combos × 8 phases):
+- **C5 beta/gray/tags**: `beta_isolated=true`, `tag_index=1`, `rollback=stable-v1`,
+  absent beta GET → 404 on both targets.
+- **C6 history/pagination**: 12 versions, `totalCount=12`, `pagesAvailable=3`,
+  identical 15 history wire keys; upstream `/v3/admin/cs/config/list` rejects
+  `*` in `dataId` (400), so the harness uses blank `dataId` on upstream and
+  fuzzy `scale-history*` on batata.
+- **C7 tenant isolation**: namespace/user/role/permission creation, cross-tenant
+  GET → 403, tenant `namespace:DEFAULT_GROUP:config/*` rw → 200.
+- **C9 import/export/delete**: 50-key batch, 3-node identical export, 0 residue,
+  unrelated key unchanged.
+- **N4 subscriptions** (314–389 events, 0 err), **N7** large list/checker refresh,
+  **N6** stop/rejoin node2 (20K exact convergence before/during/after),
+  **N5** `tcp_down`, `http_503`, `http_500`, `http_slow`, `ephemeral_disconnect`
+  (all 240 probe targets recover; 1,400 ephemeral instances removed on all nodes).
+  Upstream TCP recovery was 8.4–10.8 s vs batata 0.0–4.5 s in this session;
+  propagation timing remains advisory under the upstream-pinned probe parameters.
+
+### N2 — 50K all-persistent active probes (Phase 0 capacity proof)
+
+Manifest: 50,000 persistent TCP/HTTP instances + 100 ephemeral; 4,000 persistent
+fault targets. Phases: `ramp`, `steady`, `fault`, `teardown` — all PASS on all
+four combos.
+
+| Tier | Upstream Java | batata Java | Upstream Go | batata Go |
+|---|---|---|---|---|
+| steady probes/s | 38,658.7 | **57,444.0** | 39,913.5 | **57,453.4** |
+| query p99 ms | 13.70 | **2.37** | 13.46 | **2.42** |
+| peak CPU (3 nodes) | 134–175% | 29–40% | 150–219% | 23–39% |
+| peak RSS (3 nodes) | 1.84–1.89 GB | 276–288 MB | 1.85–2.04 GB | 274–299 MB |
+| cap-hit / slow-commit / OOM warnings | 0 | 0 | 0 | 0 |
+
+With the responsibility gate before spawn, each node holds only its ~1/3
+`ip:port` owner set as long-lived tasks, so the 65,536 cap is never approached;
+non-owner schedules stay as lightweight pending entries and promote on
+membership change.

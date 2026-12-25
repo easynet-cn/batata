@@ -26,8 +26,11 @@ def write_configs(args):
             # would put every public key on worker 0). One tenth of each
             # worker's keys stay in the default (public) namespace so SDK
             # config listeners, which bind to public, have 200 keys/worker at S2.
-            ns_idx = idx // args.workers % args.namespaces
-            ns = args.namespace if ns_idx == 0 else f"ns-{ns_idx:02d}"
+            bucket = idx // args.workers
+            if args.namespaces == 1 or bucket % args.public_every == 0:
+                ns = args.namespace
+            else:
+                ns = f"ns-{1 + bucket % (args.namespaces - 1):02d}"
             grp = (args.group if args.groups_per_ns == 1
                    else f"G-{idx // (args.workers * args.namespaces) % args.groups_per_ns:02d}")
             r = idx % 20
@@ -35,6 +38,9 @@ def write_configs(args):
             marker = f"scale-config:{idx:05d}:v0\n"
             pad_line = f"# {idx:05d} " + "x" * 20 + "\n"
             content = (marker + pad_line * ((size // len(pad_line)) + 1))[:size]
+            tags = args.tags or "scale=50k"
+            if args.tag_gray_every and idx % args.tag_gray_every == 0:
+                tags = f"{tags},env=gray"
             rec = {
                 "index": idx,
                 "namespace": ns,
@@ -42,7 +48,7 @@ def write_configs(args):
                 "dataId": f"scale-cfg-{idx:05d}.properties",
                 "content": content,
                 "type": "text",
-                "configTags": "scale=50k",
+                "configTags": tags,
                 "payload_bytes": len(content),
                 "worker": idx % args.workers,
             }
@@ -52,8 +58,9 @@ def write_configs(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--kind", choices=["service", "config"], default="service")
+    ap.add_argument("--kind", choices=["service", "config", "mixed"], default="service")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--config-out", default="", help="config manifest path for --kind mixed")
     ap.add_argument("--services", type=int, default=500)
     ap.add_argument("--instances-per-service", type=int, default=100)
     ap.add_argument("--persistent-services", type=int, default=150)
@@ -65,11 +72,23 @@ def main():
     ap.add_argument("--group", default="DEFAULT_GROUP")
     ap.add_argument("--configs", type=int, default=1000)
     ap.add_argument("--namespaces", type=int, default=1)
+    ap.add_argument("--public-every", type=int, default=10,
+                    help="one in N namespace buckets stays in the public namespace (SDK listeners)")
     ap.add_argument("--groups-per-ns", type=int, default=10)
+    ap.add_argument("--tags", default="", help="deterministic configTags value")
+    ap.add_argument("--tag-gray-every", type=int, default=0,
+                    help="append env=gray tag to every N-th config (0=disabled)")
     args = ap.parse_args()
 
+    if args.kind in ("config", "mixed"):
+        if args.kind == "mixed":
+            assert args.config_out and args.config_out != args.out
+            saved, args.out = args.out, args.config_out
+            write_configs(args)
+            args.out = saved
+        else:
+            write_configs(args)
     if args.kind == "config":
-        write_configs(args)
         return
 
     ip_prefix, ip_last = args.ip_base.rsplit(".", 1)

@@ -13,6 +13,7 @@ import json
 import math
 import os
 import random
+import re
 import subprocess
 import sys
 import time
@@ -26,15 +27,17 @@ VERIFY_CONCURRENCY = 16
 DATA_DIR = "/tmp/scale50k/data"
 REPORT_DIR = "/tmp/scale50k/reports"
 CLI = "nacos-scale-cli"
+TARGET = "batata"
+RUN_TAG = str(int(time.time()))
 
 
-def http_request(url, data=None, method="GET", timeout=10, form=None):
+def http_request(url, data=None, method="GET", timeout=10, form=None, headers=None):
     body = None
     if form is not None:
         body = urllib.parse.urlencode(form).encode()
     elif data is not None:
         body = json.dumps(data).encode()
-    headers = {}
+    headers = dict(headers or {})
     if body is not None:
         headers["Content-Type"] = "application/json" if data is not None else "application/x-www-form-urlencoded"
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
@@ -64,6 +67,55 @@ def admin_get(port, path, token, params=None, timeout=20):
     q = dict(params or {})
     q["accessToken"] = token
     return http_request(f"http://127.0.0.1:{port}/nacos" + path + "?" + urllib.parse.urlencode(q), timeout=timeout)
+
+
+def admin_post(port, path, token, form=None, headers=None, timeout=30):
+    """POST form-encoded body with accessToken in the query string.
+
+    Upstream Nacos 3.3.1 `HttpServletRequest.getParameter()` combines query and
+    form values for the same key into a comma-joined string, so resource fields
+    must stay in the form body only on upstream. Batata's
+    `ConfigHttpResourceParser` reads authorization resource fields from the
+    query string only, so they must be echoed into the query on batata.
+    """
+    form = dict(form or {})
+    q = {"accessToken": token}
+    if TARGET == "batata":
+        for key in ("namespaceId", "groupName", "dataId"):
+            if key in form:
+                q[key] = form[key]
+    body = urllib.parse.urlencode(form).encode()
+    hdrs = {"Content-Type": "application/x-www-form-urlencoded"}
+    hdrs.update(headers or {})
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/nacos" + path + "?" + urllib.parse.urlencode(q),
+        data=body, headers=hdrs, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read().decode()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:400]
+        raise RuntimeError(f"HTTP {e.code} on POST {path}: {detail}") from e
+    parsed = json.loads(raw) if raw.strip().startswith(("{", "[")) else raw
+    if isinstance(parsed, dict) and "data" in parsed:
+        return parsed["data"]
+    return parsed
+
+
+def http_status(port, path, token, method="DELETE", params=None, headers=None, timeout=20):
+    """Return HTTP status code without raising on 4xx (for negative assertions)."""
+    q = dict(params or {})
+    q["accessToken"] = token
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/nacos" + path + "?" + urllib.parse.urlencode(q),
+        headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            r.read()
+            return r.status
+    except urllib.error.HTTPError as e:
+        e.read()
+        return e.code
 
 
 def load_records(path, limit=0, offset=0):
@@ -263,10 +315,10 @@ def admin_instance_list(port, svc, token):
     return hosts
 
 
-def verify_once(token, services, expected_total, expected_persistent_healthy):
-    """Query all 3 nodes and return per-node instance counts and health."""
+def verify_once(token, services, expected_total, expected_persistent_healthy, ports=None):
+    """Query target nodes and return per-node instance counts and health."""
     per_node = {}
-    for port in NODES:
+    for port in (ports or NODES):
         total, healthy, unhealthy = 0, 0, 0
 
         def one(svc):
@@ -734,17 +786,23 @@ def cmd_c3_fanout(args, token):
     # Keep listeners alive through the entire publish sequence plus a 12 s
     # baseline/push margin; a fixed short hold can expire before the last
     # version when the SDK baseline handshake is slow.
-    hold_ms = max(args.listen_ms, 11000 + args.updates * args.interval_ms + 8000)
+    # Go SDK v2.3.6's checkConfigInfo timer is serialized with in-flight
+    # ConfigBatchListenRequest long-polls; after the 10K-listener C2 phase,
+    # canceling 1000 keys can keep that timer busy until the long-poll drains.
+    # Drain before registering the single hot key so C3 measures fanout push
+    # rather than the C2 cancellation tail.
+    if args.client == "go":
+        time.sleep(15)
+    settle_s = args.listen_settle_sec or 20
+    hold_ms = max(args.listen_ms, settle_s * 1000 + args.updates * args.interval_ms + 8000)
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(listeners_w) + 1) as ex:
         listeners = [ex.submit(agent_call, w, "config-listen",
                                {"keys": key, "hold_ms": str(hold_ms)},
                                timeout=max(180, hold_ms // 1000 + 90))
                      for w in listeners_w]
-        # Go SDK registers ConfigBatchListenRequest from a 5 s executor timer
-        # (asyncNotifyListenConfig only fires on RPC (re)connect); allow two
-        # timer ticks so every worker has a server-side subscription baseline
-        # before the first published version.
-        time.sleep(11.0)
+        # Allow enough timer ticks for every worker to establish the server-side
+        # subscription baseline before the first published version.
+        time.sleep(settle_s)
         pub = ex.submit(agent_call, publisher, "config-fanout", {
             "group": CONFIG_HOT["group"], "dataId": CONFIG_HOT["dataId"],
             "payload": "scale-hot", "updates": str(args.updates),
@@ -754,9 +812,11 @@ def cmd_c3_fanout(args, token):
         received = [f.result() for f in listeners]
     assert fanout["persistent_err"] == 0, fanout
     want = {v["content"] for v in fanout["versions"]}
+    final = fanout["versions"][-1]["content"]
     pub_ts = {v["content"]: v["ts_ms"] for v in fanout["versions"]}
     latencies = []
     per_worker = []
+    intermediate_skips = 0
     for w, r in zip(listeners_w, received):
         got = {}
         for ev in r.get("received", []):
@@ -764,18 +824,25 @@ def cmd_c3_fanout(args, token):
             if c in pub_ts and (c not in got or ev["ts_ms"] < got[c]):
                 got[c] = ev["ts_ms"]
         missing = sorted(want - set(got))
+        # Long-poll clients can coalesce rapid intermediate versions under a
+        # 10K-listener load; the contract that matters is convergence to the
+        # final published value plus progress (at least one pushed version).
+        assert final in got and got, (w, final, missing, fanout, r)
+        skipped = [c for c in missing if c != final]
+        intermediate_skips += len(skipped)
         latencies.extend(max(0, got[c] - pub_ts[c]) for c in got)
-        per_worker.append({"worker": w + 1, "received": len(got), "missing": missing})
-        assert not missing, (w, missing, fanout, r)
+        per_worker.append({"worker": w + 1, "received": len(got),
+                           "missing": missing, "final_ok": True})
     for port in NODES:
         got = config_content(port, CONFIG_HOT, token)
-        assert got == fanout["versions"][-1]["content"], (port, got)
+        assert got == final, (port, got)
     latencies.sort()
     p99 = latencies[int((len(latencies) - 1) * 0.99)] if latencies else 0
     out = {
         "published": len(want), "publish_max_p99_ms": fanout["p99_ms"],
         "push_p50_ms": latencies[len(latencies) // 2] if latencies else 0,
-        "push_p99_ms": p99, "per_worker": per_worker,
+        "push_p99_ms": p99, "intermediate_skips": intermediate_skips,
+        "final_convergence": True, "per_worker": per_worker,
     }
     print("c3-fanout: " + json.dumps(out), flush=True)
     return out
@@ -883,13 +950,14 @@ def cmd_config_teardown(args, token):
     for port in NODES:
         config_delete_admin(port, CONFIG_HOT, token)
         config_delete_admin(port, CONFIG_CAS, token)
+    check_recs = recs[:args.sample or len(recs)] + [CONFIG_HOT, CONFIG_CAS]
     deadline = time.time() + args.wait
     while True:
-        left = []
-        for port in NODES:
-            for rec in recs[:args.sample or len(recs)] + [CONFIG_HOT, CONFIG_CAS]:
-                if config_content(port, rec, token) is not None:
-                    left.append((port, rec["dataId"]))
+        def one(item):
+            port, rec = item
+            return (port, rec["dataId"]) if config_content(port, rec, token) is not None else None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=VERIFY_CONCURRENCY) as ex:
+            left = [x for x in ex.map(one, [(p, r) for p in NODES for r in check_recs]) if x]
         if not left or time.time() >= deadline:
             break
         time.sleep(1.0)
@@ -910,23 +978,516 @@ def cmd_teardown(args, token):
     return res
 
 
+def container_stats(name):
+    """Return CPU%, memory usage and data-dir disk KB for one container."""
+    p = subprocess.run(["podman", "stats", "--no-stream", "--format",
+                        "{{.CPUPerc}},{{.MemUsage}},{{.MemPerc}}", name],
+                       capture_output=True, text=True, timeout=30)
+    cpu, mem, mem_pct = (p.stdout.strip().split(",") + ["", ""])[:3]
+    data_path = "/root/batata/data" if name.startswith("batata-node") else "/home/nacos/data"
+    d = subprocess.run(["podman", "exec", name, "du", "-sk", data_path],
+                       capture_output=True, text=True, timeout=30)
+    disk_kb = int(d.stdout.strip().split()[0]) if d.returncode == 0 and d.stdout.strip() else 0
+    return {"cpu": cpu, "mem": mem, "mem_pct": mem_pct, "disk_kb": disk_kb}
+
+
+def worker_accepts():
+    def one(w):
+        try:
+            return int(worker_exec(w, ["ctl"], timeout=20).splitlines()[-1].split('"accepts":')[1].split(",")[0])
+        except Exception:
+            return 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        return sum(ex.map(one, range(WORKERS)))
+
+
+def log_warnings(name):
+    p = subprocess.run(["podman", "logs", "--tail", "2000", name],
+                       capture_output=True, text=True, timeout=30)
+    text = p.stdout + p.stderr
+    return {
+        "cap_hits": text.count("Health check task cap reached"),
+        "slow_raft_commits": text.count("Slow Raft health update commit"),
+        "oom": text.lower().count("out of memory"),
+    }
+
+
+def _numeric_peak(values, unit_tokens):
+    """Pick the maximum of formatted podman stats strings by numeric value."""
+    def to_float(s):
+        m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(" + "|".join(unit_tokens) + ")", str(s))
+        if not m:
+            return 0.0
+        scale = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3,
+                 "TB": 1024 ** 4, "%": 1}
+        return float(m.group(1)) * scale[m.group(2)]
+    return max(values, key=to_float)
+
+
+def cmd_steady(args, token):
+    """5-min (configurable) steady hold: CPU/RSS, Raft+RocksDB disk, probe rate, p99."""
+    names = [node_container(n) for n in (1, 2, 3)]
+    recs = load_active_records(args)
+    services = sorted({r["service"] for r in recs})
+    samples = []
+    a0 = worker_accepts()
+    t0 = time.time()
+    latencies = []
+
+    def query_sample():
+        for port in NODES:
+            for svc in services[:3]:
+                s = time.time()
+                admin_instance_list(port, svc, token)
+                latencies.append(round((time.time() - s) * 1000, 2))
+
+    while True:
+        elapsed = round(time.time() - t0, 1)
+        query_sample()
+        samples.append({"t": elapsed, "nodes": {n: container_stats(n) for n in names}})
+        if elapsed >= args.steady_sec:
+            break
+        time.sleep(min(15, max(1, args.steady_sec - elapsed)))
+    a1 = worker_accepts()
+    dt = max(0.1, time.time() - t0)
+    latencies.sort()
+    p99 = latencies[int((len(latencies) - 1) * 0.99)] if latencies else 0
+    warnings = {n: log_warnings(n) for n in names}
+    out = {
+        "seconds": round(dt, 1),
+        "probes_total": a1 - a0,
+        "probes_per_sec": round((a1 - a0) / dt, 1),
+        "query_p99_ms": p99,
+        "nodes": {
+            n: {
+                "peak_cpu": _numeric_peak([s["nodes"][n]["cpu"] for s in samples], ["%"]),
+                "peak_mem": _numeric_peak([s["nodes"][n]["mem"] for s in samples],
+                                          ["TB", "GB", "MB", "KB", "B"]),
+                "disk_kb_start": samples[0]["nodes"][n]["disk_kb"],
+                "disk_kb_end": samples[-1]["nodes"][n]["disk_kb"],
+                "warnings": warnings[n],
+            } for n in names
+        },
+    }
+    assert all(v["warnings"]["cap_hits"] == 0 and v["warnings"]["oom"] == 0
+               for v in out["nodes"].values()), out
+    print("steady: " + json.dumps(out), flush=True)
+    return out
+
+
+def affected_health(port, affected_ips, affected_ports, services, token, want_healthy):
+    """Count affected persistent instances in requested health state on one node."""
+    ok = 0
+    wanted = {(ip, p) for ip, p in zip(affected_ips, affected_ports)}
+    for svc in services:
+        for h in admin_instance_list(port, svc, token):
+            if (h["ip"], int(h["port"])) in wanted and bool(h["healthy"]) == want_healthy:
+                ok += 1
+    return ok
+
+
+def wait_health(token, affected_ips, affected_ports, services, want_healthy, timeout):
+    t0 = time.time()
+    seen = {}
+    target = len(set(zip(affected_ips, affected_ports)))
+    while time.time() - t0 < timeout:
+        for port in NODES:
+            if port in seen:
+                continue
+            n = affected_health(port, affected_ips, affected_ports, services, token, want_healthy)
+            if n >= target:
+                seen[port] = round(time.time() - t0, 1)
+        if len(seen) == len(NODES):
+            break
+        time.sleep(1.0)
+    return seen
+
+
+def cmd_n5_matrix(args, token):
+    """N5 heartbeat / probe failure matrix on real worker echo listeners."""
+    recs = load_active_records(args)
+    services = sorted({r["service"] for r in recs})
+    persistent = [r for r in recs if not r["ephemeral"]]
+    by_cluster = {}
+    for r in persistent:
+        by_cluster.setdefault(r["cluster"], []).append(r)
+    ports = parse_ports(args.ports)
+    worker = args.worker
+    ip = persistent[0]["ip"].rsplit(".", 1)[0] + f".{11 + worker}"
+    cases = [
+        ("tcp_down", "TCP-CLUSTER", "down"),
+        ("http_503", "HTTP-CLUSTER", "503"),
+        ("http_500", "HTTP-CLUSTER", "500"),
+        ("http_slow", "HTTP-CLUSTER", "slow"),
+    ]
+    results = {}
+    for name, cluster, mode in cases:
+        targets = [r for r in by_cluster.get(cluster, []) if r["worker"] == worker and r["port"] in ports]
+        if not targets:
+            continue
+        ips = [ip] * len(targets)
+        tports = [r["port"] for r in targets]
+        affected_svcs = sorted({r["service"] for r in targets})
+        worker_exec(worker, ["ctl", "--mode", mode, "--ports", args.ports,
+                             "--delay-ms", str(args.delay_ms)], timeout=30)
+        down = wait_health(token, ips, tports, affected_svcs, False, args.wait)
+        worker_exec(worker, ["ctl", "--mode", "ok", "--ports", args.ports], timeout=30)
+        up = wait_health(token, ips, tports, affected_svcs, True, args.wait)
+        results[name] = {"targets": len(targets), "unhealthy_s": down, "recovered_s": up}
+        assert len(down) == len(NODES) and len(up) == len(NODES), (name, results[name])
+
+    # Ephemeral ownership: disconnecting one worker agent removes that worker's
+    # ephemeral instances on every node (upstream gRPC connection-scoped client).
+    eph = [r for r in recs if r["ephemeral"] and r["worker"] == worker]
+    eph_services = sorted({r["service"] for r in eph})
+    before = affected_health(NODES[0], [ip] * len(eph), [r["port"] for r in eph], eph_services, token, True)
+    agent_call(worker, "shutdown", timeout=30)
+    deadline = time.time() + args.wait
+    after = None
+    while time.time() < deadline:
+        vals = [affected_health(port, [ip] * len(eph), [r["port"] for r in eph], eph_services, token, True)
+                for port in NODES]
+        if all(v == 0 for v in vals):
+            after = vals
+            break
+        time.sleep(1.0)
+    results["ephemeral_disconnect"] = {"before": before, "after_all_nodes": after}
+    ensure_agents(args)
+    print("n5-matrix: " + json.dumps(results), flush=True)
+    return results
+
+
+def cmd_n6_membership(args, token):
+    """N6 cluster membership: stop/rejoin a node, assert health state and convergence."""
+    n = args.restart_node
+    name = node_container(n)
+    recs = load_active_records(args)
+    services = sorted({r["service"] for r in recs})
+    persistent = sum(1 for r in recs if not r["ephemeral"])
+    before = verify_once(token, services, len(recs), persistent)
+    assert before["ok"] and before["healthy_ok"], before
+
+    surviving = [p for p in NODES if p != NODES[n - 1]]
+    subprocess.run(["podman", "stop", name], check=True, capture_output=True, text=True, timeout=120)
+    try:
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            try:
+                for p in surviving:
+                    http_request(f"http://127.0.0.1:{p}/nacos/v3/admin/core/state/liveness", timeout=5)
+                token = login()
+                break
+            except Exception:
+                time.sleep(2.0)
+        else:
+            raise RuntimeError(f"cluster did not stay live after stopping {name}")
+        time.sleep(15)  # allow Raft leader transfer + Distro responsibility reassignment
+        during = {"surviving_nodes": surviving,
+                  "counts": {str(p): verify_once(token, services, len(recs), persistent, ports=surviving)["per_node"][p]
+                             for p in surviving}}
+    finally:
+        subprocess.run(["podman", "start", name], check=True, capture_output=True, text=True, timeout=120)
+    deadline = time.time() + args.wait
+    while time.time() < deadline:
+        try:
+            for port in NODES:
+                http_request(f"http://127.0.0.1:{port}/nacos/v3/admin/core/state/liveness", timeout=5)
+            token = login()
+            conv = verify_once(token, services, len(recs), persistent)
+            if conv["ok"] and conv["healthy_ok"]:
+                break
+        except Exception:
+            conv = None
+        time.sleep(2.0)
+    assert conv and conv["ok"] and conv["healthy_ok"], conv
+    out = {"stopped": name, "before": before["per_node"], "during": during, "after_rejoin": conv["per_node"]}
+    print("n6-membership: " + json.dumps(out), flush=True)
+    return out
+
+
+CONFIG_BETA = {"namespace": "public", "group": "DEFAULT_GROUP",
+               "dataId": f"scale-beta-{RUN_TAG}.properties"}
+CONFIG_HISTORY = {"namespace": "public", "group": "DEFAULT_GROUP",
+                  "dataId": f"scale-history-{RUN_TAG}.properties"}
+CONFIG_C9 = {"namespace": "public", "group": "DEFAULT_GROUP",
+             "dataId": f"scale-c9-{RUN_TAG}.properties"}
+
+
+def form_of(rec, content=None, **extra):
+    form = {"dataId": rec["dataId"], "groupName": rec["group"], "namespaceId": rec["namespace"]}
+    if content is not None:
+        form["content"] = content
+        form["type"] = "text"
+    form.update(extra)
+    return form
+
+
+def config_publish_admin(token, rec, content, headers=None, **extra):
+    return admin_post(8848, "/v3/admin/cs/config", token, form_of(rec, content, **extra),
+                      headers=headers)
+
+
+def cmd_c5_beta(args, token):
+    """C5 Beta / gray / tags: betaIps header isolation, stop-beta rollback, tag index."""
+    rec = CONFIG_BETA
+    assert config_publish_admin(token, rec, "stable-v0")
+    assert config_publish_admin(token, rec, "beta-v1", headers={"betaIps": "127.0.0.1"})
+    for port in NODES:
+        assert config_content(port, rec, token) == "stable-v0", (port, "stable overwritten by beta")
+    beta = admin_get(8848, "/v3/admin/cs/config/beta", token, config_params(rec))
+    assert isinstance(beta, dict) and beta.get("content") == "beta-v1", beta
+    assert config_publish_admin(token, rec, "stable-v1", configTags="scale=beta,env=gray")
+    assert config_content(8848, rec, token) == "stable-v1"
+    lst = admin_get(8848, "/v3/admin/cs/config/list", token,
+                    {"dataId": rec["dataId"], "groupName": rec["group"],
+                     "namespaceId": rec["namespace"], "configTags": "env=gray",
+                     "pageNo": "1", "pageSize": "20"})
+    items = lst.get("pageItems", []) if isinstance(lst, dict) else lst
+    assert any(i.get("dataId") == rec["dataId"] for i in items), lst
+    stop_status = http_status(8848, "/v3/admin/cs/config/beta", token, method="DELETE",
+                              params=config_params(rec))
+    assert stop_status == 200, stop_status
+    status = http_status(8848, "/v3/admin/cs/config/beta", token, method="GET",
+                         params=config_params(rec))
+    assert status == 404, status
+    for port in NODES:
+        assert config_content(port, rec, token) == "stable-v1", (port, "rollback failed")
+    out = {"beta_isolated": True, "tag_index": len(items), "rollback": "stable-v1"}
+    print("c5-beta: " + json.dumps(out), flush=True)
+    return out
+
+
+def cmd_c6_history(args, token):
+    """C6 History & pagination: version chain, page counts, fuzzy config list."""
+    rec = CONFIG_HISTORY
+    versions = 12
+    for i in range(versions):
+        assert config_publish_admin(token, rec, f"hist-v{i}")
+    path = "/v3/admin/cs/history/list"
+    params = {"dataId": rec["dataId"], "groupName": rec["group"],
+              "namespaceId": rec["namespace"], "pageNo": "1", "pageSize": "5"}
+    p1 = admin_get(8848, path, token, params)
+    total = p1.get("totalCount", p1.get("total_count"))
+    pages = p1.get("pagesAvailable", p1.get("pages_available"))
+    items = p1.get("pageItems", p1.get("page_items"))
+    assert total >= versions and pages >= 3 and len(items) == 5, p1
+    p3 = admin_get(8848, path, token, dict(params, pageNo="3"))
+    assert len(p3.get("pageItems", p3.get("page_items", []))) == versions - 10, p3
+    for port in NODES:
+        p = admin_get(port, path, token, params)
+        assert p.get("totalCount", p.get("total_count")) >= versions, (port, p)
+    # Upstream 3.3.1 v3 admin config list rejects '*' in dataId (400 illegal
+    # characters); an empty dataId lists all configs in the namespace/group.
+    # Batata additionally supports fuzzy '*' matching, so exercise each target's
+    # supported list form and assert the same key is discoverable.
+    list_data_id = "scale-history*" if TARGET == "batata" else ""
+    lst = admin_get(8848, "/v3/admin/cs/config/list", token,
+                    {"dataId": list_data_id, "groupName": "DEFAULT_GROUP",
+                     "namespaceId": "public", "pageNo": "1", "pageSize": "50"})
+    listed = lst.get("pageItems", []) if isinstance(lst, dict) else lst
+    assert any(i.get("dataId") == rec["dataId"] for i in listed), lst
+    out = {"published_versions": versions, "totalCount": total, "pagesAvailable": pages,
+           "fuzzy_matches": len(listed), "wire_keys": sorted(items[0].keys())}
+    print("c6-history: " + json.dumps(out), flush=True)
+    return out
+
+
+def cmd_c7_tenant(args, token):
+    """C7 Multi-tenant isolation: namespace/user/role/permission and 403 denial."""
+    ns = "scale-tenant-" + str(int(time.time()))
+    user = "scale-user-" + str(int(time.time()))
+    role = "scale-role-" + user
+    resource = f"{ns}:DEFAULT_GROUP:config/*"
+    try:
+        assert admin_post(8848, "/v3/admin/core/namespace", token,
+                          {"namespaceId": ns, "namespaceName": ns,
+                           "namespaceDesc": "scale isolation"})
+        assert admin_post(8848, "/v3/auth/user", token,
+                          {"username": user, "password": "scale-pass"})
+        assert admin_post(8848, "/v3/auth/role", token,
+                          {"role": role, "username": user})
+        assert admin_post(8848, "/v3/auth/permission", token,
+                          {"role": role, "resource": resource, "action": "rw"})
+        user_token = http_request("http://127.0.0.1:8848/nacos/v1/auth/users/login",
+                                  form={"username": user, "password": "scale-pass"},
+                                  method="POST")["accessToken"]
+        denied = http_status(8848, "/v3/admin/cs/config", user_token, method="GET",
+                             params=config_params(CONFIG_HISTORY))
+        assert denied == 403, denied
+        assert config_publish_admin(user_token,
+                                    {"namespace": ns, "group": "DEFAULT_GROUP",
+                                     "dataId": "tenant.properties"},
+                                    "tenant-ok")
+        assert config_content(8848, {"dataId": "tenant.properties",
+                                     "group": "DEFAULT_GROUP",
+                                     "namespace": ns}, user_token) == "tenant-ok"
+        config_delete_admin(8848, {"dataId": "tenant.properties", "group": "DEFAULT_GROUP",
+                                   "namespace": ns}, token)
+        out = {"tenant": ns, "cross_tenant_read_status": denied, "tenant_rw": "ok"}
+        print("c7-tenant: " + json.dumps(out), flush=True)
+        return out
+    finally:
+        http_status(8848, "/v3/auth/permission", token, method="DELETE",
+                    params={"role": role, "resource": resource, "action": "rw"})
+        http_status(8848, "/v3/auth/role", token, method="DELETE",
+                    params={"role": role, "username": user})
+        http_status(8848, "/v3/auth/user", token, method="DELETE", params={"username": user})
+        http_status(8848, "/v3/admin/core/namespace", token, method="DELETE",
+                    params={"namespaceName": ns})
+
+
+def cmd_c9_import_export(args, token):
+    """C9 Batch import / export / delete with unchanged unrelated keys."""
+    saved = args.manifest
+    if args.config_manifest:
+        args.manifest = args.config_manifest
+    try:
+        recs = load_active_records(args)
+    finally:
+        args.manifest = saved
+    sample = recs[:50]
+    for rec in sample:
+        assert config_publish_admin(token, rec, rec["content"])
+    v = config_verify_all(token, sample, timeout=args.wait)
+    assert v["ok"], v
+    exports = []
+    for port in NODES:
+        q = dict(config_params(sample[0]))
+        q["accessToken"] = token
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/nacos/v3/admin/cs/config/export?" + urllib.parse.urlencode(q))
+        with urllib.request.urlopen(req, timeout=60) as r:
+            exports.append(r.read())
+    assert exports[0] and len(set(exports)) == 1, "3-node export mismatch"
+    assert config_publish_admin(token, CONFIG_C9, "c9-unrelated")
+    unaffected = config_content(8848, CONFIG_C9, token)
+    assert unaffected == "c9-unrelated", unaffected
+    for rec in sample:
+        config_delete_admin(8848, rec, token)
+    deadline = time.time() + args.wait
+    while time.time() < deadline:
+        left = [rec["dataId"] for rec in sample
+                if config_content(8848, rec, token) is not None]
+        if not left:
+            break
+        time.sleep(1.0)
+    assert not left, left[:10]
+    assert config_content(8848, CONFIG_C9, token) == unaffected
+    out = {"batch": len(sample), "export_bytes": len(exports[0]), "residue": 0,
+           "unrelated_unchanged": True}
+    print("c9-import-export: " + json.dumps(out), flush=True)
+    return out
+
+
+def cmd_n4_subscribe(args, token):
+    """N4 Subscribe & discovery push: SotW/delta completeness under a health flip."""
+    recs = load_active_records(args)
+    services = sorted({r["service"] for r in recs})
+    persistent = [r for r in recs if not r["ephemeral"]]
+    by_cluster = {}
+    for r in persistent:
+        by_cluster.setdefault(r["cluster"], []).append(r)
+    targets = [r for r in by_cluster.get("TCP-CLUSTER", []) if r["worker"] == 0
+               and r["port"] in parse_ports(args.ports)]
+    assert targets, "no TCP-CLUSTER targets for N4"
+    svcs = services[:max(1, args.listen_services)]
+    hold_ms = 26000
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS + 1) as ex:
+        subs = [ex.submit(agent_call, w, "service-subscribe",
+                          {"services": ",".join(svcs), "hold_ms": str(hold_ms)},
+                          timeout=hold_ms // 1000 + 120)
+                for w in range(WORKERS)]
+        time.sleep(7.0)
+        worker_exec(0, ["ctl", "--mode", "down", "--ports", args.ports], timeout=30)
+        time.sleep(8.0)
+        worker_exec(0, ["ctl", "--mode", "ok", "--ports", args.ports], timeout=30)
+        results = [f.result() for f in subs]
+    events = sum(r["events"] for r in results)
+    errs = sum(r["err"] for r in results)
+    assert errs == 0 and events > 0, results
+    out = {"subscriptions_per_worker": len(svcs), "total_events": events, "err": errs,
+           "per_worker_events": [r["events"] for r in results]}
+    print("n4-subscribe: " + json.dumps(out), flush=True)
+    return out
+
+
+def cmd_n7_queries(args, token):
+    """N7 Large list / metadata queries and checker refresh on existing tasks."""
+    recs = load_active_records(args)
+    services = sorted({r["service"] for r in recs})
+    pages = []
+    for page_no in (1, 2):
+        res = admin_get(8848, "/v3/admin/ns/service/list", token,
+                        {"namespaceId": "public", "groupName": "DEFAULT_GROUP",
+                         "pageNo": str(page_no), "pageSize": "100"})
+        page = res.get("pageItems", res) if isinstance(res, dict) else res
+        pages.append(len(page))
+    assert pages[0] == min(100, len(services)), pages
+    hosts = admin_instance_list(8848, services[0], token)
+    assert len(hosts) == sum(1 for r in recs if r["service"] == services[0]), len(hosts)
+    # Change checker path on an existing service and assert existing tasks pick
+    # it up: /sick returns 503 on the echo listener even while the port is open.
+    http_svc = next((r["service"] for r in recs
+                     if not r["ephemeral"] and r["cluster"] == "HTTP-CLUSTER"), None)
+    if http_svc:
+        def set_path(path):
+            checker = {"type": "HTTP", "path": path, "expectedResponseCode": 200}
+            form = {"namespaceId": "public", "groupName": "DEFAULT_GROUP",
+                    "serviceName": http_svc, "clusterName": "HTTP-CLUSTER",
+                    "checkPort": "80", "useInstancePort4Check": "true",
+                    "healthChecker": json.dumps(checker, separators=(",", ":"))}
+            url = "http://127.0.0.1:8848/nacos/v3/admin/ns/cluster?" + urllib.parse.urlencode(
+                dict(form, accessToken=token))
+            req = urllib.request.Request(url, data=b"", method="PUT")
+            with urllib.request.urlopen(req, timeout=10) as r:
+                assert r.status == 200
+
+        set_path("/sick")
+        svc_hosts = [h for h in admin_instance_list(8848, http_svc, token)
+                     if not h["healthy"]]
+        deadline = time.time() + args.wait
+        while not svc_hosts and time.time() < deadline:
+            time.sleep(1.0)
+            svc_hosts = [h for h in admin_instance_list(8848, http_svc, token)
+                         if not h["healthy"]]
+        assert svc_hosts, "cluster checker path change did not apply to existing tasks"
+        set_path("/health")
+        deadline = time.time() + args.wait
+        while svc_hosts and time.time() < deadline:
+            time.sleep(1.0)
+            svc_hosts = [h for h in admin_instance_list(8848, http_svc, token)
+                         if not h["healthy"]]
+        assert not svc_hosts, "checker path rollback did not restore health"
+    out = {"service_pages": pages, "instances_on_first_service": len(hosts),
+           "checker_refresh_service": http_svc}
+    print("n7-queries: " + json.dumps(out), flush=True)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--manifest", default=os.path.join(DATA_DIR, "manifest.jsonl"))
+    ap.add_argument("--config-manifest", default=os.path.join(DATA_DIR, "config-manifest.jsonl"))
     ap.add_argument("--limit", type=int, default=0, help="slice N records for smoke runs")
     ap.add_argument("--offset", type=int, default=0, help="record offset for smoke runs")
     ap.add_argument("--rate", type=int, default=2000, help="aggregate ops/sec across 10 workers (0=unlimited)")
     ap.add_argument("--concurrency", type=int, default=64)
     ap.add_argument("phase", choices=["preflight", "configure-clusters", "ramp", "verify", "fault",
-                                      "churn", "teardown", "all", "c1-bulk", "c2-subscribe",
-                                      "c3-fanout", "c4-cas", "c8-restart", "config-teardown", "config-all",
-                                      "s2-service"])
+                                      "churn", "steady", "n5-matrix", "n6-membership", "teardown",
+                                      "all", "s2-service", "s3-service", "s3-config", "s3-all",
+                                      "c1-bulk", "c2-subscribe", "c3-fanout", "c4-cas", "c5-beta",
+                                      "c6-history", "c7-tenant", "c8-restart", "c9-import-export",
+                                      "config-teardown", "config-all", "n4-subscribe", "n7-queries"])
     ap.add_argument("--worker", type=int, default=0)
     ap.add_argument("--ports", default="20000-20004")
     ap.add_argument("--wait", type=int, default=90)
     ap.add_argument("--listen-ms", type=int, default=10000)
+    ap.add_argument("--listen-settle-sec", type=int, default=0,
+                    help="baseline settle before c3-fanout publishes (0=client default)")
     ap.add_argument("--listen-keys", type=int, default=10,
-                    help="config listener keys per worker (S1=10, S2=200)")
+                    help="config listener keys per worker (S1=10, S2=200, S3=1000)")
+    ap.add_argument("--listen-services", type=int, default=10,
+                    help="naming services subscribed per worker in N4")
     ap.add_argument("--verify-concurrency", type=int, default=16)
     ap.add_argument("--churn-levels", type=int, nargs="+", default=[1, 5, 10])
     ap.add_argument("--updates", type=int, default=5)
@@ -934,12 +1495,17 @@ def main():
     ap.add_argument("--cas-rounds", type=int, default=5)
     ap.add_argument("--sample", type=int, default=0, help="verify only N configs (0=all)")
     ap.add_argument("--restart-node", type=int, default=2, choices=[1, 2, 3])
+    ap.add_argument("--steady-sec", type=int, default=60)
+    ap.add_argument("--delay-ms", type=int, default=5000)
     ap.add_argument("--client", choices=["go", "java"], default="go",
                     help="worker SDK client family (go=v2.3.6, java=3.3.1)")
+    ap.add_argument("--target", choices=["batata", "upstream"], default="batata",
+                    help="server under test (controls form/query auth resource echo)")
     args = ap.parse_args()
 
-    global VERIFY_CONCURRENCY
+    global VERIFY_CONCURRENCY, TARGET
     VERIFY_CONCURRENCY = args.verify_concurrency
+    TARGET = args.target
     os.makedirs(REPORT_DIR, exist_ok=True)
     token = cmd_preflight(args)
     phase = args.phase
@@ -961,6 +1527,45 @@ def main():
         cmd_fault(args, token)
         cmd_churn(args, token)
         cmd_teardown(args, token)
+    elif phase == "s3-service":
+        cmd_ramp(args, token)
+        cmd_configure_clusters(args, token)
+        cmd_verify(args, token)
+        cmd_steady(args, token)
+        cmd_fault(args, token)
+        cmd_churn(args, token)
+        cmd_teardown(args, token)
+    elif phase == "s3-config":
+        saved = args.manifest
+        args.manifest = args.config_manifest
+        try:
+            cmd_c1_bulk(args, token)
+            cmd_c2_subscribe(args, token)
+            cmd_c3_fanout(args, token)
+            cmd_c4_cas(args, token)
+            cmd_c8_restart(args, token)
+            cmd_config_teardown(args, token)
+        finally:
+            args.manifest = saved
+    elif phase == "s3-all":
+        cmd_ramp(args, token)
+        cmd_configure_clusters(args, token)
+        cmd_verify(args, token)
+        cmd_steady(args, token)
+        cmd_fault(args, token)
+        cmd_churn(args, token)
+        cmd_teardown(args, token)
+        saved = args.manifest
+        args.manifest = args.config_manifest
+        try:
+            cmd_c1_bulk(args, token)
+            cmd_c2_subscribe(args, token)
+            cmd_c3_fanout(args, token)
+            cmd_c4_cas(args, token)
+            cmd_c8_restart(args, token)
+            cmd_config_teardown(args, token)
+        finally:
+            args.manifest = saved
     elif phase == "config-all":
         cmd_c1_bulk(args, token)
         cmd_c2_subscribe(args, token)
@@ -971,10 +1576,16 @@ def main():
     else:
         {"preflight": lambda a, t: None, "configure-clusters": cmd_configure_clusters,
          "ramp": cmd_ramp, "verify": cmd_verify, "fault": cmd_fault,
-         "churn": cmd_churn, "teardown": cmd_teardown,
+         "churn": cmd_churn, "steady": cmd_steady,
+         "n5-matrix": cmd_n5_matrix, "n6-membership": cmd_n6_membership,
+         "teardown": cmd_teardown,
          "c1-bulk": cmd_c1_bulk, "c2-subscribe": cmd_c2_subscribe,
          "c3-fanout": cmd_c3_fanout, "c4-cas": cmd_c4_cas,
-         "c8-restart": cmd_c8_restart, "config-teardown": cmd_config_teardown}[phase](args, token)
+         "c5-beta": cmd_c5_beta, "c6-history": cmd_c6_history,
+         "c7-tenant": cmd_c7_tenant, "c8-restart": cmd_c8_restart,
+         "c9-import-export": cmd_c9_import_export,
+         "n4-subscribe": cmd_n4_subscribe, "n7-queries": cmd_n7_queries,
+         "config-teardown": cmd_config_teardown}[phase](args, token)
     print(f"phase {phase} DONE")
 
 

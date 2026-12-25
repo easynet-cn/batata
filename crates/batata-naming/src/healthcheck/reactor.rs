@@ -39,10 +39,12 @@ const REACTOR_CHANNEL_CAPACITY: usize = 4096;
 /// The test build uses a small cap so the overflow guard can be exercised
 /// without spawning thousands of tasks.
 ///
-/// The production cap matches upstream Nacos, which creates one
-/// `HealthCheckTaskV2` per persistent `IpPortBasedClient`: 16K persistent
-/// instances fit comfortably alongside the 50K ephemeral scale target.
-const MAX_CHECK_TASKS: usize = if cfg!(test) { 8 } else { 16384 };
+/// The production cap leaves headroom for 50K–100K persistent active-probed
+/// instances: the responsibility gate in the `Schedule` arm now runs *before*
+/// spawning, so each node only holds long-lived tasks for the `ip:port` keys
+/// it owns (~1/3 of the cluster), and non-responsible tasks are kept as
+/// lightweight pending entries until membership changes promote them.
+const MAX_CHECK_TASKS: usize = if cfg!(test) { 8 } else { 65536 };
 
 /// Whether a new long-lived check task may be spawned given `live_handles`
 /// currently-tracked tasks. Pure helper so the cap boundary stays testable.
@@ -68,6 +70,8 @@ pub enum ReactorMessage {
         /// The registry check key to schedule.
         check_key: String,
     },
+    /// Re-evaluate pending (non-responsible) tasks against the current chain.
+    ReconcilePending,
     /// Shutdown the reactor
     Shutdown,
 }
@@ -107,6 +111,10 @@ pub struct HealthCheckReactor {
 
     /// Task handles for cancellation
     task_handles: Arc<DashMap<Arc<str>, JoinHandle<()>>>,
+
+    /// Schedules that failed the responsibility gate: kept without a spawned
+    /// tokio task so cluster membership changes can promote them later.
+    pending: Arc<DashMap<Arc<str>, HealthCheckTask>>,
 
     /// Optional registry for unified health checks.
     /// Wrapped in Arc<RwLock<>> so the event loop always sees the latest registry
@@ -160,6 +168,7 @@ impl HealthCheckReactor {
             tasks: Arc::new(DashMap::new()),
             sender,
             task_handles: Arc::new(DashMap::new()),
+            pending: Arc::new(DashMap::new()),
             registry: Arc::new(RwLock::new(None)),
             interceptor_chain: Arc::new(RwLock::new(standalone_chain)),
             raft_node: Arc::new(RwLock::new(None)),
@@ -193,8 +202,29 @@ impl HealthCheckReactor {
     fn start_event_loop(&self, mut receiver: mpsc::Receiver<ReactorMessage>) {
         let tasks = self.tasks.clone();
         let task_handles = self.task_handles.clone();
+        let pending = self.pending.clone();
         let registry_lock = self.registry.clone();
         let interceptor_chain_lock = self.interceptor_chain.clone();
+        let pending_sender = self.sender.clone();
+
+        // Periodically re-check pending tasks against the latest cluster
+        // membership. Without this, a node that was not responsible at
+        // registration time would never start probing after a Raft/Distro
+        // membership change shifted the `ip:port` owner to it.
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                if pending_sender
+                    .send(ReactorMessage::ReconcilePending)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
 
         tokio::spawn(async move {
             info!("Health check reactor started");
@@ -208,6 +238,18 @@ impl HealthCheckReactor {
                         // Cancel existing task if present
                         if let Some((_, handle)) = task_handles.remove(task_id.as_ref()) {
                             handle.abort();
+                        }
+                        pending.remove(task_id.as_ref());
+
+                        // Responsibility gate BEFORE spawning. Non-responsible
+                        // nodes keep only a lightweight pending entry (no
+                        // tokio task, no buffer/wake-ups, no cap consumption)
+                        // until membership changes make them responsible.
+                        let chain = interceptor_chain_lock.read().clone();
+                        if !chain.should_execute(task.responsible_id()) {
+                            tasks.remove(task_id.as_ref());
+                            pending.insert(task_id, task);
+                            continue;
                         }
 
                         // Hard cap on long-lived tasks. Checked after the
@@ -224,9 +266,6 @@ impl HealthCheckReactor {
                         // Mark task as active (presence-only, no value clone)
                         tasks.insert(Arc::clone(&task_id), ());
 
-                        // Read the latest interceptor chain (lock released immediately)
-                        let chain = interceptor_chain_lock.read().clone();
-
                         // Schedule the task
                         Self::schedule_task_loop(
                             task,
@@ -236,11 +275,46 @@ impl HealthCheckReactor {
                             chain,
                         );
                     }
+                    ReactorMessage::ReconcilePending => {
+                        if pending.is_empty() {
+                            continue;
+                        }
+                        let chain = interceptor_chain_lock.read().clone();
+                        let promoted: Vec<(Arc<str>, HealthCheckTask)> = pending
+                            .iter()
+                            .filter(|entry| chain.should_execute(entry.value().responsible_id()))
+                            .map(|entry| (Arc::clone(entry.key()), entry.value().clone()))
+                            .collect();
+                        for (task_id, task) in promoted {
+                            if pending.remove(&task_id).is_none() {
+                                continue;
+                            }
+                            if let Some((_, handle)) = task_handles.remove(&task_id) {
+                                handle.abort();
+                            }
+                            if !within_check_task_cap(task_handles.len()) {
+                                warn!(
+                                    "Health check task cap ({}) reached, dropping pending Schedule({})",
+                                    MAX_CHECK_TASKS, task_id
+                                );
+                                continue;
+                            }
+                            tasks.insert(Arc::clone(&task_id), ());
+                            Self::schedule_task_loop(
+                                task,
+                                task_id,
+                                tasks.clone(),
+                                task_handles.clone(),
+                                Arc::clone(&chain),
+                            );
+                        }
+                    }
                     ReactorMessage::Cancel { task_id } => {
                         // Cancel the task
                         if let Some((_, handle)) = task_handles.remove(task_id.as_str()) {
                             handle.abort();
                         }
+                        pending.remove(task_id.as_str());
                         tasks.remove(task_id.as_str());
                         debug!("Cancelled health check task: {}", task_id);
                     }
@@ -354,6 +428,7 @@ impl HealthCheckReactor {
                             entry.value().abort();
                         }
                         task_handles.clear();
+                        pending.clear();
                         tasks.clear();
                         info!("Health check reactor shutdown");
                         break;
@@ -1064,5 +1139,132 @@ mod tests {
             !reactor.task_handles.contains_key("overflow-check"),
             "the overflowing check must not get a task handle"
         );
+    }
+
+    use batata_core::service::distro::DistroMapper;
+
+    fn phase0_task(ip: &str, port: i32, config: Arc<HealthCheckConfig>) -> HealthCheckTask {
+        let naming = Arc::new(NamingService::default());
+        let instance = crate::model::Instance {
+            ip: ip.to_string(),
+            port,
+            cluster_name: "DEFAULT".to_string(),
+            service_name: "phase0-svc".to_string(),
+            healthy: true,
+            enabled: true,
+            ephemeral: false,
+            ..Default::default()
+        };
+        HealthCheckTask::new(
+            instance,
+            "public".to_string(),
+            "DEFAULT_GROUP".to_string(),
+            "phase0-svc".to_string(),
+            ClusterConfig::default(),
+            config,
+            naming,
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_non_responsible_active_task_is_pending_without_spawn() {
+        let config = Arc::new(HealthCheckConfig::default());
+        let reactor =
+            HealthCheckReactor::new(Arc::new(NamingService::default()), Arc::clone(&config));
+        let mapper = Arc::new(DistroMapper::new());
+        let members = vec![
+            "10.0.0.1:8848".to_string(),
+            "10.0.0.2:8848".to_string(),
+            "10.0.0.3:8848".to_string(),
+        ];
+        mapper.update_members(members.clone());
+        let responsible = mapper
+            .responsible_node("10.10.10.10:12345")
+            .expect("mapper must pick a responsible node");
+        let non_responsible = members
+            .iter()
+            .find(|m| *m != &responsible)
+            .cloned()
+            .expect("must find a non-responsible member");
+        reactor.set_interceptor_chain(Arc::new(HealthCheckInterceptorChain::cluster(
+            Arc::clone(&config),
+            mapper,
+            non_responsible,
+        )));
+
+        let task = phase0_task("10.10.10.10", 12345, config);
+        let task_id: Arc<str> = Arc::from(task.get_task_id());
+        reactor.schedule_check_async(task).await;
+        for _ in 0..50 {
+            if reactor.pending.contains_key(task_id.as_ref()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // No spawned task and no cap consumption on the non-responsible node.
+        assert!(reactor.pending.contains_key(task_id.as_ref()));
+        assert_eq!(reactor.task_handles.len(), 0);
+        assert_eq!(reactor.get_active_task_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_pending_task_promotes_after_membership_change() {
+        let config = Arc::new(HealthCheckConfig::default());
+        let reactor =
+            HealthCheckReactor::new(Arc::new(NamingService::default()), Arc::clone(&config));
+        let mapper = Arc::new(DistroMapper::new());
+        let members = vec![
+            "10.0.0.1:8848".to_string(),
+            "10.0.0.2:8848".to_string(),
+            "10.0.0.3:8848".to_string(),
+        ];
+        mapper.update_members(members.clone());
+        let responsible = mapper
+            .responsible_node("10.10.10.10:12345")
+            .expect("mapper must pick a responsible node");
+        let non_responsible = members
+            .iter()
+            .find(|m| *m != &responsible)
+            .cloned()
+            .expect("must find a non-responsible member");
+        let chain = Arc::new(HealthCheckInterceptorChain::cluster(
+            Arc::clone(&config),
+            mapper,
+            non_responsible,
+        ));
+        reactor.set_interceptor_chain(chain);
+
+        let task = phase0_task("10.10.10.10", 12345, Arc::clone(&config));
+        let task_id: Arc<str> = Arc::from(task.get_task_id());
+        reactor.schedule_check_async(task).await;
+        for _ in 0..50 {
+            if reactor.pending.contains_key(task_id.as_ref()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(reactor.pending.contains_key(task_id.as_ref()));
+
+        // Membership change: this node is now the sole member → responsible.
+        reactor.set_interceptor_chain(Arc::new(HealthCheckInterceptorChain::standalone(
+            Arc::clone(&config),
+        )));
+        reactor
+            .sender
+            .send(ReactorMessage::ReconcilePending)
+            .await
+            .expect("receptor must accept reconcile");
+        for _ in 0..50 {
+            if reactor.task_handles.contains_key(task_id.as_ref()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            reactor.task_handles.contains_key(task_id.as_ref()),
+            "pending task must be promoted once this node becomes responsible"
+        );
+        assert!(!reactor.pending.contains_key(task_id.as_ref()));
     }
 }

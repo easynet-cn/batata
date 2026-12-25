@@ -26,6 +26,7 @@ import (
 	"github.com/nacos-group/nacos-sdk-go/v2/clients"
 	"github.com/nacos-group/nacos-sdk-go/v2/clients/naming_client"
 	"github.com/nacos-group/nacos-sdk-go/v2/common/constant"
+	"github.com/nacos-group/nacos-sdk-go/v2/model"
 	"github.com/nacos-group/nacos-sdk-go/v2/vo"
 )
 
@@ -335,8 +336,11 @@ func runProbeEcho(args []string) error {
 		return err
 	}
 	var sick sync.Map
+	var modes sync.Map
 	var listeners sync.Map
 	var accepts, httpOK, httpSick, tcpChecks atomic.Int64
+	var slowDelayMs atomic.Int64
+	slowDelayMs.Store(3000)
 
 	// Closing the listener on --sick produces real connection-refused failures
 	// for TCP probes (upstream `TcpHealthCheckProcessor` fails immediately on
@@ -372,12 +376,27 @@ func runProbeEcho(args []string) error {
 						tcpChecks.Add(1)
 						return
 					}
-					isSickAny, _ := sick.Load(port)
-					isSick, _ := isSickAny.(bool)
-					if isSick || strings.Contains(line, " /sick") {
+					modeAny, _ := modes.Load(port)
+					mode, _ := modeAny.(string)
+					if mode == "" {
+						isSickAny, _ := sick.Load(port)
+						isSick, _ := isSickAny.(bool)
+						if isSick {
+							mode = "down"
+						}
+					}
+					switch {
+					case mode == "503" || strings.Contains(line, " /sick"):
 						httpSick.Add(1)
 						c.Write([]byte("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"))
-					} else {
+					case mode == "500":
+						httpSick.Add(1)
+						c.Write([]byte("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"))
+					case mode == "slow":
+						time.Sleep(time.Duration(slowDelayMs.Load()) * time.Millisecond)
+						httpOK.Add(1)
+						c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"))
+					default:
 						httpOK.Add(1)
 						c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"))
 					}
@@ -398,12 +417,49 @@ func runProbeEcho(args []string) error {
 			}
 			sick.Store(p, value)
 			if value {
+				modes.Store(p, "down")
 				stopListener(p)
-			} else if err := startListener(p); err != nil {
-				return 0, err
+			} else {
+				modes.Store(p, "ok")
+				if err := startListener(p); err != nil {
+					return 0, err
+				}
 			}
 		}
 		return len(ps), nil
+	}
+	applyMode := func(spec, mode string, delayMs int64) (int, error) {
+		switch mode {
+		case "ok", "503", "500", "slow", "down":
+		default:
+			return 0, fmt.Errorf("unknown mode %q", mode)
+		}
+		if delayMs > 0 {
+			slowDelayMs.Store(delayMs)
+		}
+		ps, err := splitPorts(spec)
+		if err != nil {
+			return 0, err
+		}
+		applied := 0
+		for _, p := range ps {
+			if _, ok := sick.Load(p); !ok {
+				continue
+			}
+			modes.Store(p, mode)
+			if mode == "down" {
+				sick.Store(p, true)
+				stopListener(p)
+			} else {
+				sick.Store(p, false)
+				stopListener(p)
+				if err := startListener(p); err != nil {
+					return 0, err
+				}
+			}
+			applied++
+		}
+		return applied, nil
 	}
 
 	mux := http.NewServeMux()
@@ -425,6 +481,21 @@ func runProbeEcho(args []string) error {
 			return
 		}
 		fmt.Fprintf(w, "heal=%d\n", n)
+	})
+	mux.HandleFunc("/mode", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		delay := int64(3000)
+		if v := q.Get("delay_ms"); v != "" {
+			if parsed, err := strconv.ParseInt(v, 10, 64); err == nil && parsed > 0 {
+				delay = parsed
+			}
+		}
+		n, err := applyMode(q.Get("ports"), q.Get("mode"), delay)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		fmt.Fprintf(w, "mode=%s ports=%d\n", q.Get("mode"), n)
 	})
 	mux.HandleFunc("/stats", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
@@ -464,12 +535,25 @@ func runCtl(args []string) error {
 	fs := flag.NewFlagSet("ctl", flag.ExitOnError)
 	sickSpec := fs.String("sick", "", "ports to mark sick")
 	healSpec := fs.String("heal", "", "ports to mark healthy")
+	modeSpec := fs.String("mode", "", "probe echo mode: ok|503|500|slow|down")
+	portsSpec := fs.String("ports", "", "ports for --mode")
+	delayMs := fs.Int("delay-ms", 3000, "response delay for --mode slow")
 	ctlPort := fs.Int("ctl-port", 19999, "local HTTP control port")
 	_ = fs.Parse(args)
 	base := fmt.Sprintf("http://127.0.0.1:%d", *ctlPort)
-	client := &http.Client{Timeout: 3 * time.Second}
+	client := &http.Client{Timeout: 15 * time.Second}
 	if *sickSpec != "" {
 		resp, err := client.Post(base+"/sick?ports="+*sickSpec, "", nil)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		fmt.Print(string(body))
+	}
+	if *modeSpec != "" {
+		resp, err := client.Post(fmt.Sprintf("%s/mode?ports=%s&mode=%s&delay_ms=%d",
+			base, *portsSpec, *modeSpec, *delayMs), "", nil)
 		if err != nil {
 			return err
 		}
@@ -578,26 +662,42 @@ func doRegister(client naming_client.INamingClient, pHttp *persistentHTTP,
 	p := newPacer(rate)
 	start := time.Now()
 
-	doTask := func(fn func() error) {
+	type job struct {
+		persistent bool
+		count      int
+		fn         func() error
+	}
+	doTask := func(t job) {
 		p.wait()
 		t0 := time.Now()
-		err := retry(8, fn)
+		err := retry(8, t.fn)
 		lat.add(time.Since(t0).Milliseconds())
 		if err != nil {
 			appendErr(&s.Errors, &errMu, err.Error())
+			if t.persistent {
+				atomic.AddInt64(&s.PersistentErr, int64(t.count))
+			} else {
+				atomic.AddInt64(&s.EphemeralErr, int64(t.count))
+			}
 			return
+		}
+		if t.persistent {
+			atomic.AddInt64(&s.PersistentOK, int64(t.count))
+		} else {
+			atomic.AddInt64(&s.EphemeralOK, int64(t.count))
+			atomic.AddInt64(&s.EphemeralBatch, 1)
 		}
 	}
 
-	runPool := func(n int, produce func(ch chan<- func() error)) {
-		ch := make(chan func() error, n*4)
+	runPool := func(n int, produce func(ch chan<- job)) {
+		ch := make(chan job, n*4)
 		var wg sync.WaitGroup
 		for i := 0; i < n; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for fn := range ch {
-					doTask(fn)
+				for t := range ch {
+					doTask(t)
 				}
 			}()
 		}
@@ -606,22 +706,16 @@ func doRegister(client naming_client.INamingClient, pHttp *persistentHTTP,
 		wg.Wait()
 	}
 
-	runPool(concurrency, func(ch chan<- func() error) {
+	runPool(concurrency, func(ch chan<- job) {
 		for _, r := range persistent {
 			r := r
-			ch <- func() error {
-				err := pHttp.instance("POST", r)
-				if err != nil {
-					atomic.AddInt64(&s.PersistentErr, 1)
-				} else {
-					atomic.AddInt64(&s.PersistentOK, 1)
-				}
-				return err
-			}
+			ch <- job{persistent: true, count: 1, fn: func() error {
+				return pHttp.instance("POST", r)
+			}}
 		}
 		for _, b := range batches {
 			b := b
-			ch <- func() error {
+			ch <- job{count: len(b.items), fn: func() error {
 				items := make([]vo.RegisterInstanceParam, 0, len(b.items))
 				for _, r := range b.items {
 					items = append(items, vo.RegisterInstanceParam{
@@ -637,14 +731,8 @@ func doRegister(client naming_client.INamingClient, pHttp *persistentHTTP,
 				if err == nil && !ok {
 					err = fmt.Errorf("batch register returned ok=false for %s", b.service)
 				}
-				if err != nil {
-					atomic.AddInt64(&s.EphemeralErr, int64(len(items)))
-				} else {
-					atomic.AddInt64(&s.EphemeralOK, int64(len(items)))
-					atomic.AddInt64(&s.EphemeralBatch, 1)
-				}
 				return err
-			}
+			}}
 		}
 	})
 	s.ElapsedMs = time.Since(start).Milliseconds()
@@ -1073,6 +1161,52 @@ func runAgent(args []string) error {
 			return
 		}
 		json.NewEncoder(w).Encode(s)
+	})
+	mux.HandleFunc("/service-subscribe", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		svcs := queryList(q, "services")
+		hold := intQuery(q, "hold_ms", 10000)
+		var mu sync.Mutex
+		events := []map[string]any{}
+		errs := 0
+		opMu.Lock()
+		for _, svc := range svcs {
+			s := svc
+			if err := client.Subscribe(&vo.SubscribeParam{
+				ServiceName: s,
+				GroupName:   "DEFAULT_GROUP",
+				SubscribeCallback: func(instances []model.Instance, err error) {
+					mu.Lock()
+					defer mu.Unlock()
+					if err != nil {
+						errs++
+						return
+					}
+					events = append(events, map[string]any{
+						"service": s, "count": len(instances), "ts_ms": time.Now().UnixMilli(),
+					})
+				},
+			}); err != nil {
+				errs++
+			}
+		}
+		time.Sleep(time.Duration(hold) * time.Millisecond)
+		for _, svc := range svcs {
+			_ = client.Unsubscribe(&vo.SubscribeParam{
+				ServiceName: svc, GroupName: "DEFAULT_GROUP",
+			})
+		}
+		opMu.Unlock()
+		mu.Lock()
+		defer mu.Unlock()
+		samples := events
+		if len(samples) > 20 {
+			samples = samples[len(samples)-20:]
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"subscriptions": len(svcs), "events": len(events),
+			"err": errs, "event_samples": samples,
+		})
 	})
 	shutdown := make(chan struct{}, 1)
 	mux.HandleFunc("/shutdown", func(w http.ResponseWriter, r *http.Request) {

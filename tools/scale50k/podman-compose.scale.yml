@@ -5,7 +5,7 @@
 #   podman-compose -f tools/scale50k/podman-compose.scale.yml down -v
 
 x-batata: &batata
-  image: localhost/batata-scale:config-sync-fix
+  image: localhost/batata-scale:phase0
   environment:
     BATATA_SERVER_IP: ${BATATA_SERVER_IP:-batata-node1}
     BATATA_LOG_LEVEL: warn

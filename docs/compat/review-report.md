@@ -4205,3 +4205,54 @@ upstream-compatible adaptive probe phase plus 1 s controller polling
 granularity. Fresh-volume 50K N3 dynamic churn: Java p99 12/21/17 ms, Go
 7/7/12 ms at 1%/5%/10% churn, 0 errors, exact set convergence, 0 residue
 (`docs/perf/50k-static-scale-plan.md` §19; logs `/tmp/scale50k/delta-*`).
+
+## 46. Phase 0 capacity, beta/gray 404 parity, and 100K/50K-full-persistent A/B verification
+
+**Upstream anchors verified in this round (Nacos 3.3.1, `v3.3.1` image):**
+
+1. **Absent beta/gray GET status code.** `GET /v3/admin/cs/config/beta` and
+   `GET /v3/admin/cs/config/gray/info` return HTTP 404 with
+   `RESOURCE_NOT_FOUND` when no beta/gray version exists; batata previously
+   returned `200 + data:null`. Fixed `get_beta_config` and
+   `get_gray_config_info` in `crates/batata-config/src/api/v3/admin/config.rs`
+   via `gray_query_response()`, with two unit tests (`gray_query_returns_404_when_absent`,
+   `gray_query_returns_200_with_gray_when_present`) and a mutant check
+   (reverting to `200` kills the 404 test).
+2. **Form vs query parameter semantics.** Upstream Tomcat
+   `HttpServletRequest.getParameter()` concatenates query and form values for
+   the same key (`namespaceId` echoed in query + form becomes
+   `namespaceId 'public,public'`, rejected as an illegal disk path by
+   `ConfigRawDiskService` and as an illegal `namespaceId` by
+   `ParamUtils.checkTenantV2`). Batata's `ConfigHttpResourceParser` reads
+   authorization resource fields from the query string only. Both behaviors
+   are intentional; the external harness selects form-only for upstream and
+   query-echo for batata (`--target`), with no product-side divergence.
+3. **Admin common API paths and permission resources.** Parity uses
+   `/v3/admin/cs/history/list`, `/v3/admin/core/namespace`, and
+   `/v3/admin/ns/service/list` (not console paths); permission resources are
+   `namespace:group:config/name` with `*` wildcard; upstream
+   `/v3/admin/cs/config/list` rejects `*` in `dataId` while batata also
+   supports fuzzy matching.
+
+**Production change (compatibility-preserving).**
+`crates/batata-naming/src/healthcheck/reactor.rs`: production
+`MAX_CHECK_TASKS` 16,384 → 65,536, responsibility gate moved before task
+spawn, non-responsible schedules stored as lightweight `pending` entries and
+promoted by a 2 s `ReconcilePending` ticker after membership changes, with
+`Cancel`/`Shutdown` cleanup. Two unit tests pin pending-without-spawn and
+promotion-after-membership-change (mutant-checked). Upstream-pinned health
+parameters (§44) are unchanged.
+
+**Validation.** `cargo test -p batata-naming --lib` (294 passed),
+`cargo test -p batata-config --lib gray_query`, and `clippy -D warnings` clean;
+final full gate `20261226-003412` **PASS** (4,824 unit tests / 0 failed,
+3 simulation suites, integration rust/nacos/consul, matrix 6/6, 0 Raft health
+anomalies, blockers=0);
+S3 (100K configs / 10K listeners / 1000 services / 100K instances / 5% churn),
+extended C5–C9 / N4–N7 / N5 / N6 (32/32 phase runs), and N2 (50K all-persistent
+active probes) all PASS across `{Java 3.3.1, Go v2.3.6} × {upstream 3.3.1,
+batata}` with 0 errors, exact convergence, 0 residue, and 0 cap/slow-commit/OOM
+warnings. N2 batata delivered 57.4K probes/s, 2.4 ms query p99, 274–299 MB RSS
+vs upstream 38.7–39.9K probes/s, 13.5 ms query p99, 1.84–2.04 GB RSS. Full
+data and raw logs: `reports/perf/20261226-003303/ab-summary.md` and
+`docs/perf/50k-static-scale-plan.md` §20.

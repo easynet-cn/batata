@@ -148,3 +148,43 @@ Extend `tools/scale50k/` rather than creating an unrelated framework:
   service; configure checkers after initial registration on both targets.
 - Upstream `JAVA_OPT_EXT` is appended after `-jar`, so custom node ports must
   be Spring args (`--nacos.server.main.port=8858`).
+
+## 8. Completion status (2026-12-26)
+
+All planned S3 / C5–C9 / N4–N7 / N2 items are complete and passed on both
+upstream Nacos 3.3.1 and batata with Java SDK 3.3.1 and Go SDK v2.3.6
+(`reports/perf/20261226-003303/ab-summary.md`;
+`docs/perf/50k-static-scale-plan.md` §20; full gate
+`reports/regression/20261226-003412/report.md` PASS, 4,824 unit tests,
+matrix 6/6, blockers=0):
+
+- **S3** (100K configs / 10K listeners / 1000 services / 100K instances / 5% churn):
+  4/4 PASS, 0 errors, 0 residue, 0 steady warnings. Batata config publish p99
+  81–156 ms vs upstream 1,448–1,553 ms; push p50/p99 11–26 / 52–85 ms vs
+  upstream 40–79 / 74–123 ms; query p99 2.2–2.3 ms vs 4.5–5.7 ms.
+- **C5 beta/gray/tags**, **C6 history/pagination**, **C7 tenant isolation/403**,
+  **C9 import/export/delete**, **N4 subscriptions**, **N7 list/checker refresh**,
+  **N6 stop/rejoin**, **N5 probe failure matrix**: 32/32 phase executions PASS.
+- **N2** (Phase 0 capacity, 50K all-persistent active probes): 4/4 PASS,
+  batata 57.4K probes/s vs upstream 38.7–39.9K, query p99 2.4 ms vs 13.5 ms,
+  peak RSS 274–299 MB vs 1.84–2.04 GB, 0 cap hits / slow commits / OOM.
+- **S4 stress** (500K config / 200K instances) remains an optional non-goal
+  for this round; no limiter was reached at S3/N2 scale.
+
+### Upstream-anchored compatibility findings applied
+
+- Absent beta/gray GET returns 404 `RESOURCE_NOT_FOUND` on Nacos 3.3.1;
+  fixed in `crates/batata-config/src/api/v3/admin/config.rs`
+  (`gray_query_response`) with unit + mutant coverage.
+- Upstream form/query handling: `HttpServletRequest.getParameter()` joins query
+  and form values (`dataId=public,public` when echoed), whereas batata's
+  `ConfigHttpResourceParser` is query-only; the harness now branches by
+  `--target` rather than weakening either side.
+- Upstream v3 admin common paths `/v3/admin/cs/history/list`,
+  `/v3/admin/core/namespace`, `/v3/admin/ns/service/list` are the parity
+  baseline (console paths are not equivalent); permission resources use
+  `namespace:group:config/name`; upstream `/v3/admin/cs/config/list` rejects
+  `*` in `dataId` while batata also supports fuzzy matching.
+- Upstream shares a persistent MySQL DB across scale sessions; harness drivers
+  purge only `scale-%` / poisoned comma-joined `namespaceId` rows before
+  startup so upstream `dump all executor` cannot be poisoned by prior runs.

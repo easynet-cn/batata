@@ -1336,7 +1336,13 @@ async fn get_beta_config(
         }
     };
 
-    model::common::Result::<Option<ConfigGrayInfo>>::http_success(result)
+    gray_query_response(
+        result,
+        "beta",
+        &params.data_id,
+        &params.group_name,
+        &namespace_id,
+    )
 }
 
 /// GET /v3/admin/cs/config/gray/info
@@ -1379,7 +1385,34 @@ async fn get_gray_config_info(
         }
     };
 
-    model::common::Result::<Option<ConfigGrayInfo>>::http_success(result)
+    gray_query_response(
+        result,
+        "gray",
+        &params.data_id,
+        &params.group_name,
+        &namespace_id,
+    )
+}
+
+/// Upstream Nacos 3.3.1 `ConfigControllerV3#queryBeta` and `#queryGray` throw
+/// `NacosApiException(NOT_FOUND, RESOURCE_NOT_FOUND, ...)` when no gray version
+/// exists. Returning `200 + data:null` diverges from upstream wire behavior.
+fn gray_query_response(
+    result: Option<ConfigGrayInfo>,
+    kind: &str,
+    data_id: &str,
+    group: &str,
+    namespace_id: &str,
+) -> HttpResponse {
+    match result {
+        Some(gray) => model::common::Result::<ConfigGrayInfo>::http_success(gray),
+        None => model::common::Result::<String>::http_not_found(
+            &error::RESOURCE_NOT_FOUND,
+            format!(
+                "Config {kind} version not found, dataId={data_id}, group={group}, namespaceId={namespace_id}"
+            ),
+        ),
+    }
 }
 
 /// POST /v3/admin/cs/config/beta
@@ -2160,6 +2193,36 @@ mod tests {
             &headers,
             stream::once(async move { Ok::<_, PayloadError>(payload) }),
         )
+    }
+
+    #[actix_web::test]
+    async fn gray_query_returns_404_when_absent() {
+        for kind in ["beta", "gray"] {
+            let resp = gray_query_response(None, kind, "app.yml", "DEFAULT_GROUP", "public");
+            assert_eq!(resp.status(), actix_web::http::StatusCode::NOT_FOUND);
+            let body = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["code"], error::RESOURCE_NOT_FOUND.code);
+            assert!(
+                parsed["data"]
+                    .as_str()
+                    .unwrap()
+                    .contains("version not found")
+            );
+        }
+    }
+
+    /// Mutant check: changing the 404 branch back to `http_success(None)`
+    /// immediately fails `gray_query_returns_404_when_absent`.
+    #[actix_web::test]
+    async fn gray_query_returns_200_with_gray_when_present() {
+        let mut gray = ConfigGrayInfo::default();
+        gray.gray_name = "beta".to_string();
+        let resp = gray_query_response(Some(gray), "beta", "app.yml", "DEFAULT_GROUP", "public");
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let body = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["data"]["grayName"], "beta");
     }
 
     #[actix_web::test]
