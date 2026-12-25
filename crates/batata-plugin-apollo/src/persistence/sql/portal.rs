@@ -308,7 +308,7 @@ impl PermissionPersistence for SqlApolloPersistence {
                 apollo_permission::Column::PermissionType,
             ],
         )
-        .exec(db)
+        .exec_without_returning(db)
         .await?;
         self.list_permission_by_target(target_id)
             .await?
@@ -404,7 +404,7 @@ impl RolePersistence for SqlApolloPersistence {
                 apollo_role::Column::DeletedAt,
             ],
         )
-        .exec(db)
+        .exec_without_returning(db)
         .await?;
         self.get_role_by_name(&role_name)
             .await?
@@ -502,7 +502,7 @@ impl RolePersistence for SqlApolloPersistence {
                 apollo_role_permission::Column::PermissionId,
             ],
         )
-        .exec(db)
+        .exec_without_returning(db)
         .await?;
         Ok(())
     }
@@ -571,7 +571,7 @@ impl RolePersistence for SqlApolloPersistence {
                 apollo_user_role::Column::RoleId,
             ],
         )
-        .exec(db)
+        .exec_without_returning(db)
         .await?;
         Ok(())
     }
@@ -681,7 +681,7 @@ impl UserPersistence for SqlApolloPersistence {
             ..Default::default()
         };
         let _ = insert_if_absent(active_model, [apollo_users::Column::Username])
-            .exec(db)
+            .exec_without_returning(db)
             .await?;
         self.get_user(&username)
             .await?
@@ -1700,5 +1700,32 @@ mod tests {
             statement.contains("ON CONFLICT (\"role_id\", \"permission_id\") DO NOTHING"),
             "unexpected Postgres bootstrap upsert: {statement}"
         );
+    }
+
+    /// On MySQL, a no-op `ON DUPLICATE KEY UPDATE id = id` returns zero
+    /// affected rows, which SeaORM's `exec()` maps to
+    /// `DbErr::RecordNotInserted("None of the records are inserted")`. That
+    /// kills a cluster node bootstrapping concurrently against an already
+    /// seeded schema. `exec_without_returning()` returns `Ok(0)` instead, so
+    /// every `insert_if_absent` bootstrap insert must use it.
+    #[test]
+    fn source_guard_insert_if_absent_uses_exec_without_returning() {
+        let source = include_str!("portal.rs");
+        // Split the literal so this test's own source does not match it.
+        let marker = concat!("let _ = ", "insert_if_absent(");
+        let mut count = 0;
+        for (start, _) in source.match_indices(marker) {
+            count += 1;
+            let tail = &source[start..start + 400];
+            assert!(
+                tail.contains(".exec_without_returning(db)"),
+                "bootstrap insert #{count} must use exec_without_returning(db)"
+            );
+            assert!(
+                !tail.contains("\n        .exec(db)"),
+                "bootstrap insert #{count} must not use exec(db)"
+            );
+        }
+        assert_eq!(count, 5, "expected five bootstrap inserts");
     }
 }

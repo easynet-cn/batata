@@ -4131,3 +4131,23 @@ allows 11 s for baseline registration and uses a unique C8 payload per run;
 with those harness corrections, C3 and C8 pass 9/9 on both upstream 3.3.1 and
 batata for both Java 3.3.1 and Go v2.3.6 (see
 `docs/perf/50k-static-scale-plan.md` §16).
+
+### 44.7 Apollo MySQL bootstrap concurrent-seed failure (2026-12-25)
+
+The first `--full` gate on `1fc74335` (`20261225-105009`) failed only in
+`cluster-mysql`: node 2 exited during plugin init with
+`seed Apollo portal user management: None of the records are inserted`, while
+node 1 and node 3 had already seeded `apollo_users`/`apollo_authorities`/
+`apollo_permission`. `insert_if_absent()` in
+`crates/batata-plugin-apollo/src/persistence/sql/portal.rs` uses
+`on_conflict_do_nothing_on` (MySQL polyfill `ON DUPLICATE KEY UPDATE id = id`),
+but all five call sites used `TryInsert::exec()`. On MySQL a no-op conflict
+returns `rows_affected() == 0`, which SeaORM 2 maps to
+`DbErr::RecordNotInserted`. Upstream Apollo portal bootstrap is idempotent on
+re-seeding, so this is a batata startup bug, not a harness or upstream
+divergence.
+
+**Status: fixed in batata.** All five bootstrap inserts now call
+`exec_without_returning(db)` (which returns `Ok(0)` on a no-op conflict), with
+source-guard regression test
+`source_guard_insert_if_absent_uses_exec_without_returning`.
