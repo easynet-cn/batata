@@ -42,11 +42,12 @@ zip = { workspace = true, optional = true }
 
 # Utils
 time = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync"] }
 
 [features]
 default = ["skill-zip"]
 skill-zip = ["zip"]
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
 proptest = { workspace = true }

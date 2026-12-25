@@ -56,6 +56,7 @@ impl LockService {
         let locks_clone = locks.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
                 let expired_keys: Vec<String> = locks_clone

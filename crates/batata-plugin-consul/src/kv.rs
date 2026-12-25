@@ -543,25 +543,41 @@ impl ConsulKVService {
         self.index.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Read a stored KV entry from RocksDB
-    fn get_stored(&self, key: &str) -> Option<StoredKV> {
-        let cf = self.db.cf_handle(CF_CONSUL_KV)?;
-        let bytes = self.db.get_cf(cf, key.as_bytes()).ok()??;
+    /// Read a stored KV entry from RocksDB (blocking-pool helper).
+    fn read_stored(db: &Arc<DB>, key: &str) -> Option<StoredKV> {
+        let cf = db.cf_handle(CF_CONSUL_KV)?;
+        let bytes = db.get_cf(cf, key.as_bytes()).ok()??;
         serde_json::from_slice(&bytes).ok()
     }
 
-    /// Write a stored KV entry to RocksDB
-    fn put_stored(&self, key: &str, stored: &StoredKV) {
-        if let Some(cf) = self.db.cf_handle(CF_CONSUL_KV) {
+    /// Offloaded read for `async fn` callers so RocksDB I/O never freezes the
+    /// single-threaded Actix worker.
+    async fn get_stored_async(&self, key: &str) -> Option<StoredKV> {
+        let db = self.db.clone();
+        let key = key.to_string();
+        batata_common::blocking::run_blocking(move || Self::read_stored(&db, &key)).await
+    }
+
+    /// Write a stored KV entry to RocksDB (blocking-pool helper).
+    fn write_stored(db: &Arc<DB>, key: &str, stored: &StoredKV) {
+        if let Some(cf) = db.cf_handle(CF_CONSUL_KV) {
             match serde_json::to_vec(stored) {
                 Ok(bytes) => {
-                    if let Err(e) = self.db.put_cf(cf, key.as_bytes(), &bytes) {
+                    if let Err(e) = db.put_cf(cf, key.as_bytes(), &bytes) {
                         error!("Failed to write KV entry '{}': {}", key, e);
                     }
                 }
                 Err(e) => error!("Failed to serialize KV entry '{}': {}", key, e),
             }
         }
+    }
+
+    /// Offloaded write for `async fn` callers (standalone mode only).
+    async fn put_stored_async(&self, key: &str, stored: &StoredKV) {
+        let db = self.db.clone();
+        let key = key.to_string();
+        let stored = stored.clone();
+        batata_common::blocking::run_blocking(move || Self::write_stored(&db, &key, &stored)).await
     }
 
     /// Write a stored KV entry into a WriteBatch
@@ -603,7 +619,7 @@ impl ConsulKVService {
 
     /// Get a single key
     pub fn get(&self, key: &str) -> Option<KVPair> {
-        self.get_stored(key).map(|s| s.pair)
+        Self::read_stored(&self.db, key).map(|s| s.pair)
     }
 
     /// Get keys with prefix (recursive) — O(k) via sorted iterator
@@ -682,7 +698,7 @@ impl ConsulKVService {
     }
 
     /// Build a StoredKV for a put operation (new or update).
-    fn build_stored_kv(
+    async fn build_stored_kv(
         &self,
         key: &str,
         encoded_value: Option<String>,
@@ -691,7 +707,7 @@ impl ConsulKVService {
         let index = self.next_index();
         let now = current_timestamp();
 
-        if let Some(mut existing) = self.get_stored(key) {
+        if let Some(mut existing) = self.get_stored_async(key).await {
             existing.pair.modify_index = index;
             existing.pair.value = encoded_value;
             if let Some(f) = flags {
@@ -762,7 +778,7 @@ impl ConsulKVService {
             return Err("injected Raft write failure".to_string());
         }
         let encoded = Some(BASE64.encode(value.as_bytes()));
-        let stored = self.build_stored_kv(&key, encoded, flags);
+        let stored = self.build_stored_kv(&key, encoded, flags).await;
         if self.raft_node.is_some() {
             let json = serde_json::to_string(&stored)
                 .map_err(|e| format!("failed to encode KV '{}': {}", key, e))?;
@@ -777,7 +793,7 @@ impl ConsulKVService {
                 return Err(format!("raft rejected KV put for '{}'", key));
             }
         } else {
-            self.put_stored(&key, &stored);
+            self.put_stored_async(&key, &stored).await;
         }
         self.notify.notify_waiters();
         Ok(stored.pair)
@@ -790,7 +806,7 @@ impl ConsulKVService {
         base64_value: Option<String>,
         flags: Option<u64>,
     ) -> Result<KVPair, String> {
-        let stored = self.build_stored_kv(&key, base64_value, flags);
+        let stored = self.build_stored_kv(&key, base64_value, flags).await;
         if self.raft_node.is_some() {
             let json = serde_json::to_string(&stored)
                 .map_err(|e| format!("failed to encode KV '{}': {}", key, e))?;
@@ -805,7 +821,7 @@ impl ConsulKVService {
                 return Err(format!("raft rejected KV put for '{}'", key));
             }
         } else {
-            self.put_stored(&key, &stored);
+            self.put_stored_async(&key, &stored).await;
         }
         self.notify.notify_waiters();
         Ok(stored.pair)
@@ -820,7 +836,7 @@ impl ConsulKVService {
         cas_index: u64,
         flags: Option<u64>,
     ) -> Result<bool, String> {
-        if let Some(mut existing) = self.get_stored(&key) {
+        if let Some(mut existing) = self.get_stored_async(&key).await {
             if existing.pair.modify_index == cas_index {
                 existing.pair.modify_index = self.next_index();
                 existing.pair.value = Some(BASE64.encode(value.as_bytes()));
@@ -839,7 +855,7 @@ impl ConsulKVService {
                         })
                         .await;
                 }
-                self.put_stored(&key, &existing);
+                self.put_stored_async(&key, &existing).await;
                 self.notify.notify_waiters();
                 return Ok(true);
             }
@@ -867,7 +883,7 @@ impl ConsulKVService {
             return Ok(false);
         }
         let encoded = Some(BASE64.encode(value.as_bytes()));
-        let mut stored = self.build_stored_kv(key, encoded, flags);
+        let mut stored = self.build_stored_kv(key, encoded, flags).await;
         match stored.pair.session.as_deref() {
             Some(holder) if holder == session_id => {}
             Some(_) => return Ok(false),
@@ -910,7 +926,7 @@ impl ConsulKVService {
         session_id: &str,
     ) -> Result<bool, String> {
         let encoded = Some(BASE64.encode(value.as_bytes()));
-        let mut stored = self.build_stored_kv(key, encoded, flags);
+        let mut stored = self.build_stored_kv(key, encoded, flags).await;
         if stored.pair.session.as_deref() != Some(session_id) {
             return Ok(false);
         }
@@ -952,7 +968,7 @@ impl ConsulKVService {
         {
             return Err("injected Raft write failure".to_string());
         }
-        let stored = self.get_stored(key);
+        let stored = self.get_stored_async(key).await;
         if stored.is_none() && self.raft_node.is_none() {
             return Ok(false);
         }
@@ -1014,7 +1030,7 @@ impl ConsulKVService {
             return Ok(applied);
         }
 
-        let Some(stored) = self.get_stored(key) else {
+        let Some(stored) = self.get_stored_async(key).await else {
             return Ok(expected_index == 0);
         };
         if stored.pair.modify_index != expected_index {
@@ -1166,7 +1182,7 @@ impl ConsulKVService {
         if self.raft_node.is_none() && self.lock_delay.is_active(key) {
             return false;
         }
-        let Some(mut stored) = self.get_stored(key) else {
+        let Some(mut stored) = self.get_stored_async(key).await else {
             return false;
         };
 
@@ -1238,7 +1254,7 @@ impl ConsulKVService {
     /// Release a session lock on a single key.
     /// Returns false if the key is not held by the given session.
     pub async fn release_session_key(&self, key: &str, session_id: &str) -> bool {
-        let Some(mut stored) = self.get_stored(key) else {
+        let Some(mut stored) = self.get_stored_async(key).await else {
             return false;
         };
 

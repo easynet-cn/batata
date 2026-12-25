@@ -879,6 +879,13 @@ batata.mesh.xds.default.listener.port: 15001
 #batata.raft.grpc.tcp_nodelay: true
 #batata.raft.grpc.http2_keepalive_interval: 10               # seconds
 #batata.raft.grpc.http2_keepalive_timeout: 5                 # seconds
+# Optional network-level hardening for the internal Raft listener (port = main - 1000).
+# Bind to a private interface and/or restrict peers by IP. Consensus RPCs stay
+# token-free so cluster replication works; management RPCs additionally require
+# `Authorization: Bearer <token>` when management_token is set.
+#batata.raft.bind_address: 0.0.0.0
+#batata.raft.allowed_peers: []
+#batata.raft.management_token: ""
 
 # --- RocksDB ---
 # These settings apply to all RocksDB instances (state machine, log store, Consul).

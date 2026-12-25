@@ -401,8 +401,8 @@ pub static METRICS: std::sync::LazyLock<Arc<Metrics>> =
 /// A separated console has no `ClusterManager`: `DeploymentMode::Console`
 /// builds `PersistenceContext::empty()`, which leaves `cluster_manager` as
 /// `None`. Calling [`AppState::cluster_manager`] there would panic, and the
-/// release profile uses `panic = "abort"`, so a single scrape would kill the
-/// whole process. Report an explicit "unknown" state instead: zero members and
+/// release profile uses `panic = "unwind"`, a handler panic still degrades
+/// the scrape to a 500. Report an explicit "unknown" state instead: zero members and
 /// not healthy, while keeping the endpoint parseable for Prometheus.
 pub(super) fn cluster_snapshot(
     manager: Option<&Arc<dyn batata_common::ClusterManager>>,

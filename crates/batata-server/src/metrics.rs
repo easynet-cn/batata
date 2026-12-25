@@ -461,6 +461,7 @@ pub fn start_system_stats_reporter(interval_secs: Option<u64>) -> tokio::task::J
             }
         };
         let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let pid = sysinfo::get_current_pid().ok();
 
         loop {

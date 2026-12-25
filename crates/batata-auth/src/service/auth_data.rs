@@ -40,9 +40,14 @@ use crate::service::visibility_grant::{grant_with, revoke_with};
 /// bcrypt cost for locally stored passwords, kept identical to the handlers.
 const BCRYPT_COST: u32 = 10;
 
-/// Hash a plaintext password the way the `/v3/auth/**` handlers do.
-fn hash_password(password: &str) -> anyhow::Result<String> {
-    bcrypt::hash(password, BCRYPT_COST).map_err(|e| anyhow::anyhow!("hash password: {e}"))
+/// Hash a plaintext password the way the `/v3/auth/**` handlers do, off the
+/// async runtime.
+async fn hash_password(password: &str) -> anyhow::Result<String> {
+    let password = password.to_string();
+    batata_common::blocking::run_blocking(move || {
+        bcrypt::hash(&password, BCRYPT_COST).map_err(|e| anyhow::anyhow!("hash password: {e}"))
+    })
+    .await
 }
 
 /// Everything the auth plugin and the `/v3/auth/**` handlers read and write.
@@ -268,7 +273,7 @@ impl<T: AuthPersistence + ?Sized> AuthDataService for T {
     }
 
     async fn create_admin_user(&self, username: &str, password: &str) -> anyhow::Result<()> {
-        let password_hash = hash_password(password)?;
+        let password_hash = hash_password(password).await?;
         AuthPersistence::user_create(self, username, &password_hash, true).await?;
         AuthPersistence::role_create(self, GLOBAL_ADMIN_ROLE, username).await
     }

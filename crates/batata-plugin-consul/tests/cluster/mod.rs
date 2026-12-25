@@ -487,6 +487,7 @@ pub fn check(
         port,
         cluster_name: "DEFAULT".to_string(),
         http_url: None,
+        tls_skip_verify: false,
         tcp_addr: Some(format!("{ip}:{port}")),
         grpc_addr: None,
         db_url: None,

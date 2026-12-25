@@ -193,7 +193,8 @@ async fn create(
     let password = if trusted_console_request(&req, &data) {
         params.password.clone()
     } else {
-        match bcrypt::hash(params.password.clone(), 10u32) {
+        let plaintext = params.password.clone();
+        match batata_common::blocking::run_blocking(move || bcrypt::hash(&plaintext, 10u32)).await {
             Ok(hash) => hash,
             Err(e) => {
                 tracing::error!("Failed to hash password: {}", e);
@@ -281,7 +282,8 @@ async fn update(
     let hashed_password = if trusted_console_request(&req, &data) {
         params.new_password.clone()
     } else {
-        match bcrypt::hash(&params.new_password, 10u32) {
+        let plaintext = params.new_password.clone();
+        match batata_common::blocking::run_blocking(move || bcrypt::hash(&plaintext, 10u32)).await {
             Ok(hash) => hash,
             Err(e) => {
                 tracing::error!("Failed to hash password: {}", e);

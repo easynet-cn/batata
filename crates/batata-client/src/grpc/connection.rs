@@ -26,6 +26,10 @@ use crate::error::{ClientError, Result};
 use crate::tls::TlsOptions;
 
 /// Represents an established gRPC connection to a Batata server.
+///
+/// Cloning is cheap (`Channel` and `mpsc::Sender` are `Arc`-backed) and lets
+/// async callers release the connection `RwLock` before awaiting I/O.
+#[derive(Clone)]
 pub struct GrpcConnection {
     /// The underlying tonic channel (cheap to clone — Arc internally)
     channel: Channel,

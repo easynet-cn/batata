@@ -24,13 +24,6 @@ impl AccessKeyEmbedded {
         Self { db, id_gen }
     }
 
-    /// Get column family handle
-    fn cf(&self) -> anyhow::Result<&rocksdb::ColumnFamily> {
-        self.db
-            .cf_handle(CF_APOLLO_ACCESS_KEY)
-            .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_ACCESS_KEY))
-    }
-
     /// Build key for access key by app and id: "ak:{app_id}:{id}"
     fn key(app_id: &str, id: i64) -> String {
         format!("ak:{}:{}", app_id, id)
@@ -103,21 +96,36 @@ impl AccessKeyEmbedded {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl AccessKeyPersistence for AccessKeyEmbedded {
-    async fn create(&self, access_key: StoredAccessKey) -> anyhow::Result<StoredAccessKey> {
-        let mut access_key = access_key;
-        access_key.id = self.id_gen.next_id();
-        Self::write_raw(&self.db, &access_key)
+    /// Synchronous RocksDB read helper, executed on the bounded blocking pool
+    /// by the async trait implementation.
+    fn read_by_secret(db: &Arc<DB>, secret: &str) -> anyhow::Result<Option<StoredAccessKey>> {
+        let cf = db
+            .cf_handle(CF_APOLLO_ACCESS_KEY)
+            .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_ACCESS_KEY))?;
+        let key = Self::key_by_secret(secret);
+        match db.get_cf(cf, key.as_bytes())? {
+            Some(data) => {
+                let ak: StoredAccessKey = bincode::deserialize(&data)?;
+                // Only return non-deleted and enabled
+                if !ak.is_deleted && ak.is_enabled {
+                    Ok(Some(ak))
+                } else {
+                    Ok(None)
+                }
+            }
+            None => Ok(None),
+        }
     }
 
-    async fn get_by_app(&self, app_id: &str) -> anyhow::Result<Vec<StoredAccessKey>> {
-        let cf = self.cf()?;
+    /// Synchronous RocksDB prefix iterator helper, executed off the async worker.
+    fn list_by_app(db: &Arc<DB>, app_id: &str) -> anyhow::Result<Vec<StoredAccessKey>> {
+        let cf = db
+            .cf_handle(CF_APOLLO_ACCESS_KEY)
+            .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_ACCESS_KEY))?;
         let prefix = Self::prefix_by_app(app_id);
         let mut results = Vec::new();
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
             let (key, value) =
                 item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
@@ -134,51 +142,62 @@ impl AccessKeyPersistence for AccessKeyEmbedded {
         Ok(results)
     }
 
-    async fn get_by_secret(&self, secret: &str) -> anyhow::Result<Option<StoredAccessKey>> {
-        let cf = self.cf()?;
-        let key = Self::key_by_secret(secret);
-        match self.db.get_cf(cf, key.as_bytes())? {
-            Some(data) => {
-                let ak: StoredAccessKey = bincode::deserialize(&data)?;
-                // Only return non-deleted and enabled
-                if !ak.is_deleted && ak.is_enabled {
-                    Ok(Some(ak))
-                } else {
-                    Ok(None)
-                }
-            }
-            None => Ok(None),
-        }
-    }
-
-    async fn update(&self, access_key: StoredAccessKey) -> anyhow::Result<StoredAccessKey> {
-        let cf = self.cf()?;
+    /// Synchronous RocksDB update helper, executed off the async worker.
+    fn write_update(db: &Arc<DB>, access_key: StoredAccessKey) -> anyhow::Result<StoredAccessKey> {
+        let cf = db
+            .cf_handle(CF_APOLLO_ACCESS_KEY)
+            .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_ACCESS_KEY))?;
         // Check existence
         let key_id = Self::key_by_id(access_key.id);
-        if self.db.get_cf(cf, key_id.as_bytes())?.is_none() {
+        if db.get_cf(cf, key_id.as_bytes())?.is_none() {
             anyhow::bail!("Access key '{}' not found", access_key.id);
         }
         let bytes = bincode::serialize(&access_key)?;
 
         // Update all keys
-        self.db
-            .put_cf(cf, key_id.as_bytes(), &bytes)
+        db.put_cf(cf, key_id.as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
 
         let key_app = Self::key(&access_key.app_id, access_key.id);
-        self.db
-            .put_cf(cf, key_app.as_bytes(), &bytes)
+        db.put_cf(cf, key_app.as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
 
         let key_secret = Self::key_by_secret(&access_key.secret);
-        self.db
-            .put_cf(cf, key_secret.as_bytes(), &bytes)
+        db.put_cf(cf, key_secret.as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
 
         Ok(access_key)
     }
+}
+
+#[async_trait]
+impl AccessKeyPersistence for AccessKeyEmbedded {
+    async fn create(&self, access_key: StoredAccessKey) -> anyhow::Result<StoredAccessKey> {
+        let mut access_key = access_key;
+        access_key.id = self.id_gen.next_id();
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::write_raw(&db, &access_key)).await
+    }
+
+    async fn get_by_app(&self, app_id: &str) -> anyhow::Result<Vec<StoredAccessKey>> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        batata_common::blocking::run_blocking(move || Self::list_by_app(&db, &app_id)).await
+    }
+
+    async fn get_by_secret(&self, secret: &str) -> anyhow::Result<Option<StoredAccessKey>> {
+        let db = self.db.clone();
+        let secret = secret.to_string();
+        batata_common::blocking::run_blocking(move || Self::read_by_secret(&db, &secret)).await
+    }
+
+    async fn update(&self, access_key: StoredAccessKey) -> anyhow::Result<StoredAccessKey> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::write_update(&db, access_key)).await
+    }
 
     async fn delete(&self, id: i64) -> anyhow::Result<()> {
-        Self::delete_raw(&self.db, id)
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::delete_raw(db.as_ref(), id)).await
     }
 }

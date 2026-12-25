@@ -489,7 +489,9 @@ impl ControlPlugin for DefaultControlPlugin {
 
         self.total_requests.fetch_add(1, Ordering::Relaxed);
 
-        let rules = self.cached_rate_rules.read().await;
+        // Snapshot rules and release the read guard before awaiting the limiter
+        // so rule refreshes cannot be stalled by rate-limit acquisitions.
+        let rules = self.cached_rate_rules.read().await.clone();
 
         if let Some(rule) = self.find_matching_rate_rule(ctx, &rules) {
             let limiter = self.get_or_create_rate_limiter(rule);
@@ -652,6 +654,7 @@ pub fn start_rule_refresh_task(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(interval_seconds));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             if let Err(e) = plugin.reload_rules().await {

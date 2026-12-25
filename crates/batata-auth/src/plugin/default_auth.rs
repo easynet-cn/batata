@@ -114,7 +114,14 @@ impl DefaultAuthPlugin {
                     return Err(LoginError::ExternalUser(source));
                 }
 
-                let valid = bcrypt::verify(password, &user.password).unwrap_or(false);
+                let password = password.to_string();
+                let stored_hash = user.password.clone();
+                // bcrypt cost 10 is ~60-100 ms of CPU and must not run on the
+                // single-threaded Actix/Raft runtime.
+                let valid = batata_common::blocking::run_blocking(move || {
+                    bcrypt::verify(&password, &stored_hash).unwrap_or(false)
+                })
+                .await;
 
                 if !valid {
                     return Err(LoginError::PasswordError);

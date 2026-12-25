@@ -760,6 +760,7 @@ mod tests {
             // letting us detect a probe by observing a status change. We
             // assert below that no such change occurs because the gate
             // blocks execution.
+            tls_skip_verify: false,
             tcp_addr: Some("127.0.0.1:19".to_string()),
             grpc_addr: None,
             db_url: None,
@@ -849,6 +850,7 @@ mod tests {
             port: 19,
             cluster_name: "DEFAULT".to_string(),
             http_url: None,
+            tls_skip_verify: false,
             tcp_addr: Some("127.0.0.1:19".to_string()), // Port 19 — typically not listening
             grpc_addr: None,
             db_url: None,
@@ -938,6 +940,7 @@ mod tests {
             port: 19,
             cluster_name: "DEFAULT".to_string(),
             http_url: None,
+            tls_skip_verify: false,
             tcp_addr: Some("127.0.0.1:19".to_string()),
             grpc_addr: None,
             db_url: None,

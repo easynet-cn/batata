@@ -407,7 +407,8 @@ impl BatataConfigService {
         filter_resp.encrypted_data_key = resp.encrypted_data_key.clone();
 
         {
-            let chain = self.filter_chain.read().await;
+            // Snapshot the chain and drop the read guard before awaiting user filters.
+            let chain = self.filter_chain.read().await.clone();
             if let Err(e) = chain.do_filter_query(&mut filter_resp).await {
                 warn!("Filter query failed: {}", e);
             }
@@ -526,7 +527,8 @@ impl BatataConfigService {
         };
 
         {
-            let chain = self.filter_chain.read().await;
+            // Snapshot the chain and drop the read guard before awaiting user filters.
+            let chain = self.filter_chain.read().await.clone();
             if let Err(e) = chain.do_filter_publish(&mut filter_req).await {
                 warn!("Filter publish failed: {}", e);
             }

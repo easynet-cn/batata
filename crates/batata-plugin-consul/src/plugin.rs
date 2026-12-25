@@ -914,6 +914,7 @@ impl ProtocolAdapterPlugin for ConsulPlugin {
             let dc_config = self.dc_config.clone();
             spawn_background(&mut handles, async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(60));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 interval.tick().await; // skip initial firing
                 let self_node = dc_config.node_name.clone();
                 let port = dc_config.consul_port;
@@ -1052,6 +1053,7 @@ impl ProtocolAdapterPlugin for ConsulPlugin {
         let health_for_alias = inner.health.clone();
         spawn_background(&mut handles, async move {
             let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await; // skip initial firing
             loop {
                 interval.tick().await;
@@ -1072,6 +1074,7 @@ impl ProtocolAdapterPlugin for ConsulPlugin {
         let kv_svc = inner.kv.clone();
         spawn_background(&mut handles, async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
                 // `cleanup_expired_via_raft` internally checks leader
@@ -1089,6 +1092,7 @@ impl ProtocolAdapterPlugin for ConsulPlugin {
         let peering_svc = inner.peering.clone();
         spawn_background(&mut handles, async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await; // skip initial firing
             loop {
                 interval.tick().await;
@@ -1108,6 +1112,7 @@ impl ProtocolAdapterPlugin for ConsulPlugin {
         let peering_svc_repl = inner.peering.clone();
         spawn_background(&mut handles, async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await; // skip initial firing
             loop {
                 interval.tick().await;

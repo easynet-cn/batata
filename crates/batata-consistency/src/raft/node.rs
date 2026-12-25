@@ -1325,10 +1325,19 @@ impl RaftNode {
                 // Every node scans the local RocksDB to publish the
                 // alive-count gauge (so follower dashboards stay truthful),
                 // but only the leader issues LockExpire writes.
-                let (expired, alive_count) = match node.scan_expired_locks() {
-                    Ok(r) => r,
-                    Err(e) => {
+                // CF_LOCKS iteration deserializes every lock entry and must not
+                // run on the single-threaded Raft runtime.
+                let scan_node = node.clone();
+                let scan =
+                    tokio::task::spawn_blocking(move || scan_node.scan_expired_locks()).await;
+                let (expired, alive_count) = match scan {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => {
                         tracing::warn!("Lock expire scanner: scan failed: {}", e);
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::warn!("Lock expire scanner: blocking scan failed: {}", e);
                         continue;
                     }
                 };
@@ -2035,5 +2044,29 @@ mod tests {
             assert!(timing.client_write < Duration::from_secs(60));
             assert!(timing.client_write > timing.leaderless_wait);
         }
+    }
+
+    #[test]
+    fn lock_expire_scanner_offloads_full_scan_to_blocking_pool() {
+        let src = include_str!("node.rs");
+        let tests_start = src
+            .find("#[cfg(test)]\nmod tests")
+            .expect("tests module must exist");
+        let production = &src[..tests_start];
+        let scanner = production
+            .split("pub fn start_lock_expire_scanner(")
+            .nth(1)
+            .expect("start_lock_expire_scanner must exist")
+            .split("pub fn list_locks(")
+            .next()
+            .expect("scanner body must end at list_locks");
+        assert!(
+            scanner.contains("spawn_blocking(move || scan_node.scan_expired_locks())"),
+            "CF_LOCKS full scan must run on the blocking pool, not the Raft runtime"
+        );
+        assert!(
+            scanner.contains("set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip)"),
+            "scanner ticker must not burst after a slow scan"
+        );
     }
 }

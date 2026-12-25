@@ -430,3 +430,49 @@ for both client families. Logs:
 `/tmp/scale50k/config-s1-java-batata-v4.log`,
 `/tmp/scale50k/config-s1-go-upstream331-v4.log`,
 `/tmp/scale50k/config-s1-go-batata-v7.log`.
+
+## 17. S2 medium baseline A/B (2026-12-25, Java 3.3.1 + Go v2.3.6)
+
+Same-session A/B at tier S2 (`docs/perf/config-service-scale-plan.md` §2):
+20,000 configs (10 namespaces × 10 groups, 1 KB / 10 KB / 64 KB mix) +
+2,000 config subscribers + 200 services / 20,000 instances (6,000 persistent
+active-probed over 30 TCP + 30 HTTP clusters, 14,000 ephemeral heartbeat-governed)
++ 1%/min churn + reconnect. Fresh DB + fresh node volumes per combination;
+`--listen-keys 200 --verify-concurrency 64 --churn-levels 1`.
+
+Harness extensions (`tools/scale50k/`): parameterized service/config tiers in
+`generate_manifest.py` (public namespace sharded across workers so SDK listeners
+always have keys), `--listen-keys`, `--verify-concurrency`, `--churn-levels`,
+`s2-service` phase, manifest-sync caching, and tolerant 404 handling for
+not-yet-synced services in `verify_once`/`node_instance_set`/`cmd_fault`.
+
+### Config S2 (C1/C2/C3/C4/C8 + teardown)
+
+| Phase | Upstream Java | batata Java | Upstream Go | batata Go |
+|---|---|---|---|---|
+| C1 20K publish + 3-node verify | 20K/0 err, max p99 1264 ms, 20000×3 equal | 20K/0 err, max p99 177 ms, 20000×3 equal | 20K/0 err, max p99 1909 ms, 20000×3 equal | 20K/0 err, max p99 46 ms, 20000×3 equal |
+| C2 listeners | 2000, 0 err, 2000 events | 2000, 0 err, 2000 events | 2000, 0 err, 2000 events | 2000, 0 err, 2000 events |
+| C3 fanout (5×9) | p50 92 / p99 115 ms, 0 missing | p50 28 / p99 80 ms, 0 missing | p50 67 / p99 87 ms, 0 missing | p50 14 / p99 58 ms, 0 missing |
+| C4 CAS ×5 | 1 winner / 0 stale per round | same | same | same |
+| C8 restart | 20000×3 durable, 9/9 listeners | same | same | same |
+| teardown | 20K deleted, 0 residue | same | same | same |
+
+Wall time: upstream Java 4m46s, batata Java 2m16s, upstream Go 6m05s,
+batata Go 3m21s. Latency is advisory; correctness parity is exact.
+
+### Service S2 (N1 + N3@1% + fault)
+
+| Phase | Upstream Java | batata Java | Upstream Go | batata Go |
+|---|---|---|---|---|
+| ramp 20K | 6000 persistent + 14000 ephemeral, 0 err, max p99 65 ms | same, max p99 37 ms | same, max p99 558 ms | same, max p99 21 ms |
+| 3-node convergence | 20000/20000 healthy on all 3 | same | same | same |
+| 60 cluster checkers | 200 OK | 200 OK | 200 OK | 200 OK |
+| fault unhealthy (300 persistent) | 2.4 / 2.7 / 3.0 s | 4.6 / 4.7 / 4.9 s | 3.2 / 4.5 / 4.8 s | 4.6 / 4.8 / 4.9 s |
+| fault recovery | 0.3 / 0.6 / 0.9 s | 0.2 / 0.3 / 0.5 s | 0.3 / 0.6 / 0.9 s | 0.2 / 0.3 / 0.5 s |
+| churn 1% (199 events) + reconnect | 0 err, exact convergence 2.7 / 2.6 s, 0 missing/extra | 0 err, 2.6 / 2.5 s, 0 missing/extra | 0 err, 2.6 / 2.6 s, 0 missing/extra | 0 err, 2.5 / 2.5 s, 0 missing/extra |
+| teardown | 20K dereg, 0 residue | same | same | same |
+
+Logs: `/tmp/scale50k/s2-{java,go}-{upstream331,batata}-{config,service}*.log`.
+No behavioral divergence found at S2; batata latency remains lower in config
+write/fanout and naming write paths, while upstream Java active-probe failure
+propagation was faster at this tier (2.4–3.0 s vs 4.6–4.9 s, advisory).

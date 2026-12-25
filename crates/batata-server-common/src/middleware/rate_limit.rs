@@ -487,6 +487,7 @@ const CLEANUP_INTERVAL_SECS: u64 = 300;
 pub fn start_cleanup_task() -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(CLEANUP_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             // Clean up auth rate limiter entries

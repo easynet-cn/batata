@@ -99,6 +99,20 @@ impl UserService {
         bool::from(stored.as_bytes().ct_eq(presented.as_bytes()))
     }
 
+    /// Async password verification for request paths: bcrypt runs on a bounded
+    /// blocking pool instead of freezing the Actix/Raft runtime.
+    pub async fn verify_password_async(stored: &str, presented: &str) -> bool {
+        if stored.starts_with("$2") {
+            let stored = stored.to_string();
+            let presented = presented.to_string();
+            return batata_common::blocking::run_blocking(move || {
+                bcrypt::verify(&presented, &stored).unwrap_or(false)
+            })
+            .await;
+        }
+        Self::verify_password(stored, presented)
+    }
+
     /// Authenticates a user, returning its public DTO on success.
     pub async fn authenticate(
         &self,
@@ -110,7 +124,7 @@ impl UserService {
             let _ = Sha256::digest(password.as_bytes());
             return Ok(None);
         };
-        if !model.enabled || !Self::verify_password(&model.password, password) {
+        if !model.enabled || !Self::verify_password_async(&model.password, password).await {
             return Ok(None);
         }
         Ok(Some(Self::model_to_dto(&model)))

@@ -48,7 +48,16 @@ pub struct ActiveCheckScheduler {
     /// back) keeps back-to-back reconciles idempotent even before the reactor
     /// event loop has processed the previous batch.
     tracked: Mutex<HashSet<String>>,
+    /// Woken by the Raft apply hook on persistent instance registration so
+    /// active checks start immediately instead of waiting for the next
+    /// periodic reconcile pass (upstream starts `HealthCheckTaskV2` on client
+    /// creation). `notify_one` stores at most one permit, coalescing bursts.
+    notify: Arc<tokio::sync::Notify>,
 }
+
+/// Debounce window after a registration wake-up before scanning all services,
+/// so a 15K registration ramp does not trigger one full reconcile per instance.
+const NOTIFY_COALESCE_DELAY: Duration = Duration::from_millis(100);
 
 impl ActiveCheckScheduler {
     /// Create a scheduler backed by the given naming service, reactor and Raft node.
@@ -66,6 +75,7 @@ impl ActiveCheckScheduler {
             interval: DEFAULT_RECONCILE_INTERVAL,
             stopped: AtomicBool::new(false),
             tracked: Mutex::new(HashSet::new()),
+            notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -73,6 +83,12 @@ impl ActiveCheckScheduler {
     pub fn with_interval(mut self, interval: Duration) -> Self {
         self.interval = interval;
         self
+    }
+
+    /// Shared wake-up handle for the Raft apply hook to signal new persistent
+    /// registrations. The scheduler remains idempotent on repeated wakes.
+    pub fn notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.notify.clone()
     }
 
     /// Request the background loop to exit.
@@ -182,9 +198,17 @@ impl ActiveCheckScheduler {
             interval_secs = self.interval.as_secs(),
             "Nacos active health check scheduler started"
         );
+        let mut ticker = tokio::time::interval(self.interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while !self.stopped.load(Ordering::Relaxed) {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = self.notify.notified() => {
+                    // Coalesce a burst of registrations into one reconcile.
+                    tokio::time::sleep(NOTIFY_COALESCE_DELAY).await;
+                }
+            }
             self.reconcile_once().await;
-            tokio::time::sleep(self.interval).await;
         }
         info!("Nacos active health check scheduler stopped");
     }

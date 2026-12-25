@@ -90,8 +90,12 @@ pub async fn search(db: &DatabaseConnection, username: &str) -> anyhow::Result<V
 
 /// Create a new local user with a bcrypt-hashed password (enabled by default).
 pub async fn create(db: &DatabaseConnection, username: &str, password: &str) -> anyhow::Result<()> {
-    let hashed_password = bcrypt::hash(password, 10u32)
-        .map_err(|e| anyhow::anyhow!("Failed to hash password: {}", e))?;
+    let password = password.to_string();
+    let hashed_password = batata_common::blocking::run_blocking(move || {
+        bcrypt::hash(&password, 10u32)
+            .map_err(|e| anyhow::anyhow!("Failed to hash password: {}", e))
+    })
+    .await?;
     let entity = users::ActiveModel {
         username: Set(username.to_string()),
         password: Set(hashed_password),
@@ -114,8 +118,12 @@ pub async fn update(
         Some(entity) => {
             let mut user: users::ActiveModel = entity.into();
 
-            let hashed_password = bcrypt::hash(new_password, 10u32)
-                .map_err(|e| anyhow::anyhow!("Failed to hash password: {}", e))?;
+            let new_password = new_password.to_string();
+            let hashed_password = batata_common::blocking::run_blocking(move || {
+                bcrypt::hash(&new_password, 10u32)
+                    .map_err(|e| anyhow::anyhow!("Failed to hash password: {}", e))
+            })
+            .await?;
             user.password = Set(hashed_password);
 
             user.update(db).await?;

@@ -2758,9 +2758,24 @@ pub struct RaftConfig {
     /// every node calls `initialize()` and the winner is decided by the
     /// election race (break-glass only, not a supported deployment mode).
     pub bootstrap_leader: i64,
+    #[serde(default = "default_raft_bind_address")]
+    /// Bind address for the internal Raft gRPC listener.
+    pub bind_address: String,
+    #[serde(default)]
+    /// Optional peer IP allowlist for Raft consensus and management RPCs.
+    /// Empty means no network-level peer restriction (legacy behaviour).
+    pub allowed_peers: Vec<String>,
+    #[serde(default)]
+    /// Optional bearer token required by Raft management RPCs.
+    /// Consensus RPCs remain token-free so cluster peers keep replicating.
+    pub management_token: Option<String>,
     #[serde(default)]
     /// gRPC transport settings for Raft traffic.
     pub grpc: RaftGrpcConfig,
+}
+
+fn default_raft_bind_address() -> String {
+    "0.0.0.0".to_string()
 }
 
 impl Default for RaftConfig {
@@ -2776,6 +2791,9 @@ impl Default for RaftConfig {
             peer_connect_timeout_secs: default_raft_peer_connect_timeout_secs(),
             peer_connect_retry_interval_ms: default_raft_peer_connect_retry_interval_ms(),
             bootstrap_leader: default_raft_bootstrap_leader(),
+            bind_address: default_raft_bind_address(),
+            allowed_peers: Vec::new(),
+            management_token: None,
             grpc: RaftGrpcConfig::default(),
         }
     }

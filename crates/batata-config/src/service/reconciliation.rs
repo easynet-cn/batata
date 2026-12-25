@@ -78,6 +78,7 @@ pub fn start_reconciliation_task(
 
         let mut shutdown = shutdown;
         let mut interval = tokio::time::interval(config.interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Skip the first immediate tick
         interval.tick().await;
 

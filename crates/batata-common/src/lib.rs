@@ -9,6 +9,7 @@
 #![warn(missing_docs)]
 pub mod ai_trace;
 pub mod bincode;
+pub mod blocking;
 pub mod crypto;
 pub mod datetime;
 pub mod error;

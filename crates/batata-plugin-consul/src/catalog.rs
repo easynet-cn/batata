@@ -127,8 +127,8 @@ pub fn apply_central_config(
         .unwrap_or_else(|| serde_json::json!({}));
 
     // `Proxy` comes from an unvalidated service registration. A non-object
-    // value must not panic here: release builds use `panic = "abort"`, so one
-    // malformed registration could take down the whole process. Skip the merge
+    // value must not panic here: even with `panic = "unwind"`, a malformed
+    // registration must not turn into a handler panic. Skip the merge
     // and preserve the original value instead of silently discarding it.
     let Some(proxy_obj) = proxy.as_object_mut() else {
         tracing::warn!(

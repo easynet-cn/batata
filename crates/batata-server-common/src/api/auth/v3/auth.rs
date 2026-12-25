@@ -27,6 +27,53 @@ const LOCKOUT_DURATION_SECS: u64 = 300; // 5 minutes
 /// Window for counting attempts in seconds
 const ATTEMPT_WINDOW_SECS: u64 = 600; // 10 minutes
 
+/// Maximum login requests per minute per client IP, independent of the
+/// failed-attempt lockout below. A single bcrypt verification costs ~60-100ms
+/// of uninterrupted CPU on an Actix worker, so a flood of valid or invalid
+/// credentials would otherwise starve every request on that worker. The cap is
+/// deliberately generous so upstream SDK bursts behind a shared NAT address
+/// are unaffected.
+const MAX_LOGIN_REQUESTS_PER_MINUTE: u32 = 300;
+const LOGIN_REQUEST_WINDOW_SECS: u64 = 60;
+const MAX_TRACKED_LOGIN_IPS: usize = 10_000;
+
+struct LoginRequestWindow {
+    count: u32,
+    started_at: Instant,
+}
+
+impl Default for LoginRequestWindow {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            started_at: Instant::now(),
+        }
+    }
+}
+
+static LOGIN_REQUESTS: LazyLock<DashMap<String, LoginRequestWindow>> = LazyLock::new(DashMap::new);
+
+/// Reject login floods before any bcrypt work is scheduled.
+/// Returns the number of seconds to retry when the per-IP cap is exceeded.
+fn check_login_flood_limit(client_ip: &str) -> Result<(), u64> {
+    if LOGIN_REQUESTS.len() >= MAX_TRACKED_LOGIN_IPS && !LOGIN_REQUESTS.contains_key(client_ip) {
+        return Err(LOGIN_REQUEST_WINDOW_SECS);
+    }
+    let mut entry = LOGIN_REQUESTS.entry(client_ip.to_string()).or_default();
+    if entry.started_at.elapsed().as_secs() >= LOGIN_REQUEST_WINDOW_SECS {
+        entry.count = 0;
+        entry.started_at = Instant::now();
+    }
+    entry.count += 1;
+    if entry.count > MAX_LOGIN_REQUESTS_PER_MINUTE {
+        let remaining = LOGIN_REQUEST_WINDOW_SECS
+            .saturating_sub(entry.started_at.elapsed().as_secs())
+            .max(1);
+        return Err(remaining);
+    }
+    Ok(())
+}
+
 fn check_login_rate_limit(client_ip: &str) -> Result<(), String> {
     // Fast path: read-only check first (no mutable lock)
     if let Some(attempt) = LOGIN_ATTEMPTS.get(client_ip)
@@ -136,7 +183,24 @@ async fn internal_login(
         .unwrap_or("unknown")
         .to_string();
 
-    // Check login rate limit before processing
+    // Check login flood limit before any bcrypt work, then failed-attempt lockout.
+    if let Err(retry_after) = check_login_flood_limit(&client_ip) {
+        let mut resp = ApiResult::<String>::http_response(
+            429,
+            batata_common::error::LOGIN_RATE_LIMITED.code,
+            format!(
+                "Too many login requests. Please try again in {} seconds.",
+                retry_after
+            ),
+            serde_json::Value::Null,
+        );
+        resp.headers_mut().insert(
+            actix_web::http::header::RETRY_AFTER,
+            actix_web::http::header::HeaderValue::from_str(&retry_after.to_string())
+                .unwrap_or_else(|_| actix_web::http::header::HeaderValue::from_static("60")),
+        );
+        return resp;
+    }
     if let Err(msg) = check_login_rate_limit(&client_ip) {
         return ApiResult::<String>::http_response(
             429,
@@ -256,5 +320,27 @@ async fn internal_login(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_flood_limit_caps_requests_per_ip_without_affecting_other_ips() {
+        let ip = "203.0.113.77";
+        for _ in 0..MAX_LOGIN_REQUESTS_PER_MINUTE {
+            assert_eq!(check_login_flood_limit(ip), Ok(()));
+        }
+        let retry_after = check_login_flood_limit(ip).unwrap_err();
+        assert!((1..=LOGIN_REQUEST_WINDOW_SECS).contains(&retry_after));
+        // A different IP is unaffected.
+        assert_eq!(check_login_flood_limit("203.0.113.78"), Ok(()));
+        // An expired window resets the counter.
+        if let Some(mut entry) = LOGIN_REQUESTS.get_mut(ip) {
+            entry.started_at = Instant::now() - Duration::from_secs(LOGIN_REQUEST_WINDOW_SECS + 1);
+        }
+        assert_eq!(check_login_flood_limit(ip), Ok(()));
     }
 }

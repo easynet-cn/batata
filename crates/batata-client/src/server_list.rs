@@ -211,6 +211,7 @@ impl ServerListManager {
             let client = build_refresh_client();
 
             let mut timer = tokio::time::interval(interval);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 timer.tick().await;
                 match client.get(&endpoint).send().await {

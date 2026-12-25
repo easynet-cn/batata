@@ -57,6 +57,7 @@ fn check_config(
         port: 8080,
         cluster_name: "DEFAULT".to_string(),
         http_url: None,
+        tls_skip_verify: false,
         tcp_addr: None,
         grpc_addr: None,
         db_url: None,

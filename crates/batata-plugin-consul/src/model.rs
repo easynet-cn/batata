@@ -512,6 +512,7 @@ impl AgentServiceRegistration {
                 header: check.header.clone(),
                 tcp: check.tcp.clone(),
                 grpc: check.grpc.clone(),
+                tls_skip_verify: check.tls_skip_verify,
                 interval: check.interval.clone(),
                 timeout: check.timeout.clone(),
                 deregister_critical_service_after: check.deregister_critical_service_after.clone(),
@@ -542,6 +543,7 @@ impl AgentServiceRegistration {
                     header: check.header.clone(),
                     tcp: check.tcp.clone(),
                     grpc: check.grpc.clone(),
+                    tls_skip_verify: check.tls_skip_verify,
                     interval: check.interval.clone(),
                     timeout: check.timeout.clone(),
                     deregister_critical_service_after: check
@@ -667,6 +669,10 @@ pub struct ValidatedCheck {
     /// gRPC endpoint
     pub grpc: Option<String>,
 
+    /// Skip TLS certificate verification for HTTPS checks
+    #[serde(default)]
+    pub tls_skip_verify: Option<bool>,
+
     /// Check interval
     pub interval: Option<String>,
 
@@ -701,6 +707,7 @@ impl ValidatedCheck {
             header: self.header.clone(),
             tcp: self.tcp.clone(),
             grpc: self.grpc.clone(),
+            tls_skip_verify: self.tls_skip_verify,
             interval: self.interval.clone(),
             timeout: self.timeout.clone(),
             deregister_critical_service_after: self.deregister_critical_service_after.clone(),
@@ -780,6 +787,10 @@ pub struct AgentServiceCheck {
     /// gRPC endpoint for gRPC checks
     #[serde(rename = "GRPC", alias = "grpc", default)]
     pub grpc: Option<String>,
+
+    /// Skip TLS certificate verification for HTTPS checks (Consul default: false)
+    #[serde(rename = "TLSSkipVerify", alias = "tls_skip_verify", default)]
+    pub tls_skip_verify: Option<bool>,
 
     /// Check interval (e.g., "10s")
     #[serde(rename = "Interval", alias = "interval", default)]
@@ -1286,6 +1297,12 @@ pub struct CheckRegistration {
     #[serde(rename = "GRPC", default)]
     /// The `grpc` field.
     pub grpc: Option<String>,
+
+    // Upstream Consul `structs.CheckRegistration.TLSSkipVerify`; defaults to
+    // false (certificates are verified) and only opts out when explicitly set.
+    #[serde(rename = "TLSSkipVerify", default)]
+    /// The `tls_skip_verify` field.
+    pub tls_skip_verify: Option<bool>,
 
     #[serde(rename = "Interval", default)]
     /// The `interval` field.
@@ -2936,6 +2953,7 @@ mod tests {
             header: None,
             tcp: None,
             grpc: None,
+            tls_skip_verify: None,
             interval: None,
             timeout: None,
             deregister_critical_service_after: None,
@@ -2965,6 +2983,7 @@ mod tests {
             header: None,
             tcp: None,
             grpc: None,
+            tls_skip_verify: None,
             interval: None,
             timeout: None,
             deregister_critical_service_after: None,
@@ -2989,6 +3008,7 @@ mod tests {
             header: None,
             tcp: None,
             grpc: None,
+            tls_skip_verify: None,
             interval: None,
             timeout: None,
             deregister_critical_service_after: None,

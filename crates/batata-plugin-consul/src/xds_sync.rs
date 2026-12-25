@@ -204,6 +204,7 @@ impl ConsulSyncBridge {
     /// a fresh snapshot whenever the revision changes.
     async fn run(&self, mut shutdown: oneshot::Receiver<()>) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await; // skip the immediate first tick
 
         loop {

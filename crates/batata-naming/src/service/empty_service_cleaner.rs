@@ -75,6 +75,7 @@ impl EmptyServiceCleaner {
             self.interval_secs, self.expired_ms
         );
         let mut interval = tokio::time::interval(Duration::from_secs(self.interval_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             interval.tick().await;

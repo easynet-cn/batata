@@ -100,9 +100,9 @@ impl CopilotAgentManager {
             config.enabled = update.enabled;
         }
 
-        // Persist
+        // Persist a snapshot so the read guard is released before the async save.
         if let Some(ref storage) = self.storage {
-            let config = self.config.read().await;
+            let config = self.config.read().await.clone();
             storage.save_config(&config).await?;
         }
 

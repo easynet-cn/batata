@@ -35,6 +35,7 @@ impl DeregisterMonitor {
         );
         let mut interval =
             tokio::time::interval(tokio::time::Duration::from_secs(self.interval_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             interval.tick().await;
@@ -168,6 +169,7 @@ mod tests {
             port: 8080,
             cluster_name: "DEFAULT".to_string(),
             http_url: None,
+            tls_skip_verify: false,
             tcp_addr: None,
             grpc_addr: None,
             db_url: None,

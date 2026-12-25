@@ -117,6 +117,7 @@ fn check_config(id: &str, ip: &str, port: i32) -> InstanceCheckConfig {
         port,
         cluster_name: "DEFAULT".to_string(),
         http_url: None,
+        tls_skip_verify: false,
         tcp_addr: None,
         grpc_addr: None,
         db_url: None,

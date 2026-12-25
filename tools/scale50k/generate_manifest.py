@@ -3,10 +3,12 @@
 
 Service (default): 500 services x 100 instances = 50,000. Services 0..149 are
 persistent (15,000 instances; 75 TCP + 75 HTTP active-probed); services
-150..499 are ephemeral (35,000 instances; heartbeat-governed). Persistent and
-ephemeral instances MUST NOT share a service: upstream Nacos 3.3.1 and batata
-both enforce service-level polarity (EphemeralClientOperationServiceImpl#
-batchRegisterInstance rejects a persistent service).
+150..499 are ephemeral (35,000 instances; heartbeat-governed). The same generator
+supports smaller tiers (e.g. S2: 200 services x 100 instances = 20,000 with 60
+persistent services). Persistent and ephemeral instances MUST NOT share a
+service: upstream Nacos 3.3.1 and batata both enforce service-level polarity
+(EphemeralClientOperationServiceImpl#batchRegisterInstance rejects a persistent
+service).
 
 Config (--kind config): deterministic namespace/group/dataId plan with a
 1 KB / 10 KB / 64 KB payload mix, evenly sharded across workers.
@@ -20,9 +22,14 @@ def write_configs(args):
     assert args.configs > 0 and args.workers > 0
     with open(args.out, "w") as f:
         for idx in range(args.configs):
-            ns = args.namespace if args.namespaces == 1 else f"ns-{idx % args.namespaces:02d}"
+            # Shard namespaces across workers (not by idx % workers, which
+            # would put every public key on worker 0). One tenth of each
+            # worker's keys stay in the default (public) namespace so SDK
+            # config listeners, which bind to public, have 200 keys/worker at S2.
+            ns_idx = idx // args.workers % args.namespaces
+            ns = args.namespace if ns_idx == 0 else f"ns-{ns_idx:02d}"
             grp = (args.group if args.groups_per_ns == 1
-                   else f"G-{idx // args.namespaces % args.groups_per_ns:02d}")
+                   else f"G-{idx // (args.workers * args.namespaces) % args.groups_per_ns:02d}")
             r = idx % 20
             size = 1024 if r < 16 else (10 * 1024 if r < 19 else 64 * 1024)
             marker = f"scale-config:{idx:05d}:v0\n"
@@ -68,8 +75,7 @@ def main():
     ip_prefix, ip_last = args.ip_base.rsplit(".", 1)
     ip_last = int(ip_last)
     assert args.workers * args.ports_per_worker == args.instances_per_service
-    assert args.persistent_services * args.instances_per_service == 15000
-    assert (args.services - args.persistent_services) * args.instances_per_service == 35000
+    assert 0 < args.persistent_services < args.services, "both polarities required"
 
     with open(args.out, "w") as f:
         idx = 0

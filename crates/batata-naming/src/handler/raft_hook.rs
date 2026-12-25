@@ -19,12 +19,30 @@ use crate::service::build_instance_key_parts;
 /// Represents a `NamingApplyHookImpl`.
 pub struct NamingApplyHookImpl {
     naming: Arc<NamingService>,
+    /// When wired, wakes the active-health-check scheduler on persistent
+    /// instance registration / snapshot load.
+    active_check_notify: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl NamingApplyHookImpl {
     /// Creates a new instance.
     pub fn new(naming: Arc<NamingService>) -> Self {
-        Self { naming }
+        Self {
+            naming,
+            active_check_notify: None,
+        }
+    }
+
+    /// Attach the active-health-check scheduler's wake-up handle.
+    pub fn with_active_check_notify(mut self, notify: Arc<tokio::sync::Notify>) -> Self {
+        self.active_check_notify = Some(notify);
+        self
+    }
+
+    fn wake_active_checks(&self) {
+        if let Some(notify) = &self.active_check_notify {
+            notify.notify_one();
+        }
     }
 }
 
@@ -125,6 +143,7 @@ impl NamingApplyHook for NamingApplyHookImpl {
             expected.len(),
             removed
         );
+        self.wake_active_checks();
     }
 
     fn on_register(
@@ -155,6 +174,7 @@ impl NamingApplyHook for NamingApplyHookImpl {
         };
         self.naming
             .register_instance(namespace_id, group_name, service_name, instance);
+        self.wake_active_checks();
     }
 
     fn on_deregister(
@@ -254,6 +274,7 @@ impl NamingApplyHook for NamingApplyHookImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn stored_instance(instance_id: &str, ip: &str, port: u16) -> StoredInstance {
         StoredInstance {
@@ -349,5 +370,63 @@ mod tests {
             .map(|(_, _, _, key)| key)
             .collect();
         assert_eq!(keys, vec!["10.0.0.1#8080#DEFAULT".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn on_register_wakes_active_check_scheduler() {
+        use tokio::sync::Notify;
+
+        let naming = Arc::new(NamingService::new());
+        let notify = Arc::new(Notify::new());
+        let hook =
+            NamingApplyHookImpl::new(naming.clone()).with_active_check_notify(notify.clone());
+
+        // Without a registration, no wake-up is pending.
+        let idle = tokio::time::timeout(Duration::from_millis(20), notify.notified()).await;
+        assert!(idle.is_err(), "unexpected wake-up before registration");
+
+        hook.on_register(
+            "public",
+            "DEFAULT_GROUP",
+            "svc-a",
+            "10.0.0.1#8080#DEFAULT",
+            "10.0.0.1",
+            8080,
+            1.0,
+            true,
+            true,
+            "{}",
+            "DEFAULT",
+        );
+
+        let woken = tokio::time::timeout(Duration::from_millis(100), notify.notified()).await;
+        assert!(
+            woken.is_ok(),
+            "on_register must wake the active check scheduler"
+        );
+        assert_eq!(
+            naming
+                .get_instances_snapshot("public", "DEFAULT_GROUP", "svc-a", "*", false)
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn on_snapshot_loaded_wakes_active_check_scheduler() {
+        use tokio::sync::Notify;
+
+        let naming = Arc::new(NamingService::new());
+        let notify = Arc::new(Notify::new());
+        let hook =
+            NamingApplyHookImpl::new(naming.clone()).with_active_check_notify(notify.clone());
+
+        hook.on_snapshot_loaded(vec![stored_instance("keep", "10.0.0.1", 8080)]);
+
+        let woken = tokio::time::timeout(Duration::from_millis(100), notify.notified()).await;
+        assert!(
+            woken.is_ok(),
+            "on_snapshot_loaded must wake the active check scheduler"
+        );
     }
 }

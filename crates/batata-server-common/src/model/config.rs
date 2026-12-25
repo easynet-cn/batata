@@ -1805,6 +1805,21 @@ impl Configuration {
     // Raft gRPC Tuning
     // ========================================================================
 
+    /// Bind address for the internal Raft gRPC listener (default `0.0.0.0`)
+    pub fn raft_bind_address(&self) -> &str {
+        &self.typed.raft.bind_address
+    }
+
+    /// Optional peer IP allowlist for Raft consensus and management RPCs
+    pub fn raft_allowed_peers(&self) -> &[String] {
+        &self.typed.raft.allowed_peers
+    }
+
+    /// Optional bearer token required by Raft management RPCs
+    pub fn raft_management_token(&self) -> Option<&str> {
+        self.typed.raft.management_token.as_deref()
+    }
+
     /// Raft gRPC TCP keep-alive interval in seconds (default 10s)
     pub fn raft_grpc_tcp_keepalive_secs(&self) -> u64 {
         self.typed.raft.grpc.tcp_keepalive as u64
@@ -3518,6 +3533,24 @@ mod tests {
         assert!(cfg.raft_grpc_tcp_nodelay());
         assert_eq!(cfg.raft_grpc_http2_keepalive_interval_secs(), 10);
         assert_eq!(cfg.raft_grpc_http2_keepalive_timeout_secs(), 5);
+        assert_eq!(cfg.raft_bind_address(), "0.0.0.0");
+        assert!(cfg.raft_allowed_peers().is_empty());
+        assert_eq!(cfg.raft_management_token(), None);
+    }
+
+    #[test]
+    fn test_typed_raft_listener_hardening_overrides() {
+        let cfg = build_config(vec![
+            ("batata.raft.bind_address", "10.0.0.1".into()),
+            (
+                "batata.raft.allowed_peers",
+                vec!["10.0.0.1", "10.0.0.2"].into(),
+            ),
+            ("batata.raft.management_token", "s3cret".into()),
+        ]);
+        assert_eq!(cfg.raft_bind_address(), "10.0.0.1");
+        assert_eq!(cfg.raft_allowed_peers(), &["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(cfg.raft_management_token(), Some("s3cret"));
     }
 
     #[test]

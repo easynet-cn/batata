@@ -414,10 +414,13 @@ impl GrpcClient {
     where
         R: RequestTrait + serde::Serialize,
     {
-        // Use read lock only — GrpcConnection::request() now clones Channel
-        // internally so no &mut self needed. This enables concurrent requests.
-        let guard = self.connection.read().await;
-        let conn = guard.as_ref().ok_or(ClientError::NotConnected)?;
+        // Clone the cheap connection handle and release the read lock before
+        // awaiting token acquisition or network I/O, so `reconnect()`'s write
+        // lock never starves behind in-flight requests.
+        let conn = {
+            let guard = self.connection.read().await;
+            guard.as_ref().cloned().ok_or(ClientError::NotConnected)?
+        };
 
         let mut metadata = Metadata {
             r#type: req.request_type().to_string(),
@@ -519,8 +522,10 @@ impl GrpcClient {
 
     /// Send a payload via the bi-directional stream.
     pub async fn send_bi_stream(&self, payload: Payload) -> Result<()> {
-        let guard = self.connection.read().await;
-        let conn = guard.as_ref().ok_or(ClientError::NotConnected)?;
+        let conn = {
+            let guard = self.connection.read().await;
+            guard.as_ref().cloned().ok_or(ClientError::NotConnected)?
+        };
         conn.send_bi_stream(payload).await
     }
 
@@ -765,9 +770,9 @@ impl GrpcClient {
 
                 // If we're in Running state, perform health check
                 if current_state == ConnectionState::Running as u8 {
+                    let conn = connection.read().await.as_ref().cloned();
                     let is_healthy = {
-                        let guard = connection.read().await;
-                        if let Some(conn) = guard.as_ref() {
+                        if let Some(conn) = conn {
                             // Try health check with retries (matches Nacos healthCheck())
                             let mut healthy = false;
                             for retry in 0..health_checker.health_check_retry_times() {
@@ -995,8 +1000,8 @@ impl GrpcClient {
 
                 // Send acknowledgment if handler produced one
                 if let Some(ack_payload) = ack {
-                    let guard = connection.read().await;
-                    if let Some(conn) = guard.as_ref()
+                    let conn = connection.read().await.as_ref().cloned();
+                    if let Some(conn) = conn
                         && let Err(e) = conn.send_bi_stream(ack_payload).await
                     {
                         error!("Failed to send push acknowledgment: {}", e);

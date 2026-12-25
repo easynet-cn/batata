@@ -56,7 +56,7 @@ impl RegistryCheckTask {
             }
             CheckType::Http => {
                 let url = config.http_url.as_deref().unwrap_or(&default_http_url);
-                execute_http_check(url, config.timeout).await
+                execute_http_check(url, config.timeout, config.tls_skip_verify).await
             }
             CheckType::Grpc => {
                 let addr = config.grpc_addr.as_deref().unwrap_or(&default_tcp_addr);
@@ -150,22 +150,43 @@ async fn execute_tcp_check(addr: &str, timeout_duration: Duration) -> (bool, Str
     }
 }
 
+/// Shared reqwest clients for HTTP health checks.
+///
+/// Upstream Consul expects a valid TLS certificate by default
+/// (`TLSSkipVerify` defaults to `false`); only checks explicitly opting into
+/// `tls_skip_verify` disable verification. Reusing clients avoids rebuilding
+/// TLS connectors and connection pools on every probe.
+fn http_check_client(tls_skip_verify: bool) -> &'static reqwest::Client {
+    static VERIFIED: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static INSECURE: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let slot = if tls_skip_verify {
+        &INSECURE
+    } else {
+        &VERIFIED
+    };
+    slot.get_or_init(|| {
+        let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(5));
+        if tls_skip_verify {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        builder
+            .build()
+            .expect("valid HTTP health check client config")
+    })
+}
+
 /// Execute an HTTP health check
-async fn execute_http_check(url: &str, timeout_duration: Duration) -> (bool, String) {
+async fn execute_http_check(
+    url: &str,
+    timeout_duration: Duration,
+    tls_skip_verify: bool,
+) -> (bool, String) {
     // Use reqwest for proper HTTP/HTTPS support, redirects, and connection handling.
     // Consul interprets status codes: 2xx = passing, 429 = warning, else = critical.
     // For the check result we map: 2xx/3xx = healthy, else = unhealthy.
-    let client = match reqwest::Client::builder()
-        .timeout(timeout_duration)
-        .connect_timeout(timeout_duration)
-        .danger_accept_invalid_certs(true) // Match Consul's TLSSkipVerify default
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => return (false, format!("HTTP client build failed: {} - {}", url, e)),
-    };
+    let client = http_check_client(tls_skip_verify);
 
-    match client.get(url).send().await {
+    match client.get(url).timeout(timeout_duration).send().await {
         Ok(response) => {
             let code = response.status().as_u16();
             if (200..400).contains(&code) {
@@ -386,6 +407,7 @@ async fn execute_script_check(
 
     let result = tokio::time::timeout(timeout_duration, async {
         tokio::process::Command::new(program)
+            .kill_on_drop(true)
             .args(&cmd_args)
             .output()
             .await
@@ -478,6 +500,7 @@ async fn execute_docker_check(
 
     let result = tokio::time::timeout(timeout_duration, async {
         tokio::process::Command::new("docker")
+            .kill_on_drop(true)
             .args(&docker_args)
             .output()
             .await
@@ -546,6 +569,7 @@ mod tests {
             port: 8080,
             cluster_name: "DEFAULT".to_string(),
             http_url: None,
+            tls_skip_verify: false,
             tcp_addr: None,
             grpc_addr: None,
             db_url: None,
@@ -782,5 +806,67 @@ mod tests {
             execute_script_check(Some("sleep 10"), None, Duration::from_millis(200)).await;
         assert_eq!(status, CheckStatus::Critical);
         assert!(output.contains("timed out"));
+    }
+
+    #[test]
+    fn http_check_client_reuses_verified_client_by_default() {
+        assert!(std::ptr::eq(
+            http_check_client(false),
+            http_check_client(false)
+        ));
+        assert!(std::ptr::eq(
+            http_check_client(true),
+            http_check_client(true)
+        ));
+        assert!(!std::ptr::eq(
+            http_check_client(false),
+            http_check_client(true)
+        ));
+
+        // Guard: certificate verification stays on unless TLSSkipVerify opts out,
+        // and `execute_http_check` must reuse the cached clients.
+        let prod = include_str!("registry_task.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section");
+        assert_eq!(prod.matches("danger_accept_invalid_certs(true)").count(), 1);
+        let builder = prod
+            .find("fn http_check_client")
+            .expect("http_check_client")
+            ..prod
+                .find("async fn execute_http_check")
+                .expect("execute_http_check");
+        assert_eq!(
+            prod[builder.clone()].matches("Client::builder()").count(),
+            1,
+            "the reqwest client must be built once per verification mode"
+        );
+        assert!(!prod[builder].contains("danger_accept_invalid_certs(false)"));
+    }
+
+    #[test]
+    fn script_and_docker_commands_kill_on_drop() {
+        let prod = include_str!("registry_task.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production section");
+        let script = prod
+            .find("async fn execute_script_check")
+            .expect("execute_script_check")
+            ..prod
+                .find("async fn execute_docker_check")
+                .expect("execute_docker_check");
+        let docker = prod
+            .find("async fn execute_docker_check")
+            .expect("execute_docker_check")
+            ..prod.find("#[cfg(test)]").unwrap_or(prod.len());
+        assert!(
+            prod[script].contains(".kill_on_drop(true)"),
+            "timed-out script checks must kill the child process"
+        );
+        assert!(
+            prod[docker].contains(".kill_on_drop(true)"),
+            "timed-out docker checks must kill the child process"
+        );
     }
 }

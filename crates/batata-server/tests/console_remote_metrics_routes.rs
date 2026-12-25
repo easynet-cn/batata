@@ -3,8 +3,8 @@
 //! `DeploymentMode::Console` builds `PersistenceContext::empty()`, which leaves
 //! `AppState::cluster_manager` as `None`. `/v3/console/metrics` and
 //! `/v3/console/prometheus/query` used the panicking `cluster_manager()`
-//! accessor; with `panic = "abort"` in the release profile a single scrape
-//! killed the whole process.
+//! accessor; a panic in an HTTP handler produces a 500 and erodes request
+//! isolation even with `panic = "unwind"` in the release profile.
 //!
 //! These tests mount the **production** route table
 //! (`batata_console::configure_v3_console_routes`) with the console-remote

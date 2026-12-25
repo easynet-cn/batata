@@ -165,6 +165,7 @@ impl UnhealthyInstanceChecker {
 
         let mut interval =
             tokio::time::interval(Duration::from_secs(self.config.heartbeat_interval_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         while running.load(std::sync::atomic::Ordering::SeqCst) {
             interval.tick().await;
@@ -357,6 +358,7 @@ impl ExpiredInstanceChecker {
 
         let mut interval =
             tokio::time::interval(Duration::from_secs(self.config.heartbeat_interval_secs));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         while running.load(std::sync::atomic::Ordering::SeqCst) {
             interval.tick().await;

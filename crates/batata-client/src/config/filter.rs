@@ -112,6 +112,7 @@ pub trait IConfigFilter: Send + Sync {
 }
 
 /// Config filter chain manager
+#[derive(Clone)]
 pub struct ConfigFilterChainManager {
     filters: Vec<Arc<dyn IConfigFilter>>,
 }

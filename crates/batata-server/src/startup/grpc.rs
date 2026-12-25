@@ -714,7 +714,48 @@ impl GrpcAuthRoleProvider for PersistenceRoleProvider {
     }
 }
 
-/// Creates and starts gRPC servers for SDK and cluster communication.
+/// Interceptor restricting Raft RPCs to configured peer IPs.
+///
+/// Leaving `allowed` empty preserves the legacy open-listener behaviour; when
+/// configured, only peers on that list may reach consensus or management RPCs.
+pub(crate) fn raft_peer_interceptor(
+    allowed: Option<Vec<std::net::IpAddr>>,
+) -> impl tonic::service::Interceptor + Clone {
+    move |request: tonic::Request<()>| -> Result<tonic::Request<()>, tonic::Status> {
+        let Some(allowed) = &allowed else {
+            return Ok(request);
+        };
+        let remote = request.remote_addr().map(|addr| addr.ip());
+        if remote.is_some_and(|ip| allowed.contains(&ip)) {
+            Ok(request)
+        } else {
+            Err(tonic::Status::permission_denied("raft peer not allowed"))
+        }
+    }
+}
+
+/// Interceptor requiring `Authorization: Bearer <token>` on Raft management
+/// RPCs. Consensus RPCs are intentionally not gated so peers keep replicating.
+pub(crate) fn raft_management_token_interceptor(
+    expected: String,
+) -> impl tonic::service::Interceptor + Clone {
+    move |request: tonic::Request<()>| -> Result<tonic::Request<()>, tonic::Status> {
+        let presented = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.strip_prefix("Bearer ").unwrap_or(v));
+        if presented == Some(expected.as_str()) {
+            Ok(request)
+        } else {
+            Err(tonic::Status::unauthenticated(
+                "raft management token required",
+            ))
+        }
+    }
+}
+
+/// Creates and starts gRPC servers for SDK, cluster and Raft communication.
 ///
 /// # Arguments
 /// * `app_state` - Application state containing configuration and services
@@ -1161,7 +1202,22 @@ pub fn start_grpc_servers(
     // election before peer Raft gRPC servers have bound their ports.
     let raft_server_handle = if let Some(raft_node) = raft_node {
         let raft_port = app_state.configuration.raft_port();
-        let grpc_raft_addr: std::net::SocketAddr = format!("0.0.0.0:{}", raft_port).parse()?;
+        let raft_bind = app_state.configuration.raft_bind_address();
+        let allowed_peer_ips: Vec<std::net::IpAddr> = app_state
+            .configuration
+            .raft_allowed_peers()
+            .iter()
+            .filter_map(|s| s.trim().parse().ok())
+            .collect();
+        if allowed_peer_ips.len() != app_state.configuration.raft_allowed_peers().len() {
+            warn!("Ignoring unparseable entries in batata.raft.allowed_peers");
+        }
+        let management_token = app_state
+            .configuration
+            .raft_management_token()
+            .map(str::to_string);
+        let grpc_raft_addr: std::net::SocketAddr =
+            format!("{}:{}", raft_bind, raft_port).parse()?;
         info!("Starting Batata Raft gRPC server on {}", grpc_raft_addr);
 
         let std_listener = std::net::TcpListener::bind(grpc_raft_addr)?;
@@ -1205,7 +1261,11 @@ pub fn start_grpc_servers(
                 }
             };
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(tokio_listener);
-            let result = tonic::transport::Server::builder()
+            use batata_server_api::raft::{
+                raft_management_service_server::RaftManagementServiceServer,
+                raft_service_server::RaftServiceServer,
+            };
+            let builder = tonic::transport::Server::builder()
                 .tcp_keepalive(Some(raft_tcp_keepalive))
                 .tcp_nodelay(raft_tcp_nodelay)
                 .http2_keepalive_interval(Some(raft_http2_interval))
@@ -1213,19 +1273,28 @@ pub fn start_grpc_servers(
                 .initial_stream_window_size(raft_stream_window)
                 .initial_connection_window_size(raft_stream_window.saturating_mul(2))
                 .max_frame_size(raft_max_frame)
+                .concurrency_limit_per_connection(128)
+                .max_concurrent_streams(128);
+            let allowed_peers = if allowed_peer_ips.is_empty() {
+                None
+            } else {
+                Some(allowed_peer_ips)
+            };
+            let routes = builder
+                .layer(InterceptorLayer::new(raft_peer_interceptor(allowed_peers)))
                 .add_service(
-                    batata_server_api::raft::raft_service_server::RaftServiceServer::new(
-                        raft_service,
-                    )
-                    .max_decoding_message_size(raft_max_message),
-                )
-                .add_service(
-                    batata_server_api::raft::raft_management_service_server::RaftManagementServiceServer::new(
-                        raft_mgmt_service,
-                    ),
-                )
-                .serve_with_incoming(incoming)
-                .await;
+                    RaftServiceServer::new(raft_service)
+                        .max_decoding_message_size(raft_max_message),
+                );
+            let routes = if let Some(token) = management_token {
+                routes.add_service(RaftManagementServiceServer::with_interceptor(
+                    raft_mgmt_service,
+                    raft_management_token_interceptor(token),
+                ))
+            } else {
+                routes.add_service(RaftManagementServiceServer::new(raft_mgmt_service))
+            };
+            let result = routes.serve_with_incoming(incoming).await;
             if let Err(e) = result {
                 tracing::error!("Batata Raft gRPC server error: {}", e);
             }
@@ -1347,6 +1416,75 @@ mod tests {
         assert!(
             helper.contains("*slot = Some(handle);"),
             "a listener that ignores abort must stay owned, never detached"
+        );
+    }
+
+    #[test]
+    fn raft_peer_interceptor_allows_only_configured_ips() {
+        use tonic::service::Interceptor;
+        use tonic::transport::server::TcpConnectInfo;
+
+        let mut interceptor = raft_peer_interceptor(Some(vec![
+            "10.0.0.1".parse().unwrap(),
+            "10.0.0.2".parse().unwrap(),
+        ]));
+        let mut allowed = tonic::Request::new(());
+        allowed.extensions_mut().insert(TcpConnectInfo {
+            local_addr: None,
+            remote_addr: Some("10.0.0.2:7848".parse().unwrap()),
+        });
+        assert!(interceptor.call(allowed).is_ok());
+
+        let mut denied = tonic::Request::new(());
+        denied.extensions_mut().insert(TcpConnectInfo {
+            local_addr: None,
+            remote_addr: Some("10.0.0.9:7848".parse().unwrap()),
+        });
+        assert_eq!(
+            interceptor.call(denied).unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let missing = tonic::Request::new(());
+        assert_eq!(
+            interceptor.call(missing).unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let mut open = raft_peer_interceptor(None);
+        assert!(open.call(tonic::Request::new(())).is_ok());
+    }
+
+    #[test]
+    fn raft_management_token_interceptor_requires_bearer_token() {
+        use tonic::service::Interceptor;
+
+        let mut interceptor = raft_management_token_interceptor("s3cret".to_string());
+        let mut ok = tonic::Request::new(());
+        ok.metadata_mut()
+            .insert("authorization", "Bearer s3cret".parse().unwrap());
+        assert!(interceptor.call(ok).is_ok());
+
+        let mut raw = tonic::Request::new(());
+        raw.metadata_mut()
+            .insert("authorization", "s3cret".parse().unwrap());
+        assert!(interceptor.call(raw).is_ok());
+
+        let mut wrong = tonic::Request::new(());
+        wrong
+            .metadata_mut()
+            .insert("authorization", "bad".parse().unwrap());
+        assert_eq!(
+            interceptor.call(wrong).unwrap_err().code(),
+            tonic::Code::Unauthenticated
+        );
+
+        assert_eq!(
+            interceptor
+                .call(tonic::Request::new(()))
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
         );
     }
 }

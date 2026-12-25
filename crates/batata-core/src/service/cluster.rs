@@ -312,12 +312,13 @@ impl ServerMemberManager {
 
             // Start distro protocol if enabled
             if self.manager_config.distro_enabled {
-                let dp_guard = self.distro_protocol.read().await;
-                if let Some(ref distro) = *dp_guard {
+                // Clone the handle and release the guard before starting the
+                // protocol so startup never holds the lock across `.await`.
+                let existing = self.distro_protocol.read().await.clone();
+                if let Some(distro) = existing {
                     // Use externally set distro protocol (shared with gRPC handlers)
                     distro.start().await;
                 } else {
-                    drop(dp_guard);
                     // Create a new distro protocol if none was set externally
                     let distro = Arc::new(DistroProtocol::new(
                         self.local_address.clone(),

@@ -61,14 +61,14 @@ pagination queries.
 
 | ID | Scenario | Workload & assertions |
 |---|---|---|
-| C1 | Static bulk creation (**done at S1**) | 50 namespaces × 10 groups × dataIds up to tier count; payload 1 KB / 10 KB / 100 KB mix; metadata, tags, encrypt flag. Assert 3-node MD5 equality, DB row count, no publish error. S1 runs 1,000 configs (1 KB / 10 KB / 64 KB) on both Java/Go × upstream/batata: 3-node equality, 0 error (`docs/perf/50k-static-scale-plan.md` §16). |
-| C2 | Subscription scale (**done at S1, 100 listeners**) | 10K–50K gRPC long-poll subscriptions (multiple dataIds per client) + HTTP listener subset. Assert stable connections, no premature 30s long-poll timeout/MD5 mismatch, no thread/fd exhaustion. S1 baseline: 100 gRPC listeners, 0 error; higher tiers remain open. |
-| C3 | Hot-key publish fanout (**done at S1, 9 listeners**) | Repeated publish on keys watched by thousands of clients. Measure push latency P50/P95/P99, delivery completeness, monotonic config version and MD5, no out-of-order notification. S1: 5 versions × 9 listeners, 0 missing on all 4 combinations. |
-| C4 | CAS concurrency (**done at S1, 10 racers × 5 rounds**) | N clients race on the same dataId with `casMd5`; inject stale CAS. Assert exactly one winner per round, complete history chain, identical final content on all nodes. S1: 5 rounds, 1 winner / 0 stale winners per round on all 4 combinations. |
+| C1 | Static bulk creation (**done at S1 + S2**) | 50 namespaces × 10 groups × dataIds up to tier count; payload 1 KB / 10 KB / 100 KB mix; metadata, tags, encrypt flag. Assert 3-node MD5 equality, DB row count, no publish error. S1: 1,000 configs, 0 error; S2: 20,000 configs (10 namespaces × 10 groups, 1/10/64 KB), 20,000×3 equal, 0 error on all 4 combinations (`docs/perf/50k-static-scale-plan.md` §§16–17). |
+| C2 | Subscription scale (**done at S1: 100, S2: 2,000 listeners**) | 10K–50K gRPC long-poll subscriptions (multiple dataIds per client) + HTTP listener subset. Assert stable connections, no premature 30s long-poll timeout/MD5 mismatch, no thread/fd exhaustion. S2: 2,000 gRPC listeners (200/worker), 0 error; S3/S4 tiers remain open. |
+| C3 | Hot-key publish fanout (**done at S1 + S2, 9 listeners**) | Repeated publish on keys watched by thousands of clients. Measure push latency P50/P95/P99, delivery completeness, monotonic config version and MD5, no out-of-order notification. S2: 5 versions × 9 listeners, 0 missing on all 4 combinations. |
+| C4 | CAS concurrency (**done at S1 + S2, 10 racers × 5 rounds**) | N clients race on the same dataId with `casMd5`; inject stale CAS. Assert exactly one winner per round, complete history chain, identical final content on all nodes. S2: 5 rounds, 1 winner / 0 stale winners per round on all 4 combinations. |
 | C5 | Beta / gray / tags | Publish beta with expression/IP tags, stop beta, tag-index query, gray rollback. Assert only targeted clients receive beta and rollback restores stable MD5. |
 | C6 | History & pagination | History list/page over thousands of versions; config list with fuzzy dataId/group/tag filters and large pages. Assert `totalCount`/`pagesAvailable` parity and DTO wire fields (known A/B diffs such as `beta` vs `isBeta` logged, not treated as scale blocker). |
 | C7 | Multi-tenant isolation | Namespace/group permission boundaries, token rotation, cross-tenant read/write denial. Assert zero leakage. |
-| C8 | Persistence & recovery (**done at S1**) | Graceful/kill restart of one node, Raft leader transfer, DB reconnect. Assert 100% config durability, listener re-establishment, no duplicate/lost history entry. S1: `podman restart` of node 2, 1000/1000 configs durable on all 3 nodes and 9/9 listeners re-established on all 4 combinations. |
+| C8 | Persistence & recovery (**done at S1 + S2**) | Graceful/kill restart of one node, Raft leader transfer, DB reconnect. Assert 100% config durability, listener re-establishment, no duplicate/lost history entry. S1: `podman restart` of node 2, 1000/1000 configs durable; S2: 20,000/20,000 durable on all 3 nodes and 9/9 listeners re-established on all 4 combinations. |
 | C9 | Import / export & delete | Batch publish/delete at tier scale, empty-service/config cleanup. Assert zero residue and unchanged unrelated keys. |
 
 Config KPIs: publish error rate = 0, lost/stale watch notification = 0, CAS
@@ -121,7 +121,10 @@ Extend `tools/scale50k/` rather than creating an unrelated framework:
 1. **Pre-work**: implement Phase-0 naming cap fix (only needed for N2); extend
    manifest + CLI + controller; validate on S1 smoke against both targets.
 2. **Baseline S2/S3**: run static config and static service A/B; calibrate
-   latency budgets and document any upstream-only constraint.
+   latency budgets and document any upstream-only constraint. **S2 done**
+   (20K configs / 2K listeners / 200 services / 20K instances / 1% churn,
+   Java 3.3.1 + Go v2.3.6 × upstream/batata, 0 divergence:
+   `docs/perf/50k-static-scale-plan.md` §17); S3 remains open.
 3. **Dynamic & fault matrix**: C3/C4/C8 and N3/N5/N6 on S2/S3; every fault is
    injected from the external controller against real worker containers.
 4. **S4 stress** (optional, time/resource permitting): 500K config / 200K

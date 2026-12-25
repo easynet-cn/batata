@@ -51,6 +51,27 @@ fn form_config(max_payload_size: usize) -> web::FormConfig {
     web::FormConfig::default().limit(max_payload_size)
 }
 
+/// Shared defensive response headers applied to every HTTP listener.
+fn security_headers() -> DefaultHeaders {
+    DefaultHeaders::new()
+        .add(("X-Content-Type-Options", "nosniff"))
+        .add(("X-Frame-Options", "DENY"))
+        .add(("X-XSS-Protection", "1; mode=block"))
+        .add(("Cache-Control", "no-store"))
+        .add(("Referrer-Policy", "strict-origin-when-cross-origin"))
+        .add((
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        ))
+        .add(("X-Download-Options", "noopen"))
+        .add(("X-Permitted-Cross-Domain-Policies", "none"))
+}
+
+/// MCP Registry exposes read-only OpenAPI endpoints (`/v0/servers`), so a small
+/// explicit payload bound is sufficient and prevents unbounded request bodies.
+const MCP_REGISTRY_MAX_PAYLOAD: usize = 1024 * 1024;
+const MCP_REGISTRY_MAX_JSON: usize = 256 * 1024;
+
 /// Creates and binds the console HTTP server.
 ///
 /// The console server provides administrative endpoints for managing
@@ -70,6 +91,7 @@ pub fn console_server(
     let max_json_size = app_state.configuration.max_json_size();
     let compression_enabled = app_state.configuration.http_compression_enabled();
     let access_log_enabled = app_state.configuration.http_access_log_enabled();
+    let client_request_timeout_secs = app_state.configuration.http_client_request_timeout_secs();
     // Packaged UI (batata-ui build) is served from this directory when enabled.
     let ui_dir = if app_state.configuration.console_ui_enabled() {
         app_state.configuration.console_ui_dir()
@@ -85,21 +107,10 @@ pub fn console_server(
         let mut app = App::new()
             // HTTP metrics (outermost: captures total request time including all middleware)
             .wrap(crate::middleware::http_metrics::HttpMetrics)
-            .wrap(crate::middleware::http_tracing::access_log_layer(access_log_enabled))
-            .wrap(
-                DefaultHeaders::new()
-                    .add(("X-Content-Type-Options", "nosniff"))
-                    .add(("X-Frame-Options", "DENY"))
-                    .add(("X-XSS-Protection", "1; mode=block"))
-                    .add(("Cache-Control", "no-store"))
-                    .add(("Referrer-Policy", "strict-origin-when-cross-origin"))
-                    .add((
-                        "Content-Security-Policy",
-                        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
-                    ))
-                    .add(("X-Download-Options", "noopen"))
-                    .add(("X-Permitted-Cross-Domain-Policies", "none")),
-            )
+            .wrap(crate::middleware::http_tracing::access_log_layer(
+                access_log_enabled,
+            ))
+            .wrap(security_headers())
             // HTTP response compression (gzip, brotli, zstd)
             .wrap(Condition::new(compression_enabled, Compress::default()))
             .wrap(RateLimiter::new(rate_limit_config.clone()))
@@ -229,6 +240,7 @@ pub fn console_server(
     })
     .workers(workers)
     .keep_alive(std::time::Duration::from_secs(keep_alive_secs))
+    .client_request_timeout(std::time::Duration::from_secs(client_request_timeout_secs))
     .bind((address, port))?
     .run())
 }
@@ -258,21 +270,10 @@ pub fn plugin_http_server(
 
     Ok(HttpServer::new(move || {
         App::new()
-            .wrap(crate::middleware::http_tracing::access_log_layer(access_log_enabled))
-            .wrap(
-                DefaultHeaders::new()
-                    .add(("X-Content-Type-Options", "nosniff"))
-                    .add(("X-Frame-Options", "DENY"))
-                    .add(("X-XSS-Protection", "1; mode=block"))
-                    .add(("Cache-Control", "no-store"))
-                    .add(("Referrer-Policy", "strict-origin-when-cross-origin"))
-                    .add((
-                        "Content-Security-Policy",
-                        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
-                    ))
-                    .add(("X-Download-Options", "noopen"))
-                    .add(("X-Permitted-Cross-Domain-Policies", "none")),
-            )
+            .wrap(crate::middleware::http_tracing::access_log_layer(
+                access_log_enabled,
+            ))
+            .wrap(security_headers())
             // HTTP response compression (gzip, brotli, zstd)
             .wrap(Condition::new(compression_enabled, Compress::default()))
             .wrap(RateLimiter::new(rate_limit_config.clone()))
@@ -326,9 +327,14 @@ pub fn mcp_registry_server(
             .wrap(crate::middleware::http_tracing::access_log_layer(
                 access_log_enabled,
             ))
+            .wrap(security_headers())
+            .app_data(web::PayloadConfig::new(MCP_REGISTRY_MAX_PAYLOAD))
+            .app_data(form_config(MCP_REGISTRY_MAX_PAYLOAD))
+            .app_data(web::JsonConfig::default().limit(MCP_REGISTRY_MAX_JSON))
             .app_data(registry_app_data(mcp_registry.clone()))
             .configure(configure_mcp_registry)
     })
+    .client_request_timeout(std::time::Duration::from_secs(60))
     .bind((address, port))?
     .run())
 }
@@ -587,6 +593,7 @@ pub fn main_server(
     let max_json_size = app_state.configuration.max_json_size();
     let compression_enabled = app_state.configuration.http_compression_enabled();
     let access_log_enabled = app_state.configuration.http_access_log_enabled();
+    let client_request_timeout_secs = app_state.configuration.http_client_request_timeout_secs();
     let control_plugin = app_state.control_plugin.clone();
 
     // Initialize Prometheus metrics recorder (metrics crate integration)
@@ -598,21 +605,10 @@ pub fn main_server(
         let mut app = App::new()
             // HTTP metrics (outermost: captures total request time including all middleware)
             .wrap(crate::middleware::http_metrics::HttpMetrics)
-            .wrap(crate::middleware::http_tracing::access_log_layer(access_log_enabled))
-            .wrap(
-                DefaultHeaders::new()
-                    .add(("X-Content-Type-Options", "nosniff"))
-                    .add(("X-Frame-Options", "DENY"))
-                    .add(("X-XSS-Protection", "1; mode=block"))
-                    .add(("Cache-Control", "no-store"))
-                    .add(("Referrer-Policy", "strict-origin-when-cross-origin"))
-                    .add((
-                        "Content-Security-Policy",
-                        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
-                    ))
-                    .add(("X-Download-Options", "noopen"))
-                    .add(("X-Permitted-Cross-Domain-Policies", "none")),
-            )
+            .wrap(crate::middleware::http_tracing::access_log_layer(
+                access_log_enabled,
+            ))
+            .wrap(security_headers())
             // HTTP response compression (gzip, brotli, zstd)
             .wrap(Condition::new(compression_enabled, Compress::default()))
             .wrap(TrafficReviseFilter::new(server_status.clone()))
@@ -754,6 +750,7 @@ pub fn main_server(
     })
     .workers(workers)
     .keep_alive(std::time::Duration::from_secs(keep_alive_secs))
+    .client_request_timeout(std::time::Duration::from_secs(client_request_timeout_secs))
     .bind((address, port))?
     .run())
 }
@@ -818,27 +815,30 @@ pub async fn serve_ui(req: HttpRequest, ui: web::Data<UiState>) -> HttpResponse 
     if console_gateway::is_gateway_path(path) {
         return HttpResponse::NotFound().finish();
     }
-    let base = Path::new(&ui.dir);
-    // Resolve the requested file; guard against path traversal.
-    let requested = if path.is_empty() {
-        None
-    } else {
-        let candidate = base.join(path);
-        if candidate.starts_with(base) && candidate.is_file() {
-            Some(candidate)
-        } else {
+    let base_dir = ui.dir.clone();
+    let requested_path = path.to_string();
+    // Actix workers are single-threaded runtimes: offload metadata + open
+    // so a slow disk never stalls other requests on the same worker.
+    let opened = batata_common::blocking::run_blocking(move || {
+        let base = Path::new(&base_dir);
+        // Resolve the requested file; guard against path traversal.
+        let requested = if requested_path.is_empty() {
             None
-        }
-    };
+        } else {
+            let candidate = base.join(&requested_path);
+            (candidate.starts_with(base) && candidate.is_file()).then_some(candidate)
+        };
+        let file = match requested {
+            Some(f) => f,
+            None => base.join("index.html"),
+        };
+        actix_files::NamedFile::open(&file).ok()
+    })
+    .await;
 
-    let file = match requested {
-        Some(f) => f,
-        None => base.join("index.html"),
-    };
-
-    match actix_files::NamedFile::open(&file) {
-        Ok(nf) => nf.into_response(&req),
-        Err(_) => HttpResponse::NotFound().body("Not Found"),
+    match opened {
+        Some(nf) => nf.into_response(&req),
+        None => HttpResponse::NotFound().body("Not Found"),
     }
 }
 

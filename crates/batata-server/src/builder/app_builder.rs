@@ -701,9 +701,11 @@ impl AppBuilder {
         // Wire naming apply hook for Raft
         if let (Some(raft), Some(ns)) = (&persistence_ctx.raft_node, &self.naming_service_concrete)
         {
-            let hook = std::sync::Arc::new(
-                batata_naming::handler::raft_hook::NamingApplyHookImpl::new(ns.clone()),
-            );
+            let mut hook = batata_naming::handler::raft_hook::NamingApplyHookImpl::new(ns.clone());
+            if let Some(hc_manager) = &self.health_check_manager {
+                hook = hook.with_active_check_notify(hc_manager.active_check_notifier());
+            }
+            let hook = std::sync::Arc::new(hook);
             raft.register_naming_hook(hook).await;
             match raft.replay_persistent_instances().await {
                 Ok(n) => info!(
@@ -1450,6 +1452,7 @@ fn start_warmup_poller(
 
     tasks.spawn("warmup-status-poller", async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             interval.tick().await;

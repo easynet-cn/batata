@@ -160,6 +160,10 @@ pub struct InstanceCheckConfig {
     // Active check params
     /// The `http_url` value.
     pub http_url: Option<String>,
+    /// Skip TLS certificate verification for HTTPS checks (Consul `TLSSkipVerify`,
+    /// default false to match upstream Consul).
+    #[serde(default)]
+    pub tls_skip_verify: bool,
     /// The `tcp_addr` value.
     pub tcp_addr: Option<String>,
     /// The `grpc_addr` value.
@@ -1408,6 +1412,7 @@ mod tests {
             port: 8080,
             cluster_name: "DEFAULT".to_string(),
             http_url: None,
+            tls_skip_verify: false,
             tcp_addr: None,
             grpc_addr: None,
             db_url: None,
@@ -1649,6 +1654,7 @@ mod tests {
             port: 8080,
             cluster_name: "DEFAULT".to_string(),
             http_url: None,
+            tls_skip_verify: false,
             tcp_addr: None,
             grpc_addr: None,
             db_url: None,

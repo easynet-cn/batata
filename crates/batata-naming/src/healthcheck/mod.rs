@@ -196,6 +196,12 @@ impl HealthCheckManager {
             .set_distro_protocol(distro_protocol);
     }
 
+    /// Shared wake-up handle for the Raft apply hook to signal new persistent
+    /// registrations without waiting for the periodic reconcile tick.
+    pub fn active_check_notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.active_scheduler.notifier()
+    }
+
     /// Start the production active-health-check reconciler.
     pub async fn start_active_check_scheduler(&self) {
         self.active_scheduler.start().await;

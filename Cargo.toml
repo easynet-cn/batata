@@ -205,7 +205,8 @@ codegen-units = 1
 lto = "fat"
 # Optimization level 3 for maximum performance
 opt-level = 3
-# Use abort on panic for smaller binary and slightly better performance
-panic = "abort"
+# Unwind on panic so Actix/tonic isolate a single request panic into a 5xx
+# instead of crashing the whole cluster node (panic = "abort" is not used).
+panic = "unwind"
 # Strip debug info from release binary
 strip = true

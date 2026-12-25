@@ -170,8 +170,9 @@ impl MemberChangeEventPublisher {
             );
         }
 
-        // Notify listeners
-        let listeners = self.listeners.read().await;
+        // Snapshot listener arcs and release the read guard before awaiting
+        // user callbacks so registration is never blocked by a slow listener.
+        let listeners: Vec<Arc<dyn MemberChangeListener>> = self.listeners.read().await.clone();
         for listener in listeners.iter() {
             listener.on_member_change(&event).await;
         }

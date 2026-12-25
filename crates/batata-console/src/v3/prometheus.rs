@@ -45,7 +45,7 @@ async fn prometheus_query(
     );
 
     // `cluster_manager` is `None` in a separated console; degrade instead of
-    // panicking (release uses `panic = "abort"`).
+    // panicking (release uses `panic = "unwind"`).
     let (cluster_size, is_healthy) = cluster_snapshot(data.try_cluster_manager());
     let full_metrics = METRICS.to_prometheus_format(cluster_size, is_healthy);
 

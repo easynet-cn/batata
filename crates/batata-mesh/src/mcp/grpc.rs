@@ -255,6 +255,8 @@ pub async fn start_istio_mcp_grpc_server_on_listener(
     );
     let ads_service = super::ads::BatataIstioMcpAdsService::new(service).into_server();
     Server::builder()
+        .concurrency_limit_per_connection(128)
+        .max_concurrent_streams(128)
         .add_service(mcp_service)
         .add_service(ads_service)
         .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {

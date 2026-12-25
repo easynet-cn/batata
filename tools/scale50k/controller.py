@@ -22,6 +22,7 @@ import urllib.request
 
 NODES = [8848, 8858, 8868]
 WORKERS = 10
+VERIFY_CONCURRENCY = 16
 DATA_DIR = "/tmp/scale50k/data"
 REPORT_DIR = "/tmp/scale50k/reports"
 CLI = "nacos-scale-cli"
@@ -83,10 +84,17 @@ def load_records(path, limit=0, offset=0):
     return recs
 
 
+_SYNCED_MANIFESTS = {}
+
+
 def sync_manifest_to_workers(path):
     """Copy manifest into the shared podman volume (macOS podman VM has its own /tmp)."""
+    stamp = (os.path.getsize(path), os.path.getmtime(path))
+    if _SYNCED_MANIFESTS.get(path) == stamp:
+        return
     dst = f"scale-worker-01:/data/{os.path.basename(path)}"
     subprocess.run(["podman", "cp", path, dst], check=True, capture_output=True, text=True)
+    _SYNCED_MANIFESTS[path] = stamp
 
 
 def active_manifest(args):
@@ -196,7 +204,7 @@ def cmd_configure_clusters(args, token):
         with urllib.request.urlopen(req, timeout=10) as r:
             return r.status
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=VERIFY_CONCURRENCY) as ex:
         statuses = list(ex.map(one, services))
     assert all(s == 200 for s in statuses)
     print(f"configured {len(services)} cluster checkers OK")
@@ -241,6 +249,20 @@ def cmd_ramp(args, token):
     return s
 
 
+def admin_instance_list(port, svc, token):
+    """Return hosts for one service, treating a not-yet-synced 404 as empty."""
+    try:
+        hosts = admin_get(port, "/v3/admin/ns/instance/list", token,
+                          {"serviceName": svc, "namespaceId": "public", "groupName": "DEFAULT_GROUP"},
+                          timeout=30)
+    except RuntimeError as e:
+        if "HTTP 404" in str(e) and ("is not found" in str(e) or "not found" in str(e)):
+            return []
+        raise
+    assert isinstance(hosts, list), f"unexpected list response: {str(hosts)[:200]}"
+    return hosts
+
+
 def verify_once(token, services, expected_total, expected_persistent_healthy):
     """Query all 3 nodes and return per-node instance counts and health."""
     per_node = {}
@@ -248,13 +270,10 @@ def verify_once(token, services, expected_total, expected_persistent_healthy):
         total, healthy, unhealthy = 0, 0, 0
 
         def one(svc):
-            return admin_get(port, "/v3/admin/ns/instance/list", token,
-                             {"serviceName": svc, "namespaceId": "public", "groupName": "DEFAULT_GROUP"},
-                             timeout=30)
+            return admin_instance_list(port, svc, token)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=VERIFY_CONCURRENCY) as ex:
             for hosts in ex.map(one, services):
-                assert isinstance(hosts, list), f"unexpected list response: {str(hosts)[:200]}"
                 for h in hosts:
                     total += 1
                     if h.get("healthy"):
@@ -317,9 +336,7 @@ def cmd_fault(args, token):
                 continue
             bad = 0
             for svc in services:
-                hosts = admin_get(port, "/v3/admin/ns/instance/list", token,
-                                  {"serviceName": svc, "namespaceId": "public", "groupName": "DEFAULT_GROUP"},
-                                  timeout=30)
+                hosts = admin_instance_list(port, svc, token)
                 for h in hosts:
                     if h["ip"].endswith(f".{11 + args.worker}") and int(h["port"]) in ports and not h["healthy"]:
                         bad += 1
@@ -339,9 +356,7 @@ def cmd_fault(args, token):
                 continue
             good = 0
             for svc in services:
-                hosts = admin_get(port, "/v3/admin/ns/instance/list", token,
-                                  {"serviceName": svc, "namespaceId": "public", "groupName": "DEFAULT_GROUP"},
-                                  timeout=30)
+                hosts = admin_instance_list(port, svc, token)
                 for h in hosts:
                     if h["ip"].endswith(f".{11 + args.worker}") and int(h["port"]) in ports and h["healthy"]:
                         good += 1
@@ -361,13 +376,10 @@ def node_instance_set(port, services, token):
     out = set()
 
     def one(svc):
-        return admin_get(port, "/v3/admin/ns/instance/list", token,
-                         {"serviceName": svc, "namespaceId": "public", "groupName": "DEFAULT_GROUP"},
-                         timeout=30)
+        return admin_instance_list(port, svc, token)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=VERIFY_CONCURRENCY) as ex:
         for svc, hosts in zip(services, ex.map(one, services)):
-            assert isinstance(hosts, list), f"unexpected list response: {str(hosts)[:200]}"
             for h in hosts:
                 out.add((svc, h["ip"], int(h["port"])))
     return out
@@ -541,7 +553,7 @@ def cmd_churn(args, token):
     expected = {(r["service"], r["ip"], int(r["port"])) for r in recs}
     out = {"client": args.client, "levels": []}
 
-    for level_idx, pct in enumerate((1, 5, 10)):
+    for level_idx, pct in enumerate(args.churn_levels):
         events = generate_churn_events(recs, pct)
         paths = {w: os.path.join(DATA_DIR, f"churn-{pct}-w{w}.jsonl") for w in range(WORKERS)}
         handles = {w: open(paths[w], "w") for w in range(WORKERS)}
@@ -644,7 +656,7 @@ def config_verify_all(token, recs, timeout=60, sample=0):
             def one(rec, p=port):
                 return config_content(p, rec, token)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=VERIFY_CONCURRENCY) as ex:
                 got = list(ex.map(one, recs))
             res["per_node"][str(port)] = sum(1 for v in got if v is not None)
             for rec, v in zip(recs, got):
@@ -692,7 +704,7 @@ def config_listen_all(args, keys_by_worker, hold_ms):
 
 def cmd_c2_subscribe(args, token):
     recs = load_active_records(args)
-    keys = {w: config_keys_for_worker(recs, w) for w in range(WORKERS)}
+    keys = {w: config_keys_for_worker(recs, w, cap=args.listen_keys) for w in range(WORKERS)}
     assert all(len(v) > 0 for v in keys.values()), "no public-namespace keys in manifest"
     results = config_listen_all(args, keys, args.listen_ms)
     out = {
@@ -907,11 +919,16 @@ def main():
     ap.add_argument("--concurrency", type=int, default=64)
     ap.add_argument("phase", choices=["preflight", "configure-clusters", "ramp", "verify", "fault",
                                       "churn", "teardown", "all", "c1-bulk", "c2-subscribe",
-                                      "c3-fanout", "c4-cas", "c8-restart", "config-teardown", "config-all"])
+                                      "c3-fanout", "c4-cas", "c8-restart", "config-teardown", "config-all",
+                                      "s2-service"])
     ap.add_argument("--worker", type=int, default=0)
     ap.add_argument("--ports", default="20000-20004")
     ap.add_argument("--wait", type=int, default=90)
     ap.add_argument("--listen-ms", type=int, default=10000)
+    ap.add_argument("--listen-keys", type=int, default=10,
+                    help="config listener keys per worker (S1=10, S2=200)")
+    ap.add_argument("--verify-concurrency", type=int, default=16)
+    ap.add_argument("--churn-levels", type=int, nargs="+", default=[1, 5, 10])
     ap.add_argument("--updates", type=int, default=5)
     ap.add_argument("--interval-ms", type=int, default=1200)
     ap.add_argument("--cas-rounds", type=int, default=5)
@@ -921,6 +938,8 @@ def main():
                     help="worker SDK client family (go=v2.3.6, java=3.3.1)")
     args = ap.parse_args()
 
+    global VERIFY_CONCURRENCY
+    VERIFY_CONCURRENCY = args.verify_concurrency
     os.makedirs(REPORT_DIR, exist_ok=True)
     token = cmd_preflight(args)
     phase = args.phase
@@ -932,6 +951,15 @@ def main():
         cmd_configure_clusters(args, token)
         cmd_verify(args, token)
         cmd_fault(args, token)
+        cmd_teardown(args, token)
+    elif phase == "s2-service":
+        # S2 service baseline: static ramp, checker config, convergence, active
+        # fault propagation/recovery, 1%/min churn + reconnect, clean teardown.
+        cmd_ramp(args, token)
+        cmd_configure_clusters(args, token)
+        cmd_verify(args, token)
+        cmd_fault(args, token)
+        cmd_churn(args, token)
         cmd_teardown(args, token)
     elif phase == "config-all":
         cmd_c1_bulk(args, token)

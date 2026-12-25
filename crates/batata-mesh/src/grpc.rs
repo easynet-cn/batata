@@ -1269,6 +1269,8 @@ pub async fn start_xds_grpc_server(
     info!(addr = %addr, "Starting Envoy ADS gRPC server");
 
     Server::builder()
+        .concurrency_limit_per_connection(128)
+        .max_concurrent_streams(128)
         .add_service(crate::ads::BatataAdsService::new(xds_server).into_server())
         .serve_with_shutdown(addr, async {
             let _ = shutdown_rx.await;
@@ -1297,6 +1299,8 @@ pub async fn start_xds_grpc_server_on_listener(
     info!(addr = %addr, "Starting Envoy ADS gRPC server");
 
     Server::builder()
+        .concurrency_limit_per_connection(128)
+        .max_concurrent_streams(128)
         .add_service(crate::ads::BatataAdsService::new(xds_server).into_server())
         .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
             let _ = shutdown_rx.await;

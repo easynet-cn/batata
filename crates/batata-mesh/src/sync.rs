@@ -273,6 +273,7 @@ impl NacosSyncBridge {
         tokio::spawn(async move {
             let mut sync_interval =
                 tokio::time::interval(Duration::from_millis(config.sync_interval_ms));
+            sync_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let debouncer = Debouncer::new(
                 Duration::from_millis(100), // quiet period
                 Duration::from_secs(5),     // max wait

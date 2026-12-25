@@ -295,6 +295,7 @@ impl AuthProvider {
             let refresh_interval = self.token_refresh_interval_secs;
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(refresh_interval));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     interval.tick().await;
                     if !oidc.login(&[]).await {
@@ -319,6 +320,7 @@ impl AuthProvider {
 
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(refresh_interval));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
 

@@ -35,9 +35,20 @@ async fn list_locks(
         return Result::<Vec<serde_json::Value>>::http_success(empty);
     };
 
-    let ns = query.namespace_id.as_deref().unwrap_or("");
-    match raft.list_locks(ns) {
-        Ok(locks) => Result::<Vec<serde_json::Value>>::http_success(locks),
+    let ns = query.namespace_id.as_deref().unwrap_or("").to_string();
+    let raft = raft.clone();
+    let scan = tokio::task::spawn_blocking(move || raft.list_locks(&ns)).await;
+    match scan {
+        Ok(Ok(locks)) => Result::<Vec<serde_json::Value>>::http_success(locks),
+        Ok(Err(e)) => {
+            let empty: Vec<serde_json::Value> = vec![];
+            Result::<Vec<serde_json::Value>>::http_response(
+                500,
+                error::SERVER_ERROR.code,
+                format!("Failed to list locks: {}", e),
+                empty,
+            )
+        }
         Err(e) => {
             let empty: Vec<serde_json::Value> = vec![];
             Result::<Vec<serde_json::Value>>::http_response(

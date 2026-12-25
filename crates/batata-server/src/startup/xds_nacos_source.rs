@@ -131,6 +131,7 @@ pub(crate) fn spawn_nacos_source(
     let handle = tokio::spawn(async move {
         let mut source = NacosXdsSource::new(provider, event_tx);
         let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
