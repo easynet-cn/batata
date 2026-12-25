@@ -5,7 +5,7 @@
 #   podman-compose -f tools/scale50k/podman-compose.scale.yml down -v
 
 x-batata: &batata
-  image: localhost/batata-scale:17b0b003-fix3
+  image: localhost/batata-scale:config-sync-fix
   environment:
     BATATA_SERVER_IP: ${BATATA_SERVER_IP:-batata-node1}
     BATATA_LOG_LEVEL: warn
@@ -98,6 +98,7 @@ services:
       NACOS_USERNAME: nacos
       NACOS_PASSWORD: nacos
       NACOS_NAMESPACE: public
+      NACOS_LOG_LEVEL: info
       SCALE_STATE_DIR: /tmp/scale-state
       # Local podman bridge cold gRPC ServerCheck takes ~4s; default SDK initial
       # timeout (3s) aborts startup before the first connection completes.

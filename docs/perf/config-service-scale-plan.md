@@ -61,14 +61,14 @@ pagination queries.
 
 | ID | Scenario | Workload & assertions |
 |---|---|---|
-| C1 | Static bulk creation | 50 namespaces × 10 groups × dataIds up to tier count; payload 1 KB / 10 KB / 100 KB mix; metadata, tags, encrypt flag. Assert 3-node MD5 equality, DB row count, no publish error. |
-| C2 | Subscription scale | 10K–50K gRPC long-poll subscriptions (multiple dataIds per client) + HTTP listener subset. Assert stable connections, no premature 30s long-poll timeout/MD5 mismatch, no thread/fd exhaustion. |
-| C3 | Hot-key publish fanout | Repeated publish on keys watched by thousands of clients. Measure push latency P50/P95/P99, delivery completeness, monotonic config version and MD5, no out-of-order notification. |
-| C4 | CAS concurrency | N clients race on the same dataId with `casMd5`; inject stale CAS. Assert exactly one winner per round, complete history chain, identical final content on all nodes. |
+| C1 | Static bulk creation (**done at S1**) | 50 namespaces × 10 groups × dataIds up to tier count; payload 1 KB / 10 KB / 100 KB mix; metadata, tags, encrypt flag. Assert 3-node MD5 equality, DB row count, no publish error. S1 runs 1,000 configs (1 KB / 10 KB / 64 KB) on both Java/Go × upstream/batata: 3-node equality, 0 error (`docs/perf/50k-static-scale-plan.md` §16). |
+| C2 | Subscription scale (**done at S1, 100 listeners**) | 10K–50K gRPC long-poll subscriptions (multiple dataIds per client) + HTTP listener subset. Assert stable connections, no premature 30s long-poll timeout/MD5 mismatch, no thread/fd exhaustion. S1 baseline: 100 gRPC listeners, 0 error; higher tiers remain open. |
+| C3 | Hot-key publish fanout (**done at S1, 9 listeners**) | Repeated publish on keys watched by thousands of clients. Measure push latency P50/P95/P99, delivery completeness, monotonic config version and MD5, no out-of-order notification. S1: 5 versions × 9 listeners, 0 missing on all 4 combinations. |
+| C4 | CAS concurrency (**done at S1, 10 racers × 5 rounds**) | N clients race on the same dataId with `casMd5`; inject stale CAS. Assert exactly one winner per round, complete history chain, identical final content on all nodes. S1: 5 rounds, 1 winner / 0 stale winners per round on all 4 combinations. |
 | C5 | Beta / gray / tags | Publish beta with expression/IP tags, stop beta, tag-index query, gray rollback. Assert only targeted clients receive beta and rollback restores stable MD5. |
 | C6 | History & pagination | History list/page over thousands of versions; config list with fuzzy dataId/group/tag filters and large pages. Assert `totalCount`/`pagesAvailable` parity and DTO wire fields (known A/B diffs such as `beta` vs `isBeta` logged, not treated as scale blocker). |
 | C7 | Multi-tenant isolation | Namespace/group permission boundaries, token rotation, cross-tenant read/write denial. Assert zero leakage. |
-| C8 | Persistence & recovery | Graceful/kill restart of one node, Raft leader transfer, DB reconnect. Assert 100% config durability, listener re-establishment, no duplicate/lost history entry. |
+| C8 | Persistence & recovery (**done at S1**) | Graceful/kill restart of one node, Raft leader transfer, DB reconnect. Assert 100% config durability, listener re-establishment, no duplicate/lost history entry. S1: `podman restart` of node 2, 1000/1000 configs durable on all 3 nodes and 9/9 listeners re-established on all 4 combinations. |
 | C9 | Import / export & delete | Batch publish/delete at tier scale, empty-service/config cleanup. Assert zero residue and unchanged unrelated keys. |
 
 Config KPIs: publish error rate = 0, lost/stale watch notification = 0, CAS

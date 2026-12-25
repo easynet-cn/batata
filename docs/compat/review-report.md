@@ -4067,3 +4067,67 @@ stream both upstream 3.3.1 and batata converge to 50,000/50,000 with
 later align batata's `BATCH_DE_REGISTER_INSTANCE` to upstream's client-scoped
 batch-clear semantics is a separate compatibility decision; changing it would
 break callers that rely on selective batch deregistration.
+
+### 44.5 Config S1 finding: form extractor 32 KiB cap (2026-12-25)
+
+The shared Config harness (Java SDK 3.3.1 + Go SDK v2.3.6, `/v3/admin/cs/config`
+form publishes, 1,000 configs with 1 KB / 10 KB / 64 KB payloads) uncovered a
+real compatibility defect in batata: `create_config`
+(`crates/batata-config/src/api/v3/admin/config.rs:201`) uses `web::Form<ConfigForm>`,
+and actix-web's default `web::FormConfig` cap is **32 KiB**, so the 50 configs
+with 64 KiB content failed with `HTTP 413 URL-encoded payload is larger (74689
+bytes) than allowed (limit: 32768 bytes)`. Upstream Nacos 3.3.1 accepted all
+1,000 configs. Note that `web::PayloadConfig` was already set from
+`configuration.max_payload_size()` (default 10 MiB) on all three HTTP servers
+in `crates/batata-server/src/startup/http.rs`; only the separate `FormConfig`
+was left at its 32 KiB default.
+
+**Status: fixed in batata.** All three HTTP app builders in
+`crates/batata-server/src/startup/http.rs` now register
+`web::FormConfig::default().limit(max_payload_size)` via `form_config()`, matching
+`PayloadConfig`. Regression test
+`startup::http::tests::form_config_allows_upstream_64kib_config_publish` posts a
+64 KiB URL-encoded config form and asserts 200; reverting `form_config()` to
+`web::FormConfig::default()` reproduces 413 and fails the test.
+
+Harness alignment (no upstream constraint on batata itself): batata's auth
+middleware (`crates/batata-server-common/src/middleware/auth.rs`) extracts
+`accessToken` from the query string or `Authorization` header, not the form
+body, so both agents send the token as a query parameter on
+`/v3/admin/cs/config` (accepted by upstream as well).
+
+### 44.6 Config S1 Go-SDK finding: cluster-sync push tenant (2026-12-25)
+
+The Go client family (nacos-sdk-go v2.3.6) of Config S1 fanout (C3) passed on
+upstream Nacos 3.3.1 but lost 4 of 5 published versions on batata: only the
+version caught by the SDK's 5 s periodic full-sync arrived. Go SDK INFO logs
+showed `[server-push] config changed ... tenant=public` followed by
+`Fail to process server request`, because its local cache key for the public
+namespace uses an empty tenant (`dataId@@DEFAULT_GROUP@@`), while the local
+publish path already preserved each subscriber's original `client_tenant`
+(`config_change_push_payload`, upstream #16051).
+
+**Root cause:** `ConfigChangeClusterSyncHandler::notify_config_change`
+(`crates/batata-config/src/handler/config_handler.rs`) built one shared
+`ConfigChangeNotifyRequest::for_config(data_id, group, tenant)` using the
+normalized `tenant` (`"public"`) and sent it to all regular subscribers on
+follower nodes. That bypassed `config_change_push_payload` and broke Go SDK
+cache-key matching on cross-node notifications; Java SDK 3.3.1 (cache tenant
+`"public"`) was unaffected.
+
+**Status: fixed in batata.** Cluster-sync notification now groups local
+subscribers by their original `client_tenant` via
+`group_subscriber_ids_by_client_tenant` and sends a tenant-matched payload to
+each group, mirroring the local publish path. Regression test
+`test_cluster_sync_groups_subscribers_by_original_client_tenant` asserts the
+empty and explicit tenant groups and their payload tenants.
+
+Harness note (not a server divergence): `nacos-sdk-go` v2.3.6 seeds a
+re-registered `ListenConfig` cache md5 from its on-disk config cache and runs
+`executeConfigListen` on a 5 s timer. Re-running C8 with the same fixed payload
+is therefore a no-op change for the SDK (no `OnChange`), and baseline
+registration needs two timer ticks after a node restart. `controller.py` now
+allows 11 s for baseline registration and uses a unique C8 payload per run;
+with those harness corrections, C3 and C8 pass 9/9 on both upstream 3.3.1 and
+batata for both Java 3.3.1 and Go v2.3.6 (see
+`docs/perf/50k-static-scale-plan.md` §16).

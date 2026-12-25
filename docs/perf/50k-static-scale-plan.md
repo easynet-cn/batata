@@ -398,3 +398,35 @@ upstream shows lower SDK p99 at high churn (7 ms vs 41/59 ms), the same
 advisory latency-debt pattern seen in §14. Logs:
 `/tmp/scale50k/full50k-go-n3-upstream331.log`,
 `/tmp/scale50k/full50k-go-n3-batata.log`.
+
+## 16. Config S1 A/B (2026-12-25, Java 3.3.1 + Go v2.3.6)
+
+`controller.py --manifest /tmp/scale50k/data/config-manifest.jsonl config-all`
+adds Config phases C1 bulk (1,000 configs: 1 KB / 10 KB / 64 KB across 10
+namespaces × 10 groups), C2 subscriptions (100 listeners), C3 hot-key fanout
+(5 versions to 9 listening workers), C4 CAS (5 concurrent rounds, stale
+rejection), C8 node restart durability + listener re-establishment, and
+teardown. Two real batata defects were uncovered and fixed (see
+`docs/compat/review-report.md` §§44.5–44.6): actix `FormConfig` 32 KiB cap and
+cluster-sync subscriber tenant normalization.
+
+| Phase | Upstream Java | batata Java | Upstream Go | batata Go |
+|---|---|---|---|---|
+| C1 bulk + 3-node verify | 1000/0 err, p99 2333 ms, 1000×3 equal | 1000/0 err, p99 315 ms, 1000×3 equal | 1000/0 err, p99 333 ms, 1000×3 equal | 1000/0 err, p99 42 ms, 1000×3 equal |
+| C2 listeners | 100, 0 err, 100 events | 100, 0 err, 100 events | 100, 0 err, 100 events | 100, 0 err |
+| C3 fanout (5×9) | push p50 48 / p99 125 ms, 0 missing | push p50 25 / p99 35 ms, 0 missing | push p50 40 / p99 95 ms, 0 missing | push p50 16 / p99 55 ms, 0 missing |
+| C4 CAS ×5 | 1 winner / 0 stale per round | 1 winner / 0 stale per round | 1 winner / 0 stale per round | 1 winner / 0 stale per round |
+| C8 restart | 1000×3 durable, 9/9 listeners | 1000×3 durable, 9/9 listeners | 1000×3 durable, 9/9 listeners | 1000×3 durable, 9/9 listeners |
+| teardown | 1000 deleted, 0 residue | 1000 deleted, 0 residue | 1000 deleted, 0 residue | 1000 deleted, 0 residue |
+
+Harness notes: Go SDK v2.3.6 registers `ConfigBatchListenRequest` from a 5 s
+executor timer and persists config cache to disk, so C3/C8 allow two timer
+ticks (11 s) for baseline registration and use a unique C8 payload per run
+(a repeated fixed payload is correctly a no-op against the SDK's cached md5).
+Latency is advisory; correctness (0 publish error, 0 lost/stale push, CAS
+linearizability, post-restart durability, 0 residue) passes on both targets
+for both client families. Logs:
+`/tmp/scale50k/config-s1-java-upstream331-v5.log`,
+`/tmp/scale50k/config-s1-java-batata-v4.log`,
+`/tmp/scale50k/config-s1-go-upstream331-v4.log`,
+`/tmp/scale50k/config-s1-go-batata-v7.log`.

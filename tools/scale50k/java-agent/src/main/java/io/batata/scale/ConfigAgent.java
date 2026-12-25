@@ -131,21 +131,23 @@ public final class ConfigAgent {
         StringBuilder form = new StringBuilder();
         form.append("dataId=").append(enc(r.dataId))
             .append("&groupName=").append(enc(r.group))
-            .append("&namespaceId=").append(enc(r.namespace))
-            .append("&accessToken=").append(enc(token));
+            .append("&namespaceId=").append(enc(r.namespace));
         if (!del) {
             form.append("&content=").append(enc(r.content))
                 .append("&type=").append(enc(r.type == null ? "text" : r.type))
                 .append("&configTags=").append(enc(r.configTags == null ? "" : r.configTags));
         }
-        String url = baseUrl + "/v3/admin/cs/config";
+        // batata's auth middleware reads accessToken from the query string or
+        // Authorization header (not the form body); upstream accepts the query
+        // form as well, so use the shared query placement on both targets.
+        String url = baseUrl + "/v3/admin/cs/config?accessToken=" + enc(token);
         HttpRequest.Builder b;
         if ("POST".equals(method)) {
             b = HttpRequest.newBuilder(URI.create(url))
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .POST(HttpRequest.BodyPublishers.ofString(form.toString()));
         } else {
-            b = HttpRequest.newBuilder(URI.create(url + "?" + form))
+            b = HttpRequest.newBuilder(URI.create(url + "&" + form))
                 .DELETE();
         }
         HttpResponse<String> resp = HTTP.send(

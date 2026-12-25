@@ -47,6 +47,10 @@ type configStats struct {
 	Shard     int           `json:"shard"`
 	Ok        int64         `json:"persistent_ok"`
 	Err       int64         `json:"persistent_err"`
+	EphOk     int64         `json:"ephemeral_ok"`
+	EphErr    int64         `json:"ephemeral_err"`
+	EphBatch  int64         `json:"ephemeral_batches"`
+	ListenErr int64         `json:"err"`
 	Listeners int           `json:"listeners"`
 	Events    int           `json:"events"`
 	ElapsedMs int64         `json:"elapsed_ms"`
@@ -55,7 +59,7 @@ type configStats struct {
 	P99Ms     int64         `json:"p99_ms"`
 	Received  []configEvent `json:"received,omitempty"`
 	Versions  []configEvent `json:"versions,omitempty"`
-	Won       bool          `json:"won,omitempty"`
+	Won       bool          `json:"won"`
 	Errors    []string      `json:"errors"`
 }
 
@@ -125,7 +129,7 @@ func newConfigAgent(shard int) (*configAgent, error) {
 		CacheDir:            fmt.Sprintf("/tmp/scale-config-cache-%d", shard),
 		LogDir:              "/tmp/scale-config-log",
 		NotLoadCacheAtStart: true,
-		LogLevel:            "warn",
+		LogLevel:            "info",
 	}
 	client, err := clients.NewConfigClient(vo.NacosClientParam{
 		ClientConfig:  clientConfig,
@@ -144,14 +148,15 @@ func newConfigAgent(shard int) (*configAgent, error) {
 }
 
 func (a *configAgent) adminConfig(method string, form url.Values, token string) error {
-	form.Set("accessToken", token)
-	var target string
+	// batata's auth middleware reads accessToken from the query string or
+	// Authorization header (not the form body); upstream accepts the query form
+	// as well, so use the shared query placement on both targets.
+	target := a.baseURL + "/v3/admin/cs/config?accessToken=" + url.QueryEscape(token)
 	var body io.Reader
 	if method == http.MethodPost {
-		target = a.baseURL + "/v3/admin/cs/config"
 		body = strings.NewReader(form.Encode())
 	} else {
-		target = a.baseURL + "/v3/admin/cs/config?" + form.Encode()
+		target += "&" + form.Encode()
 	}
 	req, err := http.NewRequest(method, target, body)
 	if err != nil {
@@ -257,7 +262,7 @@ func (a *configAgent) doListen(keys []string, holdMs int) (configStats, error) {
 			},
 		})
 		if err != nil {
-			s.Err++
+			s.ListenErr++
 			appendErr(&s.Errors, &errMu, key+": "+err.Error())
 		}
 	}
@@ -274,6 +279,9 @@ func (a *configAgent) doListen(keys []string, holdMs int) (configStats, error) {
 }
 
 func (a *configAgent) doFanout(ns, group, dataId, payload string, updates, intervalMs int) (configStats, error) {
+	if ns == "" {
+		ns = a.ns
+	}
 	s := configStats{Shard: a.shard}
 	var errMu sync.Mutex
 	lat := &latency{}

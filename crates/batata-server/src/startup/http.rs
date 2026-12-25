@@ -44,6 +44,13 @@ use crate::{
 
 use batata_api::naming::NamingServiceProvider;
 
+/// Actix `web::Form` defaults to a 32 KiB limit, which rejects upstream's
+/// 64 KiB config form publishes with HTTP 413. Align form extractors with the
+/// configured HTTP payload limit on every server (same as `PayloadConfig`).
+fn form_config(max_payload_size: usize) -> web::FormConfig {
+    web::FormConfig::default().limit(max_payload_size)
+}
+
 /// Creates and binds the console HTTP server.
 ///
 /// The console server provides administrative endpoints for managing
@@ -98,6 +105,7 @@ pub fn console_server(
             .wrap(RateLimiter::new(rate_limit_config.clone()))
             .wrap(Authentication)
             .app_data(web::PayloadConfig::new(max_payload_size))
+            .app_data(form_config(max_payload_size))
             .app_data(web::JsonConfig::default().limit(max_json_size))
             .app_data(web::Data::from(app_state.clone()));
 
@@ -269,6 +277,7 @@ pub fn plugin_http_server(
             .wrap(Condition::new(compression_enabled, Compress::default()))
             .wrap(RateLimiter::new(rate_limit_config.clone()))
             .app_data(web::PayloadConfig::new(max_payload_size))
+            .app_data(form_config(max_payload_size))
             .app_data(web::JsonConfig::default().limit(max_json_size))
             .app_data(web::Data::from(app_state.clone()))
             .app_data(web::Data::new(naming_service.clone()))
@@ -615,6 +624,7 @@ pub fn main_server(
             .wrap(RateLimiter::new(rate_limit_config.clone()))
             .wrap(Authentication)
             .app_data(web::PayloadConfig::new(max_payload_size))
+            .app_data(form_config(max_payload_size))
             .app_data(web::JsonConfig::default().limit(max_json_size))
             .app_data(web::Data::from(app_state.clone()))
             .app_data(web::Data::new(naming_service.clone()));
@@ -837,4 +847,43 @@ pub async fn serve_ui(req: HttpRequest, ui: web::Data<UiState>) -> HttpResponse 
 pub struct UiState {
     /// `dir` field.
     pub dir: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{http::StatusCode, post, test};
+
+    #[post("/config")]
+    async fn submit(form: web::Form<std::collections::HashMap<String, String>>) -> HttpResponse {
+        let content = form.get("content").cloned().unwrap_or_default();
+        HttpResponse::Ok().body(content)
+    }
+
+    #[actix_web::test]
+    async fn form_config_allows_upstream_64kib_config_publish() {
+        let limit = 10 * 1024 * 1024;
+        let app = test::init_service(
+            App::new()
+                .app_data(web::PayloadConfig::new(limit))
+                .app_data(form_config(limit))
+                .service(submit),
+        )
+        .await;
+        let content = "x".repeat(64 * 1024);
+        let body = serde_urlencoded::to_string([
+            ("dataId", "scale-cfg.properties"),
+            ("content", content.as_str()),
+        ])
+        .unwrap();
+        let req = test::TestRequest::post()
+            .uri("/config")
+            .insert_header(("content-type", "application/x-www-form-urlencoded"))
+            .set_payload(body)
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let got = test::read_body(resp).await;
+        assert_eq!(got.len(), content.len());
+    }
 }

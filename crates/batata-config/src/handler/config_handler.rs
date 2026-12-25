@@ -74,6 +74,24 @@ fn config_change_push_payload(
         .build_server_push_payload()
 }
 
+/// Group subscriber connection IDs by the tenant value originally sent by the
+/// SDK. Public-namespace Go SDK clients use an empty tenant in their cache key,
+/// so a cluster-sync push carrying the normalized `public` tenant would not
+/// match their local cache entry.
+fn group_subscriber_ids_by_client_tenant(
+    subscribers: &[ConfigSubscriberInfo],
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for subscriber in subscribers {
+        grouped
+            .entry(subscriber.client_tenant.clone())
+            .or_default()
+            .push(subscriber.connection_id.clone());
+    }
+    grouped
+}
+
 /// Shared semaphore limiting concurrent config-push tasks across all handlers.
 static CONFIG_PUSH_SEMAPHORE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_CONFIG_PUSH_TASKS)));
@@ -1785,11 +1803,14 @@ impl ConfigChangeClusterSyncHandler {
             }
             // Batch push avoids N payload clones — last send moves instead of cloning
             self.connection_manager
-                .push_message_to_many(&fuzzy_watchers, payload.clone())
+                .push_message_to_many(&fuzzy_watchers, payload)
                 .await;
         }
 
-        // Notify regular subscribers via ConfigSubscriptionService
+        // Notify regular subscribers via ConfigSubscriptionService.
+        // Use each subscriber's original client_tenant so clients whose cache
+        // key uses an empty tenant for the public namespace (Go SDK v2) can
+        // match the pushed notification, mirroring the local publish path.
         let config_key = batata_common::ConfigSubscriptionKey::new(data_id, group, tenant);
         let subscribers = self
             .app_state
@@ -1806,13 +1827,15 @@ impl ConfigChangeClusterSyncHandler {
                 source_ip
             );
 
-            let connection_ids: Vec<String> = subscribers
-                .iter()
-                .map(|s| s.connection_id.clone())
-                .collect();
-            self.connection_manager
-                .push_message_to_many(&connection_ids, payload)
-                .await;
+            for (client_tenant, connection_ids) in
+                group_subscriber_ids_by_client_tenant(&subscribers)
+            {
+                let payload = ConfigChangeNotifyRequest::for_config(data_id, group, &client_tenant)
+                    .build_server_push_payload();
+                self.connection_manager
+                    .push_message_to_many(&connection_ids, payload)
+                    .await;
+            }
         }
 
         Ok(())
@@ -2125,6 +2148,54 @@ mod tests {
         assert_eq!(second.tenant, "public");
         assert_eq!(first.data_id, "app.yaml");
         assert_eq!(second.group, "DEFAULT_GROUP");
+    }
+
+    /// Cluster-sync notifications must preserve every subscriber's original
+    /// client_tenant (including empty public-namespace Go SDK tenants), not
+    /// the normalized `public` tenant used to look up subscribers.
+    #[test]
+    fn test_cluster_sync_groups_subscribers_by_original_client_tenant() {
+        let subscribers = vec![
+            ConfigSubscriberInfo {
+                connection_id: "conn-empty".to_string(),
+                client_ip: "127.0.0.1".to_string(),
+                md5: "md5-1".to_string(),
+                client_tenant: String::new(),
+            },
+            ConfigSubscriberInfo {
+                connection_id: "conn-public".to_string(),
+                client_ip: "127.0.0.2".to_string(),
+                md5: "md5-2".to_string(),
+                client_tenant: "public".to_string(),
+            },
+            ConfigSubscriberInfo {
+                connection_id: "conn-empty-2".to_string(),
+                client_ip: "127.0.0.3".to_string(),
+                md5: "md5-3".to_string(),
+                client_tenant: String::new(),
+            },
+        ];
+
+        let grouped = group_subscriber_ids_by_client_tenant(&subscribers);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(
+            grouped.get(""),
+            Some(&vec!["conn-empty".to_string(), "conn-empty-2".to_string()])
+        );
+        assert_eq!(
+            grouped.get("public"),
+            Some(&vec!["conn-public".to_string()])
+        );
+
+        for client_tenant in grouped.keys() {
+            let payload =
+                ConfigChangeNotifyRequest::for_config("app.yaml", "DEFAULT_GROUP", client_tenant)
+                    .build_server_push_payload();
+            let request = ConfigChangeNotifyRequest::from(&payload);
+            assert_eq!(&request.tenant, client_tenant);
+            assert_eq!(request.data_id, "app.yaml");
+            assert_eq!(request.group, "DEFAULT_GROUP");
+        }
     }
 
     fn sample_query_response() -> ConfigQueryResponse {

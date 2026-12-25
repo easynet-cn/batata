@@ -719,12 +719,20 @@ def cmd_c3_fanout(args, token):
         "group": CONFIG_HOT["group"], "dataId": CONFIG_HOT["dataId"],
         "payload": "scale-hot-seed", "updates": "1", "interval_ms": "0",
     }, timeout=120)
+    # Keep listeners alive through the entire publish sequence plus a 12 s
+    # baseline/push margin; a fixed short hold can expire before the last
+    # version when the SDK baseline handshake is slow.
+    hold_ms = max(args.listen_ms, 11000 + args.updates * args.interval_ms + 8000)
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(listeners_w) + 1) as ex:
         listeners = [ex.submit(agent_call, w, "config-listen",
-                               {"keys": key, "hold_ms": str(args.listen_ms)},
-                               timeout=max(180, args.listen_ms // 1000 + 90))
+                               {"keys": key, "hold_ms": str(hold_ms)},
+                               timeout=max(180, hold_ms // 1000 + 90))
                      for w in listeners_w]
-        time.sleep(2.0)
+        # Go SDK registers ConfigBatchListenRequest from a 5 s executor timer
+        # (asyncNotifyListenConfig only fires on RPC (re)connect); allow two
+        # timer ticks so every worker has a server-side subscription baseline
+        # before the first published version.
+        time.sleep(11.0)
         pub = ex.submit(agent_call, publisher, "config-fanout", {
             "group": CONFIG_HOT["group"], "dataId": CONFIG_HOT["dataId"],
             "payload": "scale-hot", "updates": str(args.updates),
@@ -834,12 +842,16 @@ def cmd_c8_restart(args, token):
     listeners_w = list(range(WORKERS - 1))
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(listeners_w) + 1) as ex:
         listeners = [ex.submit(agent_call, w, "config-listen",
-                               {"keys": key, "hold_ms": "8000"}, timeout=120)
+                               {"keys": key, "hold_ms": "25000"}, timeout=120)
                      for w in listeners_w]
-        time.sleep(2.0)
+        time.sleep(11.0)
+        # Unique payload per attempt: nacos-sdk-go v2 persists config cache to
+        # disk, and ListenConfig seeds md5 from that file. A repeated fixed
+        # payload would be a no-op change to the SDK (correctly no OnChange).
+        tag = f"scale-restart-{int(time.time() * 1000)}"
         pub = ex.submit(agent_call, publisher, "config-fanout", {
             "group": CONFIG_HOT["group"], "dataId": CONFIG_HOT["dataId"],
-            "payload": "scale-restart", "updates": "1", "interval_ms": "0",
+            "payload": tag, "updates": "1", "interval_ms": "0",
         }, timeout=120)
         fanout = pub.result()
         received = [f.result() for f in listeners]
