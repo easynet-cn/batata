@@ -1,9 +1,11 @@
 # 50K static scale test plan — batata 3-node cluster (Nacos Go SDK CLI)
 
-Status: **Phase-1 PASS + upstream A/B parity PASS** (`tools/scale50k/`,
-3-node cluster + 10 Go SDK workers, default auth, no proxy); full regression gate
-**PASS** (`reports/regression/20261224-115649/report.md`, 4,796 unit tests,
-matrix 6/6, blockers=0) with the client-scoped batch registration fix.
+Status: **Phase-1 PASS + upstream A/B parity PASS + post-hardening revalidation PASS**
+(`tools/scale50k/`, 3-node cluster + 10 Go SDK workers / Java SDK 3.3.1 peer
+clients, default auth, no proxy). Current HEAD `2d98f9e8`: full regression gate
+**PASS** (`reports/regression/20261225-184437/report.md`, 4,820 unit tests,
+matrix 6/6, blockers=0); §18–§19 S2 fault and 50K N3 churn revalidations passed
+with 0 errors, exact set convergence and 0 residue.
 Baseline commit: `17b0b003` (full gate `20261224-055006` PASS, persistent active-check
 parity verified against Nacos 3.3.1 in `docs/compat/review-report.md` §44).
 Execution uncovered and fixed one further defect: the production health-check

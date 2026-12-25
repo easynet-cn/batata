@@ -4151,3 +4151,57 @@ divergence.
 `exec_without_returning(db)` (which returns `Ok(0)` on a no-op conflict), with
 source-guard regression test
 `source_guard_insert_if_absent_uses_exec_without_returning`.
+
+## 45. Audit-driven runtime hardening and incremental active-check scheduling (2026-12-25, `bcfb4cf7` / `2d98f9e8`)
+
+Two commits addressed findings from the Rust-side audit together with the 50K
+measurements. **No upstream-visible wire, DTO, schema or configuration-semantics
+parameter changed**; the work is confined to runtime boundaries, security
+defaults and active-check wake-up scheduling.
+
+1. **Async/runtime boundaries (`bcfb4cf7`).** Added bounded blocking offload
+   (`crates/batata-common/src/blocking.rs`, `run_blocking` with a CPU-scaled
+   semaphore, `panic = "unwind"` in the root `Cargo.toml`) and applied it to
+   sync RocksDB scans, admin listings, bcrypt/hash operations and embedded
+   plugin IO, so neither Tokio nor Actix worker threads stall on synchronous
+   work. Replaced duplicated `reqwest::Client` constructions in the Nacos
+   health checkers and Consul health/KV paths with a shared verified client;
+   `tls_skip_verify` is now propagated with default `false`, matching upstream
+   Consul `TLSSkipVerify=false`, and requests use `kill_on_drop(true)`.
+2. **Raft gRPC / HTTP hardening (`bcfb4cf7`).** Raft gRPC gained configurable
+   `bind_address`, peer IP allowlist (`TcpConnectInfo`) and management token,
+   plus bounded connections/streams (128); HTTP gained payload/security headers
+   and timeouts; login flood limiting returns `429 + Retry-After` at 300/min/IP
+   alongside the existing failed-login lockout. These are local protection
+   controls and do not change Nacos 3.3.1 client-visible behavior.
+3. **Incremental active-check wake-up (`2d98f9e8`).** Replaced the 100 ms
+   coalesced full-scan `Notify` with a bounded (4096) `ActiveCheckEvent`
+   channel driven from `NamingApplyHookImpl` on the Raft apply thread:
+   registration, enabled/address change and deregistration emit O(1)
+   `Register`/`Deregister` deltas; snapshot install and channel overflow
+   coalesce into one full reconcile, with the 2 s full reconciliation retained
+   as the consistency safety net. Health-only `on_update` emits no event
+   (previously 300 fault writes triggered 300 full scans). Added a
+   `Slow Raft health update commit` warning diagnostic when
+   `raft.write(PersistentInstanceUpdate)` exceeds 1 s.
+
+**Compatibility check.** All upstream-pinned health parameters from §44 remain
+unchanged: `initCheckRt()` nested-random initial delay, EMA
+`reEvaluateCheckRt`, `checkTimes = 3`, `fail_now` classification, TCP min
+1000 ms / HTTP min 500 ms, heartbeat TTL, and the Distro vs CP/Raft
+responsibility boundary. Incremental events produce the same task set as the
+2 s full reconciliation (pinned by 10 new unit tests; 5/5 mutants killed). No
+new compatibility divergence was introduced, and the Consul TLS default was
+brought into line with upstream.
+
+**Validation.** `cargo fmt --check` and `clippy -D warnings` clean; full gate
+`20261225-184437` **PASS** (4,820 unit tests / 0 failed, 3 simulation suites,
+integration rust/nacos/consul, matrix 6/6, 0 anomalies). Fresh-volume S2
+revalidation (300 persistent fault instances): unhealthy propagation
+3.2–3.6 s Java / 3.1–3.5 s Go (was 3.5–4.8 s / 4.6–4.9 s in §18), node-to-node
+spread 1.3 s → 0.4 s, **0** `Slow Raft health update commit` warnings, proving
+Raft health commit is not the tail-latency source; the remaining delay is the
+upstream-compatible adaptive probe phase plus 1 s controller polling
+granularity. Fresh-volume 50K N3 dynamic churn: Java p99 12/21/17 ms, Go
+7/7/12 ms at 1%/5%/10% churn, 0 errors, exact set convergence, 0 residue
+(`docs/perf/50k-static-scale-plan.md` §19; logs `/tmp/scale50k/delta-*`).
