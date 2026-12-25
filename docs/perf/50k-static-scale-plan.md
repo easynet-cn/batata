@@ -476,3 +476,46 @@ Logs: `/tmp/scale50k/s2-{java,go}-{upstream331,batata}-{config,service}*.log`.
 No behavioral divergence found at S2; batata latency remains lower in config
 write/fanout and naming write paths, while upstream Java active-probe failure
 propagation was faster at this tier (2.4–3.0 s vs 4.6–4.9 s, advisory).
+
+## 18. Post-hardening A/B revalidation (2026-12-25, HEAD `bcfb4cf7`)
+
+Same-session re-run of §17 (S2 fault propagation + 1% churn) and §§14–15
+(50K N3 1%→5%→10% churn) after the async/runtime hardening commit
+(`bcfb4cf7`: registration-triggered active-check wake-up, bounded
+`run_blocking` offload for bcrypt/RocksDB full scans, interval `Skip`,
+cross-await lock removal, Raft gRPC hardening). Fresh 3-node volumes and
+`nacos/nacos` admin bootstrap per target; identical deterministic manifests
+and worker containers for both client families. **0 errors, exact 3-node
+convergence and 0 residue on every combination.**
+
+### Service S2 fault propagation + 1% churn
+
+| Phase | Upstream Java | batata Java | Upstream Go | batata Go |
+|---|---|---|---|---|
+| ramp max SDK p99 | 766 ms | 53 ms | 399 ms | 12 ms |
+| fault unhealthy (300 persistent) | 3.2 / 3.7 / 4.1 s | **3.5 / 4.6 / 4.8 s** (was 4.6/4.7/4.9) | 7.6 / 7.9 / 8.2 s | 4.6 / 4.7 / 4.9 s |
+| fault recovery | 0.2 / 0.3 / 0.5 s | 0.2 / 0.3 / 0.5 s | 0.2 / 0.3 / 0.5 s | 0.2 / 0.3 / 0.5 s |
+| churn 1% max p99 | 9 ms | 11 ms | 9 ms | 5 ms |
+| convergence / reconnect | 2.6 / 2.6 s | 2.5 / 2.5 s | 2.6 / 2.6 s | 2.5 / 2.5 s |
+
+Active-probe failure propagation on batata Java improved on the fastest node
+(4.6 → 3.5 s; three-node spread 3.5–4.8 s vs upstream's 3.2–4.1 s in this
+session). As upstream's own nested-random check interval makes this metric
+vary by several seconds across sessions (upstream Java was 2.4–3.0 s in §17
+and 3.2–4.1 s here; upstream Go 3.2–4.8 s vs 7.6–8.2 s here), propagation
+time remains advisory with exact behavioral parity.
+
+### 50K N3 dynamic churn (max SDK p99 across workers, ms)
+
+| Tier | Upstream Java | batata Java (was §14) | Upstream Go | batata Go (was §15) |
+|---|---|---|---|---|
+| 1% (502 events) | 11 | **19** (20) | 15 | **5** (17) |
+| 5% (2,457 events) | 9 | **28** (62) | 8 | **18** (41) |
+| 10% (4,687 events) | 6 | **33** (96) | 6 | **22** (59) |
+| convergence / reconnect | 3.6 / 3.4–3.5 s | 3.3 / 3.2–3.3 s | 3.4 / 3.4 s | 3.2–3.3 / 3.3 s |
+| exact set + teardown | `missing=0 / extra=0`, 0 residue | same | same | same |
+
+The advisory high-churn SDK p99 debt shrank by ~2.7× on Java (96 → 33 ms)
+and Go (59 → 22 ms), while batata still converges ~0.2–0.3 s faster than
+upstream and keeps 0 errors / exact set equality at all 50K tiers. Logs:
+`/tmp/scale50k/retest-{s2,n3}-{java,go}-{batata,upstream}*.log`.
