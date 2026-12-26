@@ -165,7 +165,7 @@ Keep this in sync with the SDK MSRV badge in the root READMEs and the SDK
 
 `batata-server` is built with the current stable Rust toolchain, not the SDK
 MSRV. `Containerfile` and `compat/nacos/yudao/Containerfile` both pin the
-builder to `rust:1.100.1-bookworm`, matching the host toolchain used by CI
+builder to `rust:1.101.0-bookworm`, matching the host toolchain used by CI
 (`dtolnay/rust-toolchain@stable`). Server-only dependencies such as `kube`
 5.x and `sea-orm` 2.x require newer Rust than 1.89, so they are not part of
 the published SDK MSRV guarantee. Bump the container builder tag when stable

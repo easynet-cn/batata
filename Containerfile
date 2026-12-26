@@ -9,12 +9,12 @@
 
 # ---------------------------------------------------------------------------
 # Stage 1 — build
-# The server builds with the current stable Rust toolchain (1.100.1, matching
+# The server builds with the current stable Rust toolchain (1.101.0, matching
 # the host and compat/nacos/yudao/Containerfile). 1.89 is only the MSRV of the
 # four published SDK crates; it is NOT the server build floor.
 # Bump this tag together with the stable toolchain used in CI.
 # ---------------------------------------------------------------------------
-FROM rust:1.100.1-bookworm AS builder
+FROM rust:1.101.0-bookworm AS builder
 
 # RocksDB (C++) needs a C/C++ toolchain, clang and cmake; the server-api and
 # mesh build scripts compile checked-in .proto files via tonic-prost-build.

@@ -8,10 +8,10 @@
 
 # ---------------------------------------------------------------------------
 # Stage 1 — build
-# Use the same Rust as the host toolchain (1.100.1) so a container build is
+# Use the same Rust as the host toolchain (1.101.0) so a container build is
 # behaviourally identical to a local one. 1.89 is only the SDK MSRV floor.
 # ---------------------------------------------------------------------------
-FROM rust:1.100.1-bookworm AS builder
+FROM rust:1.101.0-bookworm AS builder
 
 RUN sed -i 's#http://deb.debian.org#https://mirrors.tuna.tsinghua.edu.cn#g' /etc/apt/sources.list.d/debian.sources
 
