@@ -32,13 +32,22 @@ pub struct GenerationWait<'a> {
 /// Wait until any watched key's generation moves past its baseline, or
 /// `timeout` elapses. Returns `true` on a change, `false` on timeout.
 ///
-/// Waiters are registered (`Notified::enable`) before generations are
-/// re-checked, so a notify that lands in the check/register window is always
-/// observed either by the channel or by the generation comparison.
+/// A pre-check avoids registering any waiter when a generation already moved
+/// past its baseline (the common immediate-wake case). Waiters are then
+/// registered (`Notified::enable`) before generations are re-checked, so a
+/// notify that lands in the check/register window is always observed either by
+/// the channel or by the generation comparison.
 pub async fn wait_any_generation(waiters: &[GenerationWait<'_>], timeout: Duration) -> bool {
     if waiters.is_empty() {
         tokio::time::sleep(timeout).await;
         return false;
+    }
+
+    if waiters
+        .iter()
+        .any(|waiter| waiter.generation.load(Ordering::SeqCst) > waiter.baseline)
+    {
+        return true;
     }
 
     let mut notified: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = Vec::new();
@@ -90,19 +99,22 @@ mod tests {
 
     /// The check/register window is too small to schedule deterministically
     /// in a behavioral test, so pin the ordering statically: `enable()` must
-    /// come before the generation re-check or `notify_waiters()` can be lost.
+    /// come before the post-registration generation re-check or
+    /// `notify_waiters()` can be lost. The earlier pre-check is only a fast
+    /// path for changes that already happened before registration.
     #[test]
     fn waiter_registration_precedes_generation_recheck() {
         let source = include_str!("wait_generation.rs");
         let registration = source
             .find("registered.as_mut().enable()")
             .expect("waiter pre-registration must exist");
-        let recheck = source
-            .find("generation.load(Ordering::SeqCst)")
-            .expect("generation re-check must exist");
         assert!(
-            registration < recheck,
-            "waiter must be registered before generations are re-checked"
+            source[..registration].contains("generation.load(Ordering::SeqCst)"),
+            "immediate-wake pre-check must exist before registration"
+        );
+        assert!(
+            source[registration..].contains("generation.load(Ordering::SeqCst)"),
+            "post-registration generation re-check must exist"
         );
     }
 

@@ -522,6 +522,13 @@ impl ConsulTableIndex {
             .or_insert_with(|| watch::channel(initial).0)
             .clone();
         let mut rx = tx.subscribe();
+        // A write may land between the pre-check above and `tx.subscribe()`.
+        // In that window the freshly created sender had zero receivers, so a
+        // `notify_kv_key` call could not wake anyone and `rx` now holds a stale
+        // value. Re-check after subscribing so no wake-up is ever lost.
+        if scoped_index() > target_index {
+            return true;
+        }
         loop {
             tokio::select! {
                 changed = rx.changed() => {
@@ -544,16 +551,18 @@ impl ConsulTableIndex {
     /// Must be called after advancing the `KVS` table index.
     pub fn notify_kv_key(&self, key: &str) {
         let idx = self.current_index(ConsulTable::KVS);
-        if let Some(tx) = self.kv_exact_watches.get(key)
-            && tx.receiver_count() > 0
-        {
-            let _ = tx.send(idx);
+        // Always publish the latest index, even with zero current receivers:
+        // a waiter that subscribed to this sender just after the check will
+        // read the fresh value via the post-subscribe re-check in
+        // `wait_for_kv_change`. `send_replace` never fails and keeps the
+        // channel's stored value current.
+        if let Some(tx) = self.kv_exact_watches.get(key) {
+            tx.send_replace(idx);
         }
         for entry in self.kv_prefix_watches.iter() {
             let prefix = entry.key();
-            if (prefix.is_empty() || key.starts_with(prefix)) && entry.value().receiver_count() > 0
-            {
-                let _ = entry.value().send(idx);
+            if prefix.is_empty() || key.starts_with(prefix) {
+                entry.value().send_replace(idx);
             }
         }
     }
@@ -564,14 +573,10 @@ impl ConsulTableIndex {
     pub fn notify_all_kv(&self) {
         let idx = self.current_index(ConsulTable::KVS);
         for entry in self.kv_exact_watches.iter() {
-            if entry.value().receiver_count() > 0 {
-                let _ = entry.value().send(idx);
-            }
+            entry.value().send_replace(idx);
         }
         for entry in self.kv_prefix_watches.iter() {
-            if entry.value().receiver_count() > 0 {
-                let _ = entry.value().send(idx);
-            }
+            entry.value().send_replace(idx);
         }
     }
 
@@ -800,6 +805,57 @@ mod tests {
             hp.await.unwrap(),
             "prefix watcher must wake on matching key"
         );
+    }
+
+    #[tokio::test]
+    async fn test_kv_notify_publishes_without_receivers() {
+        let idx = ConsulTableIndex::new();
+        let tx = idx
+            .kv_exact_watches
+            .entry("race/key".into())
+            .or_insert_with(|| watch::channel(1).0)
+            .clone();
+        assert_eq!(tx.receiver_count(), 0);
+        let new_idx = idx.increment(ConsulTable::KVS);
+        idx.observe_kv_key("race/key", new_idx);
+        idx.notify_kv_key("race/key");
+        assert_eq!(
+            *tx.borrow(),
+            new_idx,
+            "a zero-receiver sender must still publish the latest index for future subscribers"
+        );
+        let mut rx = tx.subscribe();
+        assert_eq!(*rx.borrow_and_update(), new_idx);
+    }
+
+    #[tokio::test]
+    async fn test_kv_wait_recovers_write_between_precheck_and_subscribe() {
+        let idx = ConsulTableIndex::new();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let idx2 = idx.clone();
+        let calls2 = calls.clone();
+        let woke = tokio::time::timeout(
+            Duration::from_millis(200),
+            idx.wait_for_kv_change(
+                "race/key",
+                false,
+                1,
+                Some(Duration::from_millis(100)),
+                move || {
+                    // First call is the pre-check; the second is the
+                    // post-subscribe re-check. Simulate a write landing in
+                    // that window with no `notify_kv_key` (lost-wake race).
+                    if calls2.fetch_add(1, Ordering::SeqCst) == 1 {
+                        let new_idx = idx2.increment(ConsulTable::KVS);
+                        idx2.observe_kv_key("race/key", new_idx);
+                    }
+                    idx2.kv_key_index("race/key")
+                },
+            ),
+        )
+        .await
+        .expect("wait_for_kv_change must not hang when a write lands before subscribe");
+        assert!(woke, "post-subscribe generation check must catch the write");
     }
 
     #[test]

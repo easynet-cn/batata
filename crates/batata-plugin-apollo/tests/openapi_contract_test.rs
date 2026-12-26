@@ -343,3 +343,105 @@ async fn cluster_ns_roles_alias_assigns_and_revokes_real_members() {
         "revoked user must disappear: {body:?}"
     );
 }
+
+/// Upstream `OpenAppNamespaceDTO` is exposed by Spring/Jackson as `public`
+/// while the official Java OpenAPI client sends `isPublic`. Both spellings
+/// must create a private namespace (no `orgId.` prefix, env Namespace
+/// created) so subsequent env item writes and config pulls succeed.
+#[actix_web::test]
+async fn create_app_namespace_accepts_upstream_public_alias() {
+    let app = make_app!();
+    let app_id = "public-alias-app";
+    let ns = "private-ns";
+
+    let (status, _) = call!(
+        app,
+        test::TestRequest::post()
+            .uri("/openapi/v1/apps")
+            .set_json(json!({
+                "app": {
+                    "appId": app_id,
+                    "name": "Public Alias App",
+                    "orgId": "TEST_ORG",
+                    "orgName": "Test Organization",
+                    "ownerName": "test",
+                    "ownerEmail": "test@example.com",
+                    "dataChangeCreatedBy": "test"
+                },
+                "admins": ["test"],
+                "assignAppRoleToSelf": true
+            }))
+            .to_request()
+    );
+    assert_eq!(status, 200, "create app must succeed");
+
+    let (status, body) = call!(
+        app,
+        test::TestRequest::post()
+            .uri(&format!("/openapi/v1/apps/{app_id}/appnamespaces"))
+            .set_json(json!({
+                "appId": app_id,
+                "name": ns,
+                "format": "properties",
+                "public": false,
+                "appendNamespacePrefix": true,
+                "dataChangeCreatedBy": "test"
+            }))
+            .to_request()
+    );
+    assert_eq!(
+        status, 200,
+        "create private namespace must succeed: {body:?}"
+    );
+    assert_eq!(
+        body["name"],
+        json!(ns),
+        "private namespace must not be prefixed with orgId"
+    );
+    assert_eq!(
+        body["isPublic"],
+        json!(false),
+        "public alias must set isPublic=false"
+    );
+
+    let (status, body) = call!(
+        app,
+        test::TestRequest::post()
+            .uri(&format!(
+                "/openapi/v1/envs/DEV/apps/{app_id}/clusters/default/namespaces/{ns}/items"
+            ))
+            .set_json(json!({
+                "key": "k1",
+                "value": "v1",
+                "comment": "alias check",
+                "dataChangeCreatedBy": "test"
+            }))
+            .to_request()
+    );
+    assert_eq!(status, 200, "env item write must succeed: {body:?}");
+
+    let (status, _) = call!(
+        app,
+        test::TestRequest::post()
+            .uri(&format!(
+                "/openapi/v1/envs/DEV/apps/{app_id}/clusters/default/namespaces/{ns}/releases"
+            ))
+            .set_json(json!({
+                "releaseTitle": "r1",
+                "releaseComment": "",
+                "releasedBy": "test",
+                "emergencyPublish": false
+            }))
+            .to_request()
+    );
+    assert_eq!(status, 200, "release must succeed");
+
+    let (status, body) = call!(
+        app,
+        test::TestRequest::get()
+            .uri(&format!("/configs/{app_id}/default/{ns}"))
+            .to_request()
+    );
+    assert_eq!(status, 200, "config pull must succeed: {body:?}");
+    assert_eq!(body["configurations"]["k1"], json!("v1"));
+}

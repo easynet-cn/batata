@@ -1003,7 +1003,12 @@ impl ServerConfigPersistence for SqlApolloPersistence {
                     ])
                     .to_owned(),
             )
-            .exec(db)
+            // MySQL returns 0 affected rows for a no-op `ON DUPLICATE KEY
+            // UPDATE`, which SeaORM's `exec()` maps to `RecordNotInserted`.
+            // Concurrent cluster nodes bootstrapping the same fresh schema
+            // would otherwise abort startup; `exec_without_returning()`
+            // returns `Ok(0)` for that no-op.
+            .exec_without_returning(db)
             .await?;
         self.get_server_config(&key)
             .await?
@@ -1727,5 +1732,26 @@ mod tests {
             );
         }
         assert_eq!(count, 5, "expected five bootstrap inserts");
+    }
+
+    /// `create_or_update_server_config` is also called during concurrent
+    /// cluster bootstrap. Its MySQL `ON DUPLICATE KEY UPDATE` no-op must not
+    /// surface as `DbErr::RecordNotInserted` and abort a node's startup.
+    #[test]
+    fn source_guard_server_config_upsert_uses_exec_without_returning() {
+        let source = include_str!("portal.rs");
+        let marker = "fn create_or_update_server_config";
+        let start = source
+            .find(marker)
+            .expect("create_or_update_server_config must exist");
+        let tail = &source[start..start + 2600];
+        assert!(
+            tail.contains(".exec_without_returning(db)"),
+            "bootstrap server-config upsert must use exec_without_returning(db)"
+        );
+        assert!(
+            !tail.contains("\n            .exec(db)"),
+            "bootstrap server-config upsert must not use exec(db)"
+        );
     }
 }

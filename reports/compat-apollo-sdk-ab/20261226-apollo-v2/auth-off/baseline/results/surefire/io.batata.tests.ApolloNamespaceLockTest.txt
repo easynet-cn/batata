@@ -1,0 +1,12 @@
+-------------------------------------------------------------------------------
+Test set: io.batata.tests.ApolloNamespaceLockTest
+-------------------------------------------------------------------------------
+Tests run: 2, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 0.141 s <<< FAILURE! -- in io.batata.tests.ApolloNamespaceLockTest
+io.batata.tests.ApolloNamespaceLockTest.testGetNamespaceLockAfterLock -- Time elapsed: 0.064 s <<< ERROR!
+java.lang.IllegalStateException: lockNamespace failed: 400 {"exception":"org.springframework.web.HttpRequestMethodNotSupportedException","message":"Request method \u0027POST\u0027 is not supported","status":400,"timestamp":"2026-12-26T19:51:57.08917893"}
+	at io.batata.tests.ApolloIntegrationHelper.lockNamespace(ApolloIntegrationHelper.java:208)
+	at io.batata.tests.ApolloNamespaceLockTest.testGetNamespaceLockAfterLock(ApolloNamespaceLockTest.java:55)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+

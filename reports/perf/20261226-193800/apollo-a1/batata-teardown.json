@@ -1,0 +1,10 @@
+{
+  "apps": 100,
+  "cleanup": "fresh compose volumes when delete_forbidden > 0",
+  "delete_forbidden": 0,
+  "elapsed_s": 0.011,
+  "error_count": 0,
+  "errors": null,
+  "ok": true,
+  "residue": 0
+}

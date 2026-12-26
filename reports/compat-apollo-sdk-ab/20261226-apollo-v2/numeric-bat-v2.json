@@ -1,0 +1,325 @@
+{
+  "tag": "bat-v2",
+  "app": "num-bat-v2-178cb3f9",
+  "ns": "ns-16413bf0",
+  "checks": {
+    "create_app": {
+      "status": 200,
+      "headers": {
+        "content-length": "0",
+        "connection": "close",
+        "x-ratelimit-remaining": "10000",
+        "x-download-options": "noopen",
+        "x-permitted-cross-domain-policies": "none",
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "x-ratelimit-limit": "10000",
+        "x-xss-protection": "1; mode=block",
+        "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        "x-frame-options": "DENY",
+        "date": "Sat, 26 Dec 2026 11:49:58 GMT"
+      },
+      "body": "",
+      "elapsed_ms": 6.93
+    },
+    "create_ns": {
+      "status": 200,
+      "headers": {
+        "content-length": "203",
+        "connection": "close",
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        "x-download-options": "noopen",
+        "x-ratelimit-limit": "10000",
+        "x-permitted-cross-domain-policies": "none",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "x-xss-protection": "1; mode=block",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "content-type": "application/json",
+        "x-ratelimit-remaining": "10000",
+        "date": "Sat, 26 Dec 2026 11:49:58 GMT"
+      },
+      "body": {
+        "id": 24,
+        "name": "ns-16413bf0",
+        "appId": "num-bat-v2-178cb3f9",
+        "format": "properties",
+        "isPublic": false,
+        "comment": "",
+        "dataChangeCreatedBy": "test",
+        "dataChangeCreatedTime": "2026-12-26T11:49:58.902070260+00:00"
+      },
+      "elapsed_ms": 1.82
+    },
+    "poll_initial": {
+      "status": -1,
+      "headers": {},
+      "body": null,
+      "elapsed_ms": 3000.69
+    },
+    "create_item_1": {
+      "status": 200,
+      "headers": {
+        "content-length": "248",
+        "connection": "close",
+        "x-ratelimit-remaining": "10000",
+        "x-download-options": "noopen",
+        "content-type": "application/json",
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+        "x-permitted-cross-domain-policies": "none",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "x-ratelimit-limit": "10000",
+        "x-xss-protection": "1; mode=block",
+        "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        "x-frame-options": "DENY",
+        "date": "Sat, 26 Dec 2026 11:50:01 GMT"
+      },
+      "body": {
+        "comment": "Test item",
+        "dataChangeCreatedBy": "test",
+        "dataChangeCreatedTime": "2026-12-26T11:50:01.905+00:00",
+        "dataChangeLastModifiedBy": "test",
+        "dataChangeLastModifiedTime": "2026-12-26T11:50:01.905+00:00",
+        "key": "k1",
+        "lineNum": 1,
+        "type": 0,
+        "value": "v1"
+      },
+      "elapsed_ms": 3.2
+    },
+    "release_1": {
+      "status": 200,
+      "headers": {
+        "content-length": "162",
+        "connection": "close",
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        "x-download-options": "noopen",
+        "x-ratelimit-limit": "10000",
+        "x-permitted-cross-domain-policies": "none",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "x-xss-protection": "1; mode=block",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "content-type": "application/json",
+        "x-ratelimit-remaining": "10000",
+        "date": "Sat, 26 Dec 2026 11:50:01 GMT"
+      },
+      "body": {
+        "id": 5,
+        "releaseId": 5,
+        "appId": "num-bat-v2-178cb3f9",
+        "clusterName": "default",
+        "namespaceName": "ns-16413bf0",
+        "name": "r1",
+        "configurations": {
+          "k1": "v1"
+        },
+        "comment": "c1"
+      },
+      "elapsed_ms": 2.29
+    },
+    "config_1": {
+      "status": 200,
+      "headers": {
+        "content-length": "157",
+        "connection": "close",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "x-frame-options": "DENY",
+        "cache-control": "no-store",
+        "x-download-options": "noopen",
+        "x-ratelimit-limit": "10000",
+        "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        "x-ratelimit-remaining": "10000",
+        "x-permitted-cross-domain-policies": "none",
+        "x-content-type-options": "nosniff",
+        "x-xss-protection": "1; mode=block",
+        "content-type": "application/json",
+        "date": "Sat, 26 Dec 2026 11:50:01 GMT"
+      },
+      "body": {
+        "appId": "num-bat-v2-178cb3f9",
+        "cluster": "default",
+        "namespaceName": "ns-16413bf0",
+        "releaseKey": "20261226115001-649e13521f000000",
+        "configurations": {
+          "k1": "v1"
+        }
+      },
+      "elapsed_ms": 1.78
+    },
+    "poll_after_release_1": {
+      "status": 200,
+      "headers": {
+        "content-length": "121",
+        "connection": "close",
+        "x-permitted-cross-domain-policies": "none",
+        "x-download-options": "noopen",
+        "x-xss-protection": "1; mode=block",
+        "content-type": "application/json",
+        "x-ratelimit-limit": "10000",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "cache-control": "no-store",
+        "x-ratelimit-remaining": "10000",
+        "date": "Sat, 26 Dec 2026 11:50:01 GMT"
+      },
+      "body": [
+        {
+          "namespaceName": "ns-16413bf0",
+          "notificationId": 6,
+          "messages": {
+            "details": {
+              "num-bat-v2-178cb3f9+default+ns-16413bf0": 6
+            }
+          }
+        }
+      ],
+      "elapsed_ms": 1.81
+    },
+    "poll_no_change": {
+      "status": -1,
+      "headers": {},
+      "body": null,
+      "elapsed_ms": 3001.96
+    },
+    "update_item_2": {
+      "status": 200,
+      "headers": {
+        "content-length": "253",
+        "connection": "close",
+        "x-permitted-cross-domain-policies": "none",
+        "x-download-options": "noopen",
+        "x-xss-protection": "1; mode=block",
+        "content-type": "application/json",
+        "x-ratelimit-limit": "10000",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "cache-control": "no-store",
+        "x-ratelimit-remaining": "10000",
+        "date": "Sat, 26 Dec 2026 11:50:05 GMT"
+      },
+      "body": {
+        "id": 4,
+        "key": "k1",
+        "value": "v2",
+        "type": 0,
+        "comment": "Updated",
+        "lineNum": 1,
+        "dataChangeCreatedBy": "test",
+        "dataChangeLastModifiedBy": "test",
+        "dataChangeCreatedTime": "2026-12-26T11:50:01.905+00:00",
+        "dataChangeLastModifiedTime": "2026-12-26T11:50:05.527+00:00"
+      },
+      "elapsed_ms": 1.87
+    },
+    "release_2": {
+      "status": 200,
+      "headers": {
+        "content-length": "162",
+        "connection": "close",
+        "x-ratelimit-remaining": "10000",
+        "x-download-options": "noopen",
+        "content-type": "application/json",
+        "x-content-type-options": "nosniff",
+        "cache-control": "no-store",
+        "x-permitted-cross-domain-policies": "none",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "x-ratelimit-limit": "10000",
+        "x-xss-protection": "1; mode=block",
+        "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        "x-frame-options": "DENY",
+        "date": "Sat, 26 Dec 2026 11:50:05 GMT"
+      },
+      "body": {
+        "id": 8,
+        "releaseId": 8,
+        "appId": "num-bat-v2-178cb3f9",
+        "clusterName": "default",
+        "namespaceName": "ns-16413bf0",
+        "name": "r2",
+        "configurations": {
+          "k1": "v2"
+        },
+        "comment": "c2"
+      },
+      "elapsed_ms": 1.3
+    },
+    "long_poll_wake": {
+      "status": 200,
+      "headers": {
+        "content-length": "121",
+        "connection": "close",
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        "x-download-options": "noopen",
+        "x-ratelimit-limit": "10000",
+        "x-permitted-cross-domain-policies": "none",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "x-xss-protection": "1; mode=block",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "content-type": "application/json",
+        "x-ratelimit-remaining": "10000",
+        "date": "Sat, 26 Dec 2026 11:50:05 GMT"
+      },
+      "body": [
+        {
+          "namespaceName": "ns-16413bf0",
+          "notificationId": 9,
+          "messages": {
+            "details": {
+              "num-bat-v2-178cb3f9+default+ns-16413bf0": 9
+            }
+          }
+        }
+      ],
+      "elapsed_ms": 613.67
+    },
+    "config_2": {
+      "status": 200,
+      "headers": {
+        "content-length": "157",
+        "connection": "close",
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' http: https: ws: wss:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+        "x-download-options": "noopen",
+        "x-ratelimit-limit": "10000",
+        "x-permitted-cross-domain-policies": "none",
+        "referrer-policy": "strict-origin-when-cross-origin",
+        "x-xss-protection": "1; mode=block",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "DENY",
+        "content-type": "application/json",
+        "x-ratelimit-remaining": "10000",
+        "date": "Sat, 26 Dec 2026 11:50:05 GMT"
+      },
+      "body": {
+        "appId": "num-bat-v2-178cb3f9",
+        "cluster": "default",
+        "namespaceName": "ns-16413bf0",
+        "releaseKey": "20261226115005-649e13521f000001",
+        "configurations": {
+          "k1": "v2"
+        }
+      },
+      "elapsed_ms": 0.79
+    },
+    "poll_after_release_2": {
+      "status": -1,
+      "headers": {},
+      "body": null,
+      "elapsed_ms": 3000.46
+    }
+  },
+  "notification_1": 6,
+  "notification_2": 9,
+  "watch_key": "num-bat-v2-178cb3f9+default+ns-16413bf0"
+}

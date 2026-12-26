@@ -201,7 +201,7 @@ impl RaftPluginHandler for ConsulRaftPluginHandler {
             _ => None,
         };
 
-        let consul_resp = apply_consul_request(db, &self.table_index, request, log_index);
+        let (consul_resp, deferred) = apply_consul_request_inner(db, request, log_index);
 
         // Fire the apply-back hook only on success. `current_apply_hook`
         // takes a blocking read (this runs on Tokio's blocking pool), clones
@@ -240,6 +240,10 @@ impl RaftPluginHandler for ConsulRaftPluginHandler {
                 }
             }
         }
+
+        // Publish the table/index wake-ups only once every apply hook has
+        // updated the in-memory read view; see `DeferredIndexUpdate`.
+        publish_consul_index(&self.table_index, &deferred, &consul_resp);
 
         // Keep the FSM payload intact: KVTransaction returns the full TxnResult
         // here, and the HTTP handler cannot serve /v1/txn without it.
@@ -339,12 +343,81 @@ impl RaftPluginHandler for ConsulRaftPluginHandler {
 // Apply logic for Consul Raft operations
 // ============================================================================
 
+/// Index publication metadata collected while applying one Raft request.
+///
+/// The production FSM apply path publishes these indexes *after* `ConsulApplyHook`
+/// has updated the in-memory read view (`ConsulNamingStore`, check registry,
+/// CA material, lock delay). Publishing earlier would wake blocking queries
+/// (notably `catalog.Services`) with a new `X-Consul-Index` while still serving
+/// the old result, which makes Consul's Go watch advance `WaitIndex` and drop
+/// the update via `reflect.DeepEqual`, permanently stalling the watch.
+struct DeferredIndexUpdate {
+    table: ConsulTable,
+    log_index: u64,
+    session_destroy: bool,
+    kv_transaction: bool,
+    kv_written_keys: Vec<String>,
+    kv_tombstones: Vec<(String, bool)>,
+}
+
+/// Publish the collected table/KV indexes and wake blocking queries.
+fn publish_consul_index(
+    table_index: &ConsulTableIndex,
+    deferred: &DeferredIndexUpdate,
+    resp: &ConsulRaftResponse,
+) {
+    let DeferredIndexUpdate {
+        table,
+        log_index,
+        session_destroy,
+        kv_transaction,
+        kv_written_keys,
+        kv_tombstones,
+    } = deferred;
+
+    // Update table index AFTER apply. A transaction that rolled back must not
+    // wake blocking queries as if the KV table had changed.
+    if !kv_transaction || resp.success {
+        table_index.update(*table, *log_index);
+        for key in kv_written_keys {
+            table_index.observe_kv_key(key, *log_index);
+        }
+        for (key, tree) in kv_tombstones {
+            if *tree {
+                table_index.record_kv_tombstone_tree(key, *log_index);
+            } else {
+                table_index.record_kv_tombstone(key, *log_index);
+            }
+        }
+    }
+    if *session_destroy && resp.success {
+        table_index.update(ConsulTable::KVS, *log_index);
+        table_index.notify_all_kv();
+    } else if *table == ConsulTable::KVS && resp.success {
+        // Cluster mode advances the KVS index through the Raft apply hook;
+        // wake key-scoped blocking queries conservatively here (the exact
+        // modified key set is not available after the request is consumed).
+        table_index.notify_all_kv();
+    }
+}
+
+#[cfg(test)]
 fn apply_consul_request(
     db: &DB,
     table_index: &ConsulTableIndex,
     request: ConsulRaftRequest,
     log_index: u64,
 ) -> ConsulRaftResponse {
+    let (resp, deferred) = apply_consul_request_inner(db, request, log_index);
+    publish_consul_index(table_index, &deferred, &resp);
+    resp
+}
+
+fn apply_consul_request_inner(
+    db: &DB,
+    request: ConsulRaftRequest,
+    log_index: u64,
+) -> (ConsulRaftResponse, DeferredIndexUpdate) {
     let table =
         match &request {
             // KV
@@ -716,32 +789,15 @@ fn apply_consul_request(
         ConsulRaftRequest::Noop => ConsulRaftResponse::success(),
     };
 
-    // Update table index AFTER apply. A transaction that rolled back must not
-    // wake blocking queries as if the KV table had changed.
-    if !kv_transaction || resp.success {
-        table_index.update(table, log_index);
-        for key in &kv_written_keys {
-            table_index.observe_kv_key(key, log_index);
-        }
-        for (key, tree) in &kv_tombstones {
-            if *tree {
-                table_index.record_kv_tombstone_tree(key, log_index);
-            } else {
-                table_index.record_kv_tombstone(key, log_index);
-            }
-        }
-    }
-    if session_destroy && resp.success {
-        table_index.update(ConsulTable::KVS, log_index);
-        table_index.notify_all_kv();
-    } else if table == ConsulTable::KVS && resp.success {
-        // Cluster mode advances the KVS index through the Raft apply hook;
-        // wake key-scoped blocking queries conservatively here (the exact
-        // modified key set is not available after the request is consumed).
-        table_index.notify_all_kv();
-    }
-
-    resp
+    let deferred = DeferredIndexUpdate {
+        table,
+        log_index,
+        session_destroy,
+        kv_transaction,
+        kv_written_keys,
+        kv_tombstones,
+    };
+    (resp, deferred)
 }
 
 // ============================================================================
@@ -1674,6 +1730,55 @@ mod tests {
         assert!(
             *observed.lock().unwrap(),
             "hook dispatch must not hold the slot read guard"
+        );
+    }
+
+    struct CatalogOrderProbeHook {
+        table_index: ConsulTableIndex,
+        observed: Arc<std::sync::Mutex<(u64, bool)>>,
+    }
+
+    impl crate::raft::apply_hook::ConsulApplyHook for CatalogOrderProbeHook {
+        fn on_catalog_register(&self, key: &str, _registration_json: &str) {
+            let index_at_hook = self.table_index.current_index(ConsulTable::Catalog);
+            let view_ready = key == "public/order-svc/order-svc-1";
+            *self.observed.lock().unwrap() = (index_at_hook, view_ready);
+        }
+    }
+
+    #[test]
+    fn catalog_index_is_published_after_apply_hook() {
+        let (db, _dir) = open_temp_consul_db();
+        let table_index = ConsulTableIndex::new();
+        let handler = ConsulRaftPluginHandler::new(table_index.clone());
+        let observed = Arc::new(std::sync::Mutex::new((0, false)));
+        let slot = handler.apply_hook();
+        *slot
+            .try_write()
+            .unwrap_or_else(|_| panic!("hook slot must be free")) =
+            Some(Arc::new(CatalogOrderProbeHook {
+                table_index: table_index.clone(),
+                observed: observed.clone(),
+            }));
+
+        let request = ConsulRaftRequest::CatalogRegister {
+            key: "public/order-svc/order-svc-1".to_string(),
+            registration_json: "{}".to_string(),
+        };
+        let payload = serde_json::to_vec(&request).expect("serialize request");
+        let response = handler.apply(&db, "CatalogRegister", &payload, 77);
+        assert!(response.success, "CatalogRegister must succeed");
+
+        let (index_at_hook, view_ready) = *observed.lock().unwrap();
+        assert!(view_ready, "apply hook must receive the registration");
+        assert_eq!(
+            index_at_hook, 1,
+            "table index must NOT be published before the hook updates the read view"
+        );
+        assert_eq!(
+            table_index.current_index(ConsulTable::Catalog),
+            77,
+            "table index must be published after the hook returns"
         );
     }
 

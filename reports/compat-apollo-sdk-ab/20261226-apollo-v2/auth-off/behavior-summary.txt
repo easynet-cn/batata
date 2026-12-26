@@ -1,0 +1,9 @@
+profile=auth-off baseline_cases=39 combo_cases=39
+BOTH_PASS=36
+BOTH_FAIL=0
+BOTH_SKIP=0
+BASE_ONLY=0
+COMBO_ONLY=0
+REGRESSION=0
+GAIN=3
+REVIEW=0

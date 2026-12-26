@@ -1,0 +1,52 @@
+run=20261226-apollo-v1
+note=advisory only; verdicts do not affect any gate
+--- images ---
+upstream_config=6f9ae29815154cb7ea6dcb51ff4df0317ec96c2a7dcc8776eb12933b8444b9a9
+batata=56112905185e937210d7e0468dc5ef1bec0b006fb2047da2fe6f9e60020cad6b
+baseline_rc=1
+[4m>>>> Executing external compose provider "/usr/local/bin/docker-compose". Please see podman-compose(1) for how to disable this message. <<<<
+
+[0mtime="2026-12-26T19:07:58+08:00" level=warning msg="The \"PORTAL_ENV_CONFIG\" variable is not set. Defaulting to a blank string."
+time="2026-12-26T19:07:58+08:00" level=warning msg="The \"CAPTURE_DIR\" variable is not set. Defaulting to a blank string."
+time="2026-12-26T19:07:58+08:00" level=warning msg="The \"RESULT_DIR\" variable is not set. Defaulting to a blank string."
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-proxy-1 Stopping 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-proxy-1 Stopped 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-proxy-1 Removing 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-proxy-1 Removed 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-portal-1 Stopping 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-config-1 Stopping 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-portal-1 Stopped 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-portal-1 Removing 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-portal-1 Removed 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-admin-1 Stopping 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-admin-1 Stopped 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-admin-1 Removing 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-admin-1 Removed 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-config-1 Stopped 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-config-1 Removing 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-config-1 Removed 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-mysql-1 Stopping 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-mysql-1 Stopped 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-mysql-1 Removing 
+ Container apolloab-auth-off-baseline-20261226-apollo-v1-mysql-1 Removed 
+ Volume apolloab-auth-off-baseline-20261226-apollo-v1_mysql-data Removing 
+ Network apolloab-auth-off-baseline-20261226-apollo-v1_apolloab Removing 
+ Volume apolloab-auth-off-baseline-20261226-apollo-v1_mysql-data Removed 
+ Network apolloab-auth-off-baseline-20261226-apollo-v1_apolloab Removed 
+batata_rc=0
+[4m>>>> Executing external compose provider "/usr/local/bin/docker-compose". Please see podman-compose(1) for how to disable this message. <<<<
+
+[0mtime="2026-12-26T19:08:36+08:00" level=warning msg="The \"RESULT_DIR\" variable is not set. Defaulting to a blank string."
+ Container apolloab-auth-off-batata-20261226-apollo-v1-batata-1 Stopping 
+ Container apolloab-auth-off-batata-20261226-apollo-v1-batata-1 Stopped 
+ Container apolloab-auth-off-batata-20261226-apollo-v1-batata-1 Removing 
+ Container apolloab-auth-off-batata-20261226-apollo-v1-batata-1 Removed 
+ Volume apolloab-auth-off-batata-20261226-apollo-v1_batata-data Removing 
+ Volume apolloab-auth-off-batata-20261226-apollo-v1_batata-data Removed 
+ Network apolloab-auth-off-batata-20261226-apollo-v1_apolloab Removing 
+ Network apolloab-auth-off-batata-20261226-apollo-v1_apolloab Removed 
+run=20261226-apollo-v1
+note=advisory only; verdicts do not affect any gate
+--- behaviour
+[auth-off] BOTH_PASS=36 BOTH_FAIL=0 BOTH_SKIP=0 BASE_ONLY=0 COMBO_ONLY=0 REGRESSION=0 GAIN=3 REVIEW=0
+[total] BOTH_PASS=36 BOTH_FAIL=0 BOTH_SKIP=0 BASE_ONLY=0 COMBO_ONLY=0 REGRESSION=0 GAIN=3 REVIEW=0

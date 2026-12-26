@@ -483,6 +483,7 @@ cmd_sdk_matrix() {
     BUILD=true
     ONLY=()
     SKIP=()
+    SUITES=()
     RUN_STANDALONE=false
     RUN_CLUSTER=false
     DEFAULT_RUN=false
@@ -494,11 +495,13 @@ cmd_sdk_matrix() {
                 sed -n '5,24p' "$0" | grep -E '^#   ' | sed 's/^#   //'
                 echo
                 echo "组合名: standalone-rock standalone-mysql standalone-postgres cluster-rock cluster-mysql cluster-postgres"
+                echo "套件名: --suites=consul-go --suites=consul-protocol (可重复，限定插件范围)"
                 return 0 ;;
             --standalone) RUN_STANDALONE=true ;;
             --cluster) RUN_CLUSTER=true ;;
             --only=*)  ONLY+=("${arg#*=}") ;;
             --skip=*)  SKIP+=("${arg#*=}") ;;
+            --suites=*) SUITES+=("${arg#*=}") ;;
             *) echo "未知参数: $arg"; return 1 ;;
         esac
     done
@@ -649,10 +652,53 @@ cmd_sdk_matrix() {
         return 1
     }
 
-    stop_servers() {
-        for pid in "${SERVER_PIDS[@]:-}"; do
-            kill "$pid" 2>/dev/null || true
+    # Terminate followers before the Raft leader. Killing the leader while
+    # followers are still alive lets a survivor detect leader loss and start a
+    # real election after all SDK suites have passed; the Raft health gate then
+    # reports a `steady_state_election` blocker for a clean teardown.
+    kill_server_pids_leaders_last() {
+        local count=${#SERVER_PIDS[@]:-}
+        [ "$count" -gt 0 ] || return 0
+        local leader_idx=-1 idx pid port body
+        # `cmd_sdk_matrix` sets COMBO_MODE per combination; `cmd_sdk_quick`
+        # sets MODE. Checking both is essential — otherwise the leader-last
+        # ordering silently degrades to killing node 1 (often the leader)
+        # first and triggers a spurious steady_state_election on teardown.
+        local effective_mode="${COMBO_MODE:-${MODE:-}}"
+        if [ "$count" -gt 1 ] && [ "$effective_mode" = "cluster" ]; then
+            for idx in 0 1 2; do
+                [ "$idx" -lt "$count" ] || break
+                port="${CLUSTER_NODE_PORTS[$idx]}"
+                body=$(curl -s --noproxy '*' --max-time 1 \
+                    "http://127.0.0.1:${port}/nacos/v3/admin/core/state" 2>/dev/null || echo '')
+                if printf '%s' "$body" | grep -q "\"raftLeader\":\"$((idx + 1))\""; then
+                    leader_idx=$idx
+                    break
+                fi
+            done
+            # If the leader could not be queried, stop in reverse node order
+            # (node 1, the most frequent leader, goes last).
+            [ "$leader_idx" -ge 0 ] || leader_idx=0
+        fi
+        for idx in $(seq 0 $((count - 1))); do
+            [ "$idx" -ne "$leader_idx" ] || continue
+            kill "${SERVER_PIDS[$idx]}" 2>/dev/null || true
         done
+        if [ "$leader_idx" -ge 0 ]; then
+            for idx in $(seq 0 $((count - 1))); do
+                [ "$idx" -ne "$leader_idx" ] || continue
+                pid="${SERVER_PIDS[$idx]}"
+                for _ in 1 2 3 4 5; do
+                    kill -0 "$pid" 2>/dev/null || break
+                    sleep 0.2
+                done
+            done
+            kill "${SERVER_PIDS[$leader_idx]}" 2>/dev/null || true
+        fi
+    }
+
+    stop_servers() {
+        kill_server_pids_leaders_last
         sleep 2
         # Include the Apollo ports: stop_servers() used to omit 18080/18090/
         # 18100, so a stray loopback listener there survived between combos
@@ -873,6 +919,12 @@ cmd_sdk_matrix() {
     SUITE_SECS=0
     run_suite_logged() { # <suite> <logfile> <cmd...>
         local _suite="$1" log="$2"; shift 2
+        if ! suite_enabled "$_suite"; then
+            : > "$log"
+            SUITE_RC=0
+            SUITE_SECS=0
+            return 0
+        fi
         local t0 t1 rc=0
         t0=$(date +%s)
         # `|| rc=$?` (not a bare call): under `set -e` a failing suite would
@@ -884,7 +936,21 @@ cmd_sdk_matrix() {
         SUITE_SECS=$(( t1 - t0 ))
     }
 
+    # Optional suite filter for plugin-scoped gates. With no --suites option
+    # every suite runs (default full-matrix behaviour). When selected, skipped
+    # suites leave an empty log and emit no results.tsv rows so the coverage
+    # gate can be anchored to the selected subset instead of the full matrix.
+    suite_enabled() {
+        [ "${#SUITES[@]}" -eq 0 ] && return 0
+        local want
+        for want in "${SUITES[@]}"; do
+            [ "$want" = "$1" ] && return 0
+        done
+        return 1
+    }
+
     emit_suite_report() { # <suite> <logfile> <combo> <secs>
+        suite_enabled "$1" || return 0
         mkdir -p "${SDK_REPORT_DIR}/$3"
         bash "${SCRIPT_DIR}/gen_sdk_report.sh" "$1" "$2" \
             "${SDK_REPORT_DIR}/$3/$1.md" "$3" "${4:-}" \

@@ -1,0 +1,17 @@
+{
+  "duration_s": 30,
+  "index_regressions": 0,
+  "ok": true,
+  "queries": 933636,
+  "query_err": 0,
+  "query_p50_ms": 0.96,
+  "query_p95_ms": 1.651,
+  "query_p99_ms": 2.074,
+  "watch_err": 0,
+  "watch_events": 0,
+  "server": {
+    "peak_cpu": 278.15,
+    "peak_mem_mb": 193.1,
+    "samples": 6
+  }
+}

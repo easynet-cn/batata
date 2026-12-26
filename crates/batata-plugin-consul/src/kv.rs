@@ -556,22 +556,27 @@ impl ConsulKVService {
     // Internal helpers
     // ========================================================================
 
-    /// Get the next index.
+    /// Allocate the next index without publishing it to KV watchers.
     ///
     /// In standalone mode this advances the shared KVS table index so every
     /// `ModifyIndex` and `X-Consul-Index` share a single upstream-equivalent
     /// sequence; in cluster mode the FSM rewrites `ModifyIndex` with the
-    /// committed Raft log index.
-    fn next_index(&self, key: &str) -> u64 {
+    /// committed Raft log index. Publishing the key-scoped index is deferred
+    /// until after RocksDB confirms the write (`publish_kv_key`) so a blocking
+    /// query can never observe a new index with the old value.
+    fn next_index(&self) -> u64 {
         match self.index_provider.as_ref() {
-            Some(provider) => {
-                let index = provider.increment(ConsulTable::KVS);
-                if !key.is_empty() {
-                    provider.observe_kv_key(key, index);
-                }
-                index
-            }
+            Some(provider) => provider.increment(ConsulTable::KVS),
             None => self.index.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        }
+    }
+
+    /// Publish a key's committed `ModifyIndex` to scoped blocking queries.
+    /// Must be called only after the corresponding RocksDB write succeeds.
+    fn publish_kv_key(&self, key: &str, index: u64) {
+        if let Some(provider) = self.index_provider.as_ref() {
+            provider.observe_kv_key(key, index);
+            provider.notify_kv_key(key);
         }
     }
 
@@ -652,7 +657,12 @@ impl ConsulKVService {
         let db = self.db.clone();
         let key = key.to_string();
         let stored = stored.clone();
-        batata_common::blocking::run_blocking(move || Self::write_stored(&db, &key, &stored)).await
+        let modify_index = stored.pair.modify_index;
+        let notify_key = key.clone();
+        batata_common::blocking::run_blocking(move || Self::write_stored(&db, &key, &stored)).await;
+        // Only now that RocksDB holds the new value may scoped blocking
+        // queries observe this key's new ModifyIndex.
+        self.publish_kv_key(&notify_key, modify_index);
     }
 
     /// Write a stored KV entry into a WriteBatch
@@ -779,7 +789,7 @@ impl ConsulKVService {
         encoded_value: Option<String>,
         flags: Option<u64>,
     ) -> StoredKV {
-        let index = self.next_index(key);
+        let index = self.next_index();
         let now = current_timestamp();
 
         if let Some(mut existing) = self.get_stored_async(key).await {
@@ -913,7 +923,7 @@ impl ConsulKVService {
     ) -> Result<bool, String> {
         if let Some(mut existing) = self.get_stored_async(&key).await {
             if existing.pair.modify_index == cas_index {
-                existing.pair.modify_index = self.next_index(&key);
+                existing.pair.modify_index = self.next_index();
                 existing.pair.value = Some(BASE64.encode(value.as_bytes()));
                 if let Some(f) = flags {
                     existing.pair.flags = f;
@@ -965,7 +975,7 @@ impl ConsulKVService {
             None => stored.pair.lock_index += 1,
         }
         stored.pair.session = Some(session_id.to_string());
-        stored.pair.modify_index = self.next_index(key);
+        stored.pair.modify_index = self.next_index();
         stored.modified_at = current_timestamp();
 
         if self.raft_node.is_some() {
@@ -988,6 +998,7 @@ impl ConsulKVService {
         self.db
             .write(batch)
             .map_err(|e| format!("failed to acquire session on '{}': {}", key, e))?;
+        self.publish_kv_key(key, stored.pair.modify_index);
         self.notify.notify_waiters();
         Ok(true)
     }
@@ -1006,7 +1017,7 @@ impl ConsulKVService {
             return Ok(false);
         }
         stored.pair.session = None;
-        stored.pair.modify_index = self.next_index(key);
+        stored.pair.modify_index = self.next_index();
         stored.modified_at = current_timestamp();
 
         if self.raft_node.is_some() {
@@ -1029,6 +1040,7 @@ impl ConsulKVService {
         self.db
             .write(batch)
             .map_err(|e| format!("failed to release session on '{}': {}", key, e))?;
+        self.publish_kv_key(key, stored.pair.modify_index);
         self.notify.notify_waiters();
         Ok(true)
     }
@@ -1270,7 +1282,7 @@ impl ConsulKVService {
         }
 
         stored.pair.session = Some(session_id.to_string());
-        stored.pair.modify_index = self.next_index(key);
+        stored.pair.modify_index = self.next_index();
         stored.modified_at = current_timestamp();
 
         if let Some(ref raft) = self.raft_node {
@@ -1300,6 +1312,7 @@ impl ConsulKVService {
                 error!("Failed to acquire session on '{}': {}", key, e);
                 return false;
             }
+            self.publish_kv_key(key, stored.pair.modify_index);
             self.notify.notify_waiters();
             true
         }
@@ -1338,7 +1351,7 @@ impl ConsulKVService {
         }
 
         stored.pair.session = None;
-        stored.pair.modify_index = self.next_index(key);
+        stored.pair.modify_index = self.next_index();
         stored.modified_at = current_timestamp();
 
         if let Some(ref raft) = self.raft_node {
@@ -1377,6 +1390,7 @@ impl ConsulKVService {
                 return false;
             }
 
+            self.publish_kv_key(key, stored.pair.modify_index);
             self.notify.notify_waiters();
             true
         }
@@ -1421,7 +1435,7 @@ impl ConsulKVService {
                 && stored.pair.session.as_deref() == Some(session_id)
             {
                 stored.pair.session = None;
-                stored.pair.modify_index = self.next_index(kv_key);
+                stored.pair.modify_index = self.next_index();
                 stored.modified_at = current_timestamp();
                 if let Ok(json) = serde_json::to_string(&stored) {
                     updates.push((kv_key.to_string(), json));
@@ -1465,6 +1479,14 @@ impl ConsulKVService {
             if let Err(e) = self.db.write(batch) {
                 error!("Failed to release session '{}': {}", session_id, e);
                 return;
+            }
+            if let Some(provider) = self.index_provider.as_ref() {
+                for (kv_key, json) in &updates {
+                    if let Ok(stored) = serde_json::from_str::<StoredKV>(json) {
+                        provider.observe_kv_key(kv_key, stored.pair.modify_index);
+                    }
+                }
+                provider.notify_all_kv();
             }
             self.notify.notify_waiters();
         }
@@ -1550,7 +1572,7 @@ impl ConsulKVService {
             };
         }
 
-        let index = self.next_index("");
+        let index = self.next_index();
         let result = match apply_kv_transaction_ops(&self.db, &ops, index) {
             Ok(result) => result,
             Err(e) => return txn_write_failure(0, &e),
@@ -2437,12 +2459,14 @@ pub async fn put_kv(
     // `raft_write_unavailable` records the error counter for the 503 path.
     crate::api_metrics::incr_endpoint("kv_put", "success");
     if success && !kv_service.is_replicated() {
-        // Standalone writes already allocate their ModifyIndex from the shared
-        // provider via `next_index()`; avoid advancing the index twice.
+        // Standalone writes with a shared provider allocate their ModifyIndex
+        // via `next_index()` and publish the scoped key index after the RocksDB
+        // commit in `put_stored_async`; avoid advancing/waking twice. Isolated
+        // tests without a provider on the service still use the route's index.
         if !kv_service.has_index_provider() {
             index_provider.increment(ConsulTable::KVS);
+            index_provider.notify_kv_key(&key);
         }
-        index_provider.notify_kv_key(&key);
     }
     let meta = ConsulResponseMeta::new(kv_service.kvs_high_water(&index_provider));
     consul_ok(&meta).json(success)
@@ -2815,6 +2839,63 @@ pub async fn import_kv(
 #[cfg(test)]
 mod tests {
     use actix_web::{App, http::StatusCode, web};
+
+    #[tokio::test]
+    async fn kv_key_index_publishes_only_committed_values() {
+        let (db, _dir) = super::open_temp_consul_db();
+        let idx = ConsulIndexProvider::new();
+        idx.attach_db(db.clone()).expect("attach index db");
+        let kv = ConsulKVService::with_rocks(db).with_index_provider(idx.clone());
+        for version in 1..=25 {
+            let value = format!("v{version}");
+            let pair = kv
+                .try_put("vis/key".to_string(), &value, None)
+                .await
+                .expect("put");
+            let stored = kv
+                .get_stored_async("vis/key")
+                .await
+                .expect("committed KV entry");
+            assert_eq!(stored.pair.value, pair.value);
+            assert_eq!(
+                idx.kv_key_index("vis/key"),
+                pair.modify_index,
+                "key-scoped index must never lead the committed RocksDB value"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn session_lock_writes_publish_key_index_after_commit() {
+        let (db, _dir) = super::open_temp_consul_db();
+        let idx = ConsulIndexProvider::new();
+        idx.attach_db(db.clone()).expect("attach index db");
+        let kv = ConsulKVService::with_rocks(db).with_index_provider(idx.clone());
+        let sid = "session-lock-index";
+        assert!(
+            kv.try_put_and_acquire("lock/key", "v1", None, sid)
+                .await
+                .expect("acquire")
+        );
+        let pair = kv
+            .get_stored_async("lock/key")
+            .await
+            .expect("committed acquire");
+        assert_eq!(pair.pair.session.as_deref(), Some(sid));
+        assert_eq!(idx.kv_key_index("lock/key"), pair.pair.modify_index);
+
+        assert!(
+            kv.try_put_and_release("lock/key", "v2", None, sid)
+                .await
+                .expect("release")
+        );
+        let pair = kv
+            .get_stored_async("lock/key")
+            .await
+            .expect("committed release");
+        assert_eq!(pair.pair.session, None);
+        assert_eq!(idx.kv_key_index("lock/key"), pair.pair.modify_index);
+    }
 
     #[tokio::test]
     async fn persistent_db_restores_kv_after_reopen() {

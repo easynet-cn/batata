@@ -1,0 +1,285 @@
+{
+  "tag": "up-v2",
+  "app": "num-up-v2-7567bc21",
+  "ns": "ns-41d5ab44",
+  "checks": {
+    "create_app": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-length": "0",
+        "date": "Sat, 26 Dec 2026 11:49:48 GMT",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "SAMEORIGIN",
+        "x-xss-protection": "0",
+        "connection": "close"
+      },
+      "body": "",
+      "elapsed_ms": 62.42
+    },
+    "create_ns": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json;charset=UTF-8",
+        "date": "Sat, 26 Dec 2026 11:49:48 GMT",
+        "expires": "0",
+        "pragma": "no-cache",
+        "vary": "accept-encoding",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "SAMEORIGIN",
+        "x-xss-protection": "0",
+        "connection": "close",
+        "transfer-encoding": "chunked"
+      },
+      "body": {
+        "dataChangeCreatedBy": "test",
+        "dataChangeLastModifiedBy": "test",
+        "dataChangeCreatedTime": "2026-12-26T19:49:48.612+0800",
+        "dataChangeLastModifiedTime": "2026-12-26T19:49:48.612+0800",
+        "name": "ns-41d5ab44",
+        "appId": "num-up-v2-7567bc21",
+        "format": "properties",
+        "isPublic": false,
+        "appendNamespacePrefix": true,
+        "comment": ""
+      },
+      "elapsed_ms": 22.93
+    },
+    "poll_initial": {
+      "status": -1,
+      "headers": {},
+      "body": null,
+      "elapsed_ms": 3001.2
+    },
+    "create_item_1": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json;charset=UTF-8",
+        "date": "Sat, 26 Dec 2026 11:49:51 GMT",
+        "expires": "0",
+        "pragma": "no-cache",
+        "vary": "accept-encoding",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "SAMEORIGIN",
+        "x-xss-protection": "0",
+        "connection": "close",
+        "transfer-encoding": "chunked"
+      },
+      "body": {
+        "key": "k1",
+        "value": "v1",
+        "type": 0,
+        "comment": "Test item",
+        "lineNum": 1,
+        "dataChangeCreatedBy": "test",
+        "dataChangeLastModifiedBy": "test",
+        "dataChangeCreatedTime": "2026-12-26T19:49:51.650+0800",
+        "dataChangeLastModifiedTime": "2026-12-26T19:49:51.650+0800"
+      },
+      "elapsed_ms": 26.72
+    },
+    "release_1": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json;charset=UTF-8",
+        "date": "Sat, 26 Dec 2026 11:49:51 GMT",
+        "expires": "0",
+        "pragma": "no-cache",
+        "vary": "accept-encoding",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "SAMEORIGIN",
+        "x-xss-protection": "0",
+        "connection": "close",
+        "transfer-encoding": "chunked"
+      },
+      "body": {
+        "dataChangeCreatedBy": "test",
+        "dataChangeLastModifiedBy": "test",
+        "dataChangeCreatedTime": "2026-12-26T19:49:51.666+0800",
+        "dataChangeLastModifiedTime": "2026-12-26T19:49:51.666+0800",
+        "id": 1071,
+        "appId": "num-up-v2-7567bc21",
+        "clusterName": "default",
+        "namespaceName": "ns-41d5ab44",
+        "name": "r1",
+        "configurations": {
+          "k1": "v1"
+        },
+        "comment": "c1"
+      },
+      "elapsed_ms": 19.14
+    },
+    "config_1": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-length": "156",
+        "content-type": "application/json;charset=UTF-8",
+        "date": "Sat, 26 Dec 2026 11:49:51 GMT",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "SAMEORIGIN",
+        "x-xss-protection": "0",
+        "connection": "close"
+      },
+      "body": {
+        "appId": "num-up-v2-7567bc21",
+        "cluster": "default",
+        "namespaceName": "ns-41d5ab44",
+        "configurations": {
+          "k1": "v1"
+        },
+        "releaseKey": "20261226194951-1cfad40d984d443c"
+      },
+      "elapsed_ms": 3.22
+    },
+    "poll_after_release_1": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-length": "126",
+        "content-type": "application/json;charset=UTF-8",
+        "date": "Sat, 26 Dec 2026 11:49:51 GMT",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "SAMEORIGIN",
+        "x-xss-protection": "0",
+        "connection": "close"
+      },
+      "body": [
+        {
+          "namespaceName": "ns-41d5ab44",
+          "notificationId": 1071,
+          "messages": {
+            "details": {
+              "num-up-v2-7567bc21+default+ns-41d5ab44": 1071
+            }
+          }
+        }
+      ],
+      "elapsed_ms": 145.19
+    },
+    "poll_no_change": {
+      "status": -1,
+      "headers": {},
+      "body": null,
+      "elapsed_ms": 3001.42
+    },
+    "update_item_2": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-length": "0",
+        "date": "Sat, 26 Dec 2026 11:49:55 GMT",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "SAMEORIGIN",
+        "x-xss-protection": "0",
+        "connection": "close"
+      },
+      "body": "",
+      "elapsed_ms": 28.22
+    },
+    "release_2": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json;charset=UTF-8",
+        "date": "Sat, 26 Dec 2026 11:49:55 GMT",
+        "expires": "0",
+        "pragma": "no-cache",
+        "vary": "accept-encoding",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "SAMEORIGIN",
+        "x-xss-protection": "0",
+        "connection": "close",
+        "transfer-encoding": "chunked"
+      },
+      "body": {
+        "dataChangeCreatedBy": "test",
+        "dataChangeLastModifiedBy": "test",
+        "dataChangeCreatedTime": "2026-12-26T19:49:55.467+0800",
+        "dataChangeLastModifiedTime": "2026-12-26T19:49:55.467+0800",
+        "id": 1072,
+        "appId": "num-up-v2-7567bc21",
+        "clusterName": "default",
+        "namespaceName": "ns-41d5ab44",
+        "name": "r2",
+        "configurations": {
+          "k1": "v2"
+        },
+        "comment": "c2"
+      },
+      "elapsed_ms": 15.97
+    },
+    "long_poll_wake": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-length": "126",
+        "content-type": "application/json;charset=UTF-8",
+        "date": "Sat, 26 Dec 2026 11:49:55 GMT",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "SAMEORIGIN",
+        "x-xss-protection": "0",
+        "connection": "close"
+      },
+      "body": [
+        {
+          "namespaceName": "ns-41d5ab44",
+          "notificationId": 1072,
+          "messages": {
+            "details": {
+              "num-up-v2-7567bc21+default+ns-41d5ab44": 1072
+            }
+          }
+        }
+      ],
+      "elapsed_ms": 1012.44
+    },
+    "config_2": {
+      "status": 200,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-length": "156",
+        "content-type": "application/json;charset=UTF-8",
+        "date": "Sat, 26 Dec 2026 11:49:55 GMT",
+        "expires": "0",
+        "pragma": "no-cache",
+        "x-content-type-options": "nosniff",
+        "x-frame-options": "SAMEORIGIN",
+        "x-xss-protection": "0",
+        "connection": "close"
+      },
+      "body": {
+        "appId": "num-up-v2-7567bc21",
+        "cluster": "default",
+        "namespaceName": "ns-41d5ab44",
+        "configurations": {
+          "k1": "v2"
+        },
+        "releaseKey": "20261226194955-1cfad40d984d443d"
+      },
+      "elapsed_ms": 4.91
+    },
+    "poll_after_release_2": {
+      "status": -1,
+      "headers": {},
+      "body": null,
+      "elapsed_ms": 3002.52
+    }
+  },
+  "notification_1": 1071,
+  "notification_2": 1072,
+  "watch_key": "num-up-v2-7567bc21+default+ns-41d5ab44"
+}

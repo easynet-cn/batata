@@ -1,0 +1,18 @@
+{
+  "app_p50_ms": 2.957,
+  "app_p99_ms": 8.635,
+  "apps": 100,
+  "elapsed_s": 1.07,
+  "error_count": 0,
+  "errors": null,
+  "item_p50_ms": 1.017,
+  "item_p99_ms": 2.773,
+  "items": 10000,
+  "namespaces": 1000,
+  "ns_p50_ms": 1.097,
+  "ns_p99_ms": 2.845,
+  "ok": true,
+  "release_p50_ms": 1.224,
+  "release_p99_ms": 2.598,
+  "watchers_started": 1000
+}

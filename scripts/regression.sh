@@ -22,6 +22,7 @@
 #   ./scripts/regression.sh --perf-gate     # ... and let a perf drop block
 #   ./scripts/regression.sh --perf-capture  # record this machine's anchors
 #   ./scripts/regression.sh --only unit     # single stage
+#   ./scripts/regression.sh --plugin=consul # scoped pre-commit gate for one plugin
 #   ./scripts/regression.sh --list          # show stages per level
 #
 # Levels:
@@ -147,6 +148,36 @@ FULL_CRATES=(
 # stage below, not silently dropped. Keep this allowlist explicit.
 UNIT_STAGE_EXCLUSIONS=(batata-integration-tests)
 
+# Plugin-scoped gate (--plugin=<consul|apollo|nacos>).
+#
+# A single-plugin change should not require an 80+ minute `--full` gate before
+# it can be checked locally. This scope selects only that plugin's unit crates,
+# live-server integration suites, and matrix SDK suites, and anchors the matrix
+# result-status gate to the same filtered suite subset. It is a fast pre-commit
+# gate, NOT a release certification: always run `--full` before merge/push.
+PLUGIN_SCOPE=""
+plugin_units() {
+    case "$PLUGIN_SCOPE" in
+        consul) echo "batata-plugin-consul batata-consul-client batata-plugin batata-consistency" ;;
+        apollo) echo "batata-plugin-apollo batata-plugin" ;;
+        nacos)  echo "batata-config batata-naming batata-client batata-maintainer-client batata-plugin batata-consistency" ;;
+    esac
+}
+plugin_integration_suites() {
+    case "$PLUGIN_SCOPE" in
+        consul) echo "consul" ;;
+        apollo) echo "" ;;
+        nacos)  echo "rust nacos" ;;
+    esac
+}
+plugin_matrix_suites() {
+    case "$PLUGIN_SCOPE" in
+        consul) echo "consul-go consul-protocol batata-consul-client" ;;
+        apollo) echo "apollo-java java-protocol" ;;
+        nacos)  echo "nacos-java nacos-go java-protocol batata-client batata-maintainer" ;;
+    esac
+}
+
 LEVEL=quick
 RUN_PERF=0
 PERF_GATE=0
@@ -162,12 +193,19 @@ while [ $# -gt 0 ]; do
         --perf-gate) RUN_PERF=1; PERF_GATE=1 ;;
         --perf-capture) RUN_PERF=1; PERF_CAPTURE=1 ;;
         --only)     ONLY="${2:-}"; shift ;;
+        --plugin=*) PLUGIN_SCOPE="${1#*=}" ;;
+        --plugin)   PLUGIN_SCOPE="${2:-}"; shift ;;
         --list)     LIST_ONLY=1 ;;
         -h|--help)  LIST_ONLY=1 ;;
         *)          echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
 done
+
+case "${PLUGIN_SCOPE:-}" in
+    ''|consul|apollo|nacos) ;;
+    *) echo "unknown plugin scope: ${PLUGIN_SCOPE} (expected consul|apollo|nacos)" >&2; exit 2 ;;
+esac
 
 if [ "$LIST_ONLY" = 1 ]; then
     cat <<'EOF'
@@ -178,6 +216,7 @@ stages per level
   --perf    perf (additive, any level; advisory unless --perf-gate)
   --perf-capture  record this machine's anchors instead of comparing
   --only <stage> runs a single stage
+  --plugin <consul|apollo|nacos>  scoped pre-commit gate (precedes --full)
 EOF
     exit 0
 fi
@@ -211,7 +250,7 @@ report_header() {
     {
         echo "# Batata regression gate — ${RUN_ID}"
         echo
-        echo "- Level: \`${LEVEL}\`$([ "$RUN_PERF" = 1 ] && echo ' + perf')"
+        echo "- Level: \`${LEVEL}\`$([ "$RUN_PERF" = 1 ] && echo ' + perf')$([ -n "${PLUGIN_SCOPE:-}" ] && echo " (plugin=${PLUGIN_SCOPE})")"
         echo "- Commit: \`${commit}\`${dirty}"
         echo "- Host: $(uname -s) $(uname -m)"
         echo "- Started: $(date '+%Y-%m-%d %H:%M:%S')"
@@ -556,6 +595,10 @@ unit_crates() {
         echo "${REGRESSION_CRATES}"
         return
     fi
+    if [ -n "${PLUGIN_SCOPE:-}" ]; then
+        plugin_units
+        return
+    fi
     echo "${CORE_CRATES[@]}"
     case "$LEVEL" in
         standard|full) printf ' %s' "${STANDARD_CRATES[@]}"; echo ;;
@@ -746,9 +789,17 @@ stage_integration() {
     should_run integration || return 0
     STAGE_START=$(date +%s)
     local suites="rust"
-    case "$LEVEL" in
-        standard|full) suites="rust nacos consul" ;;
-    esac
+    if [ -n "${PLUGIN_SCOPE:-}" ]; then
+        suites=$(plugin_integration_suites)
+        if [ -z "$suites" ]; then
+            stage_end integration 0 "skipped (plugin=${PLUGIN_SCOPE})"
+            return 0
+        fi
+    else
+        case "$LEVEL" in
+            standard|full) suites="rust nacos consul" ;;
+        esac
+    fi
 
     ensure_server_binary || record_failure integration "batata-server failed to build"
 
@@ -871,10 +922,23 @@ EOF
 # ---------------------------------------------------------------------------
 stage_matrix() {
     should_run matrix || return 0
-    [ "$LEVEL" = full ] || return 0
+    [ "$LEVEL" = full ] || [ -n "${PLUGIN_SCOPE:-}" ] || return 0
     STAGE_START=$(date +%s)
     local log="$LOG_DIR/matrix.log"
-    bash "${SCRIPT_DIR}/test.sh" sdk --matrix > "$log" 2>&1
+    local -a suite_args=()
+    local baseline="$MATRIX_BASELINE"
+    if [ -n "${PLUGIN_SCOPE:-}" ]; then
+        local s suite_filter=""
+        for s in $(plugin_matrix_suites); do
+            suite_args+=(--suites="$s")
+            suite_filter="${suite_filter}${s}|"
+        done
+        # Anchor the result-status gate to the selected suites only.
+        baseline="$LOG_DIR/matrix-scope-baseline.txt"
+        awk -F'|' -v sel="^(${suite_filter%|})$" 'NF>=3 && $2 ~ sel' \
+            "$MATRIX_BASELINE" > "$baseline"
+    fi
+    bash "${SCRIPT_DIR}/test.sh" sdk --matrix ${suite_args[@]+"${suite_args[@]}"} > "$log" 2>&1
     local rc=$?
     if [ $rc -ne 0 ]; then
         local items
@@ -893,8 +957,8 @@ stage_matrix() {
     # and the TSV's result fields are what make "the DB backends are covered
     # and green" a claim the gate can actually verify.
     local tsv="${ROOT}/reports/sdk/latest/results.tsv"
-    if [ ! -f "$MATRIX_BASELINE" ]; then
-        echo "    missing $MATRIX_BASELINE — record anchors after a green run"
+    if [ ! -f "$baseline" ]; then
+        echo "    missing $baseline — record anchors after a green run"
         stage_end matrix $rc "6 combinations (no coverage baseline)"
         return 0
     fi
@@ -904,7 +968,7 @@ stage_matrix() {
         return 0
     fi
     local result_log="$LOG_DIR/matrix-results.log"
-    matrix_result_gate "$MATRIX_BASELINE" "$tsv" > "$result_log"
+    matrix_result_gate "$baseline" "$tsv" > "$result_log"
     local kind key a b missing=0 shrunk=0 result_bad=0
     while IFS='|' read -r kind key a b; do
         case "$kind" in
@@ -954,7 +1018,7 @@ stage_matrix() {
         record_failure matrix "raft health: ${health_summary}"
         rc=1
     fi
-    stage_end matrix $rc "6 combinations"
+    stage_end matrix $rc "6 combinations$([ -n "${PLUGIN_SCOPE:-}" ] && echo ", plugin=${PLUGIN_SCOPE} suites=$(plugin_matrix_suites | tr ' ' ',')")"
 }
 
 # ---------------------------------------------------------------------------

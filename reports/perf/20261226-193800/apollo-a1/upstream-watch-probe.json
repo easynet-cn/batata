@@ -1,0 +1,9 @@
+{
+  "index_regressions": 0,
+  "missed": 0,
+  "ok": true,
+  "rounds": 20,
+  "wake_p50_ms": 900.611,
+  "wake_p95_ms": 907.811,
+  "wake_p99_ms": 907.811
+}

@@ -1,0 +1,12 @@
+-------------------------------------------------------------------------------
+Test set: io.batata.tests.ApolloGrayReleaseTest
+-------------------------------------------------------------------------------
+Tests run: 1, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 0.187 s <<< FAILURE! -- in io.batata.tests.ApolloGrayReleaseTest
+io.batata.tests.ApolloGrayReleaseTest.testGrayReleaseByLabel -- Time elapsed: 0.185 s <<< ERROR!
+java.lang.IllegalStateException: createBranch failed: 400 {"exception":"com.ctrip.framework.apollo.common.exception.BadRequestException","message":"operator should not be null or empty","status":400,"timestamp":"2026-12-26T19:07:57.041528572"}
+	at io.batata.tests.ApolloIntegrationHelper.createBranch(ApolloIntegrationHelper.java:93)
+	at io.batata.tests.ApolloGrayReleaseTest.testGrayReleaseByLabel(ApolloGrayReleaseTest.java:42)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+

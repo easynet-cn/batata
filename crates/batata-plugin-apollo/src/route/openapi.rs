@@ -54,8 +54,11 @@ pub struct OpenAppNamespaceDTO {
     #[serde(default = "default_format")]
     /// The `format` field.
     pub format: String,
-    #[serde(default = "default_is_public")]
-    /// The `is_public` field.
+    #[serde(default = "default_is_public", alias = "public")]
+    /// The `is_public` field. Upstream Spring/Jackson exposes the bean property
+    /// as `public` (while the official Java OpenAPI client sends `isPublic`),
+    /// so accept both spellings to avoid defaulting a private namespace to
+    /// public and prefixing it with the org id.
     pub is_public: bool,
     #[serde(default)]
     /// The `comment` field.

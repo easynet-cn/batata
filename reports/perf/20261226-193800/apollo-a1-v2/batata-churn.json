@@ -1,0 +1,14 @@
+{
+  "elapsed_s": 2.857,
+  "index_regressions": 0,
+  "missed_wakes": 0,
+  "ok": true,
+  "publish_p50_ms": 1.375,
+  "publish_p99_ms": 1.825,
+  "publishes": 50,
+  "wake_p50_ms": 3.794,
+  "wake_p95_ms": 4.398,
+  "wake_p99_ms": 4.928,
+  "watch_err": 0,
+  "watch_events": 0
+}

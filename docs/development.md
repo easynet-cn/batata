@@ -31,6 +31,33 @@ cargo clippy --workspace
 cargo doc --workspace --open
 ```
 
+## Regression gate discipline
+
+```bash
+./scripts/regression.sh                     # quick pre-commit gate
+./scripts/regression.sh --plugin=consul     # scoped pre-commit gate (consul|apollo|nacos)
+./scripts/regression.sh --full              # authoritative release gate (~80 min)
+./scripts/regression.sh --only <stage>      # single stage
+```
+
+`--plugin=<name>` selects only that plugin's unit crates, live-server
+integration suites, and matrix SDK suites, and anchors the matrix result-status
+gate to the same filtered suite subset (`scripts/test.sh sdk --matrix
+--suites=...`). It is a fast local check, **not** a substitute for `--full`.
+
+When any gate goes red, **stop and diagnose before rerunning**:
+
+1. Classify the blockers into independent problems; derived entries (combination
+   names, result-status summaries) are not separate defects.
+2. Find the root cause in code or test scaffolding and confirm whether it is a
+   real race or a harness/teardown artifact.
+3. Apply the fix and reproduce it with a targeted high-frequency test or the
+   affected matrix combination only.
+4. Only then run `--full` to certify the complete tree.
+
+Rerunning `--full` on unchanged code does not verify a fix. Even if it happens
+to pass, that only samples timing jitter and can mask a reproducible race.
+
 ### Date/time compatibility
 
 Date/time handling uses the `time` crate. `batata_common::datetime` keeps the

@@ -1,0 +1,54 @@
+run=20261226-apollo-wire-v2
+note=advisory only; verdicts do not affect any gate
+--- images ---
+upstream_config=6f9ae29815154cb7ea6dcb51ff4df0317ec96c2a7dcc8776eb12933b8444b9a9
+batata=d96d9c65bf737e044551734449834cd0e3717916911751d0bcc7f44e3bea110d
+baseline_suite_rc=1
+baseline_capture_records=286
+[4m>>>> Executing external compose provider "/usr/local/bin/docker-compose". Please see podman-compose(1) for how to disable this message. <<<<
+
+[0mtime="2026-12-26T19:53:18+08:00" level=warning msg="The \"CAPTURE_DIR\" variable is not set. Defaulting to a blank string."
+time="2026-12-26T19:53:18+08:00" level=warning msg="The \"RESULT_DIR\" variable is not set. Defaulting to a blank string."
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-proxy-1 Stopping 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-proxy-1 Stopped 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-proxy-1 Removing 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-proxy-1 Removed 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-portal-1 Stopping 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-config-1 Stopping 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-portal-1 Stopped 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-portal-1 Removing 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-portal-1 Removed 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-admin-1 Stopping 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-admin-1 Stopped 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-admin-1 Removing 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-admin-1 Removed 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-config-1 Stopped 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-config-1 Removing 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-config-1 Removed 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-mysql-1 Stopping 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-mysql-1 Stopped 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-mysql-1 Removing 
+ Container apolloab-wire-baseline-20261226-apollo-wire-v2-mysql-1 Removed 
+ Volume apolloab-wire-baseline-20261226-apollo-wire-v2_mysql-data Removing 
+ Volume apolloab-wire-baseline-20261226-apollo-wire-v2_mysql-data Removed 
+ Network apolloab-wire-baseline-20261226-apollo-wire-v2_apolloab Removing 
+ Network apolloab-wire-baseline-20261226-apollo-wire-v2_apolloab Removed 
+batata_suite_rc=0
+batata_capture_records=307
+[4m>>>> Executing external compose provider "/usr/local/bin/docker-compose". Please see podman-compose(1) for how to disable this message. <<<<
+
+[0mtime="2026-12-26T19:53:58+08:00" level=warning msg="The \"CAPTURE_DIR\" variable is not set. Defaulting to a blank string."
+time="2026-12-26T19:53:58+08:00" level=warning msg="The \"RESULT_DIR\" variable is not set. Defaulting to a blank string."
+ Container apolloab-wire-batata-20261226-apollo-wire-v2-proxy-1 Stopping 
+ Container apolloab-wire-batata-20261226-apollo-wire-v2-proxy-1 Stopped 
+ Container apolloab-wire-batata-20261226-apollo-wire-v2-proxy-1 Removing 
+ Container apolloab-wire-batata-20261226-apollo-wire-v2-proxy-1 Removed 
+ Container apolloab-wire-batata-20261226-apollo-wire-v2-batata-1 Stopping 
+ Container apolloab-wire-batata-20261226-apollo-wire-v2-batata-1 Stopped 
+ Container apolloab-wire-batata-20261226-apollo-wire-v2-batata-1 Removing 
+ Container apolloab-wire-batata-20261226-apollo-wire-v2-batata-1 Removed 
+ Volume apolloab-wire-batata-20261226-apollo-wire-v2_batata-data Removing 
+ Volume apolloab-wire-batata-20261226-apollo-wire-v2_batata-data Removed 
+ Network apolloab-wire-batata-20261226-apollo-wire-v2_apolloab Removing 
+ Network apolloab-wire-batata-20261226-apollo-wire-v2_apolloab Removed 
+[auth-off] SEMANTIC_EQUAL=65 RAW_EQUAL=5 COMBO_ONLY=113 BASELINE_ONLY=61 COUNT_LESS=2 COUNT_MORE=2

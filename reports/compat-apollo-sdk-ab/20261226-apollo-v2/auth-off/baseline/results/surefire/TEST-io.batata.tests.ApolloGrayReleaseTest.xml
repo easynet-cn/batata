@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report-3.0.xsd" version="3.0" name="io.batata.tests.ApolloGrayReleaseTest" time="0.185" tests="1" errors="1" skipped="0" failures="0">
+  <properties>
+    <property name="java.specification.version" value="21"/>
+    <property name="sun.jnu.encoding" value="UTF-8"/>
+    <property name="apollo.openapi.url" value="http://proxy:8080"/>
+    <property name="java.class.path" value="/root/.m2/org/apache/maven/surefire/surefire-booter/3.2.5/surefire-booter-3.2.5.jar:/root/.m2/org/apache/maven/surefire/surefire-api/3.2.5/surefire-api-3.2.5.jar:/root/.m2/org/apache/maven/surefire/surefire-logger-api/3.2.5/surefire-logger-api-3.2.5.jar:/root/.m2/org/apache/maven/surefire/surefire-shared-utils/3.2.5/surefire-shared-utils-3.2.5.jar:/root/.m2/org/apache/maven/surefire/surefire-extensions-spi/3.2.5/surefire-extensions-spi-3.2.5.jar:/app/target/test-classes:/app/target/classes:/root/.m2/com/ctrip/framework/apollo/apollo-openapi/2.5.0/apollo-openapi-2.5.0.jar:/root/.m2/com/ctrip/framework/apollo/apollo-core/2.5.0/apollo-core-2.5.0.jar:/root/.m2/com/google/code/gson/gson/2.8.9/gson-2.8.9.jar:/root/.m2/com/google/guava/guava/32.0.0-jre/guava-32.0.0-jre.jar:/root/.m2/com/google/guava/failureaccess/1.0.1/failureaccess-1.0.1.jar:/root/.m2/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/root/.m2/com/google/code/findbugs/jsr305/3.0.2/jsr305-3.0.2.jar:/root/.m2/org/checkerframework/checker-qual/3.33.0/checker-qual-3.33.0.jar:/root/.m2/com/google/errorprone/error_prone_annotations/2.18.0/error_prone_annotations-2.18.0.jar:/root/.m2/com/google/j2objc/j2objc-annotations/2.8/j2objc-annotations-2.8.jar:/root/.m2/org/apache/httpcomponents/httpclient/4.5.14/httpclient-4.5.14.jar:/root/.m2/org/apache/httpcomponents/httpcore/4.4.16/httpcore-4.4.16.jar:/root/.m2/commons-codec/commons-codec/1.11/commons-codec-1.11.jar:/root/.m2/org/slf4j/jcl-over-slf4j/1.7.36/jcl-over-slf4j-1.7.36.jar:/root/.m2/com/ctrip/framework/apollo/apollo-client/2.5.0/apollo-client-2.5.0.jar:/root/.m2/com/google/inject/guice/5.0.1/guice-5.0.1.jar:/root/.m2/javax/inject/javax.inject/1/javax.inject-1.jar:/root/.m2/aopalliance/aopalliance/1.0/aopalliance-1.0.jar:/root/.m2/org/slf4j/slf4j-api/1.7.21/slf4j-api-1.7.21.jar:/root/.m2/org/yaml/snakeyaml/1.30/snakeyaml-1.30.jar:/root/.m2/org/junit/jupiter/junit-jupiter/5.10.2/junit-jupiter-5.10.2.jar:/root/.m2/org/junit/jupiter/junit-jupiter-api/5.10.2/junit-jupiter-api-5.10.2.jar:/root/.m2/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/root/.m2/org/junit/platform/junit-platform-commons/1.10.2/junit-platform-commons-1.10.2.jar:/root/.m2/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/root/.m2/org/junit/jupiter/junit-jupiter-params/5.10.2/junit-jupiter-params-5.10.2.jar:/root/.m2/org/junit/jupiter/junit-jupiter-engine/5.10.2/junit-jupiter-engine-5.10.2.jar:/root/.m2/org/junit/platform/junit-platform-engine/1.10.2/junit-platform-engine-1.10.2.jar:/root/.m2/com/fasterxml/jackson/core/jackson-databind/2.17.0/jackson-databind-2.17.0.jar:/root/.m2/com/fasterxml/jackson/core/jackson-annotations/2.17.0/jackson-annotations-2.17.0.jar:/root/.m2/com/fasterxml/jackson/core/jackson-core/2.17.0/jackson-core-2.17.0.jar:/root/.m2/net/bytebuddy/byte-buddy/1.14.9/byte-buddy-1.14.9.jar:/root/.m2/org/slf4j/slf4j-simple/2.0.12/slf4j-simple-2.0.12.jar:/root/.m2/org/projectlombok/lombok/1.18.32/lombok-1.18.32.jar:/root/.m2/org/apache/maven/surefire/surefire-junit-platform/3.2.5/surefire-junit-platform-3.2.5.jar:/root/.m2/org/apache/maven/surefire/common-java5/3.2.5/common-java5-3.2.5.jar:/root/.m2/org/junit/platform/junit-platform-launcher/1.10.2/junit-platform-launcher-1.10.2.jar"/>
+    <property name="java.vm.vendor" value="Eclipse Adoptium"/>
+    <property name="sun.arch.data.model" value="64"/>
+    <property name="java.vendor.url" value="https://adoptium.net/"/>
+    <property name="user.timezone" value="Etc/UTC"/>
+    <property name="os.name" value="Linux"/>
+    <property name="java.vm.specification.version" value="21"/>
+    <property name="sun.java.launcher" value="SUN_STANDARD"/>
+    <property name="user.country" value="US"/>
+    <property name="sun.boot.library.path" value="/opt/java/openjdk/lib"/>
+    <property name="sun.java.command" value="org.apache.maven.surefire.booter.ForkedBooter /app/target/surefire 2026-12-26T11-51-44_090-jvmRun1 surefire-20261226115151397_1tmp surefire_0-20261226115151397_2tmp"/>
+    <property name="jdk.debug" value="release"/>
+    <property name="surefire.test.class.path" value="/app/target/test-classes:/app/target/classes:/root/.m2/com/ctrip/framework/apollo/apollo-openapi/2.5.0/apollo-openapi-2.5.0.jar:/root/.m2/com/ctrip/framework/apollo/apollo-core/2.5.0/apollo-core-2.5.0.jar:/root/.m2/com/google/code/gson/gson/2.8.9/gson-2.8.9.jar:/root/.m2/com/google/guava/guava/32.0.0-jre/guava-32.0.0-jre.jar:/root/.m2/com/google/guava/failureaccess/1.0.1/failureaccess-1.0.1.jar:/root/.m2/com/google/guava/listenablefuture/9999.0-empty-to-avoid-conflict-with-guava/listenablefuture-9999.0-empty-to-avoid-conflict-with-guava.jar:/root/.m2/com/google/code/findbugs/jsr305/3.0.2/jsr305-3.0.2.jar:/root/.m2/org/checkerframework/checker-qual/3.33.0/checker-qual-3.33.0.jar:/root/.m2/com/google/errorprone/error_prone_annotations/2.18.0/error_prone_annotations-2.18.0.jar:/root/.m2/com/google/j2objc/j2objc-annotations/2.8/j2objc-annotations-2.8.jar:/root/.m2/org/apache/httpcomponents/httpclient/4.5.14/httpclient-4.5.14.jar:/root/.m2/org/apache/httpcomponents/httpcore/4.4.16/httpcore-4.4.16.jar:/root/.m2/commons-codec/commons-codec/1.11/commons-codec-1.11.jar:/root/.m2/org/slf4j/jcl-over-slf4j/1.7.36/jcl-over-slf4j-1.7.36.jar:/root/.m2/com/ctrip/framework/apollo/apollo-client/2.5.0/apollo-client-2.5.0.jar:/root/.m2/com/google/inject/guice/5.0.1/guice-5.0.1.jar:/root/.m2/javax/inject/javax.inject/1/javax.inject-1.jar:/root/.m2/aopalliance/aopalliance/1.0/aopalliance-1.0.jar:/root/.m2/org/slf4j/slf4j-api/1.7.21/slf4j-api-1.7.21.jar:/root/.m2/org/yaml/snakeyaml/1.30/snakeyaml-1.30.jar:/root/.m2/org/junit/jupiter/junit-jupiter/5.10.2/junit-jupiter-5.10.2.jar:/root/.m2/org/junit/jupiter/junit-jupiter-api/5.10.2/junit-jupiter-api-5.10.2.jar:/root/.m2/org/opentest4j/opentest4j/1.3.0/opentest4j-1.3.0.jar:/root/.m2/org/junit/platform/junit-platform-commons/1.10.2/junit-platform-commons-1.10.2.jar:/root/.m2/org/apiguardian/apiguardian-api/1.1.2/apiguardian-api-1.1.2.jar:/root/.m2/org/junit/jupiter/junit-jupiter-params/5.10.2/junit-jupiter-params-5.10.2.jar:/root/.m2/org/junit/jupiter/junit-jupiter-engine/5.10.2/junit-jupiter-engine-5.10.2.jar:/root/.m2/org/junit/platform/junit-platform-engine/1.10.2/junit-platform-engine-1.10.2.jar:/root/.m2/com/fasterxml/jackson/core/jackson-databind/2.17.0/jackson-databind-2.17.0.jar:/root/.m2/com/fasterxml/jackson/core/jackson-annotations/2.17.0/jackson-annotations-2.17.0.jar:/root/.m2/com/fasterxml/jackson/core/jackson-core/2.17.0/jackson-core-2.17.0.jar:/root/.m2/net/bytebuddy/byte-buddy/1.14.9/byte-buddy-1.14.9.jar:/root/.m2/org/slf4j/slf4j-simple/2.0.12/slf4j-simple-2.0.12.jar:/root/.m2/org/projectlombok/lombok/1.18.32/lombok-1.18.32.jar:"/>
+    <property name="sun.cpu.endian" value="little"/>
+    <property name="user.home" value="/root"/>
+    <property name="user.language" value="en"/>
+    <property name="java.specification.vendor" value="Oracle Corporation"/>
+    <property name="apollo.openapi.token" value="admin"/>
+    <property name="java.version.date" value="2026-08-18"/>
+    <property name="java.home" value="/opt/java/openjdk"/>
+    <property name="file.separator" value="/"/>
+    <property name="basedir" value="/app"/>
+    <property name="java.vm.compressedOopsMode" value="Zero based"/>
+    <property name="line.separator" value="&#10;"/>
+    <property name="java.vm.specification.vendor" value="Oracle Corporation"/>
+    <property name="java.specification.name" value="Java Platform API Specification"/>
+    <property name="sun.management.compiler" value="HotSpot 64-Bit Tiered Compilers"/>
+    <property name="java.runtime.version" value="21.0.12.1+1-LTS"/>
+    <property name="user.name" value="root"/>
+    <property name="stdout.encoding" value="UTF-8"/>
+    <property name="path.separator" value=":"/>
+    <property name="os.version" value="7.1.3-200.fc44.aarch64"/>
+    <property name="java.runtime.name" value="OpenJDK Runtime Environment"/>
+    <property name="file.encoding" value="UTF-8"/>
+    <property name="java.vm.name" value="OpenJDK 64-Bit Server VM"/>
+    <property name="java.vendor.version" value="Temurin-21.0.12.1+1"/>
+    <property name="localRepository" value="/root/.m2"/>
+    <property name="java.vendor.url.bug" value="https://github.com/adoptium/adoptium-support/issues"/>
+    <property name="java.io.tmpdir" value="/tmp"/>
+    <property name="java.version" value="21.0.12.1"/>
+    <property name="user.dir" value="/app"/>
+    <property name="os.arch" value="aarch64"/>
+    <property name="java.vm.specification.name" value="Java Virtual Machine Specification"/>
+    <property name="native.encoding" value="UTF-8"/>
+    <property name="java.library.path" value="/usr/java/packages/lib:/usr/lib64:/lib64:/lib:/usr/lib"/>
+    <property name="java.vm.info" value="mixed mode, sharing"/>
+    <property name="stderr.encoding" value="UTF-8"/>
+    <property name="java.vendor" value="Eclipse Adoptium"/>
+    <property name="java.vm.version" value="21.0.12.1+1-LTS"/>
+    <property name="sun.io.unicode.encoding" value="UnicodeLittle"/>
+    <property name="maven.repo.local" value="/root/.m2"/>
+    <property name="java.class.version" value="65.0"/>
+    <property name="apollo.meta" value="http://proxy:8080"/>
+  </properties>
+  <testcase name="testGrayReleaseByLabel" classname="io.batata.tests.ApolloGrayReleaseTest" time="0.183">
+    <error message="createBranch failed: 400 {&quot;exception&quot;:&quot;com.ctrip.framework.apollo.common.exception.BadRequestException&quot;,&quot;message&quot;:&quot;operator should not be null or empty&quot;,&quot;status&quot;:400,&quot;timestamp&quot;:&quot;2026-12-26T19:51:56.941134308&quot;}" type="java.lang.IllegalStateException"><![CDATA[java.lang.IllegalStateException: createBranch failed: 400 {"exception":"com.ctrip.framework.apollo.common.exception.BadRequestException","message":"operator should not be null or empty","status":400,"timestamp":"2026-12-26T19:51:56.941134308"}
+	at io.batata.tests.ApolloIntegrationHelper.createBranch(ApolloIntegrationHelper.java:93)
+	at io.batata.tests.ApolloGrayReleaseTest.testGrayReleaseByLabel(ApolloGrayReleaseTest.java:42)
+	at java.base/java.lang.reflect.Method.invoke(Method.java:580)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+	at java.base/java.util.ArrayList.forEach(ArrayList.java:1596)
+]]></error>
+  </testcase>
+</testsuite>
