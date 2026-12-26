@@ -802,6 +802,7 @@ pub async fn destroy_session(
         // Wake local blocking queries (e.g., Go SDK Lock monitor). In
         // cluster mode the FSM also advances the replicated KVS index.
         index_provider.increment(ConsulTable::KVS);
+        index_provider.notify_all_kv();
         index_provider.increment(ConsulTable::Sessions);
     }
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Sessions));

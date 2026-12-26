@@ -37,6 +37,17 @@ struct StoredEntry {
 pub struct ConsulNamingStore {
     /// Key: "{namespace}/{service_name}/{service_id}", Value: serialized AgentService
     entries: Arc<DashMap<String, StoredEntry>>,
+    /// Secondary index: "{namespace}/{service_name}" → (service_id → data).
+    /// Avoids O(all services) prefix scans on `/v1/catalog/service/{service}`
+    /// and `/v1/health/service/{service}` blocking-query wakeups.
+    by_service: Arc<DashMap<String, DashMap<String, Bytes>>>,
+    /// Secondary index: "{namespace}/{service_id}" → primary store key.
+    /// Upstream Consul keys agent services by ID alone, so ID lookups,
+    /// re-registration cleanup and deregistration must be O(1).
+    by_service_id: Arc<DashMap<String, String>>,
+    /// Cached union of tags per "{namespace}/{service_name}" for
+    /// `/v1/catalog/services` (same union semantics as upstream's tag set).
+    tags_by_service: Arc<DashMap<String, Vec<String>>>,
     /// Instance health status: "ip:port" → healthy (aggregated from checks)
     health_status: Arc<DashMap<String, bool>>,
     /// Monotonically increasing revision for change detection
@@ -48,6 +59,9 @@ impl ConsulNamingStore {
     pub fn new() -> Self {
         Self {
             entries: Arc::new(DashMap::new()),
+            by_service: Arc::new(DashMap::new()),
+            by_service_id: Arc::new(DashMap::new()),
+            tags_by_service: Arc::new(DashMap::new()),
             health_status: Arc::new(DashMap::new()),
             revision: Arc::new(AtomicU64::new(0)),
         }
@@ -111,16 +125,22 @@ impl ConsulNamingStore {
     /// (used by the all-services health stream endpoint).
     pub fn get_service_entries(&self, ns: &str, service_name: &str) -> Vec<Bytes> {
         let ns = if ns.is_empty() { DEFAULT_NAMESPACE } else { ns };
-        let prefix = if service_name.is_empty() {
-            format!("{ns}/")
-        } else {
-            format!("{ns}/{service_name}/")
-        };
-        self.entries
-            .iter()
-            .filter(|e| e.key().starts_with(&prefix))
-            .map(|e| e.value().data.clone())
-            .collect()
+        if service_name.is_empty() {
+            let prefix = format!("{ns}/");
+            return self
+                .entries
+                .iter()
+                .filter(|e| e.key().starts_with(&prefix))
+                .map(|e| e.value().data.clone())
+                .collect();
+        }
+        match self
+            .by_service
+            .get(&Self::service_index_key(ns, service_name))
+        {
+            Some(map) => map.iter().map(|e| e.value().clone()).collect(),
+            None => Vec::new(),
+        }
     }
 
     /// Get all known namespaces
@@ -135,13 +155,13 @@ impl ConsulNamingStore {
     /// Get all unique service names within a namespace
     pub fn service_names(&self, ns: &str) -> Vec<String> {
         let ns = if ns.is_empty() { DEFAULT_NAMESPACE } else { ns };
-        let mut names: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for entry in self.entries.iter() {
-            if entry.value().namespace == ns {
-                names.insert(entry.value().service_name.clone());
-            }
-        }
-        let mut result: Vec<String> = names.into_iter().collect();
+        let prefix = format!("{ns}/");
+        let mut result: Vec<String> = self
+            .by_service
+            .iter()
+            .filter(|e| e.key().starts_with(&prefix))
+            .map(|e| e.key()[prefix.len()..].to_string())
+            .collect();
         result.sort();
         result
     }
@@ -152,35 +172,22 @@ impl ConsulNamingStore {
         ns: &str,
     ) -> std::collections::HashMap<String, Vec<String>> {
         let ns = if ns.is_empty() { DEFAULT_NAMESPACE } else { ns };
-        let mut result: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        for entry in self.entries.iter() {
-            if entry.value().namespace != ns {
-                continue;
-            }
-            if let Ok(reg) = serde_json::from_slice::<AgentServiceRegistration>(&entry.value().data)
-            {
-                let tags = result
-                    .entry(entry.value().service_name.clone())
-                    .or_default();
-                if let Some(ref reg_tags) = reg.tags {
-                    for tag in reg_tags {
-                        if !tags.contains(tag) {
-                            tags.push(tag.clone());
-                        }
-                    }
-                }
-            }
-        }
-        result
+        let prefix = format!("{ns}/");
+        self.tags_by_service
+            .iter()
+            .filter(|e| e.key().starts_with(&prefix))
+            .map(|e| (e.key()[prefix.len()..].to_string(), e.value().clone()))
+            .collect()
     }
 
-    /// Get an entry by service_id within a namespace (scans entries in that namespace)
+    /// Get an entry by service_id within a namespace (O(1) index lookup)
     pub fn get_by_service_id(&self, ns: &str, service_id: &str) -> Option<Bytes> {
         let ns = if ns.is_empty() { DEFAULT_NAMESPACE } else { ns };
+        let key = self
+            .by_service_id
+            .get(&Self::service_id_index_key(ns, service_id))?;
         self.entries
-            .iter()
-            .find(|e| e.value().namespace == ns && e.value().service_id == service_id)
+            .get(key.value())
             .map(|e| e.value().data.clone())
     }
 
@@ -190,31 +197,39 @@ impl ConsulNamingStore {
     /// xDS sync bridge to resolve an Envoy node ID (which equals the proxy
     /// service ID) to its registration, without knowing the namespace.
     pub fn get_by_service_id_any_ns(&self, service_id: &str) -> Option<Bytes> {
-        self.entries
+        let suffix = format!("/{service_id}");
+        let key = self
+            .by_service_id
             .iter()
-            .find(|e| e.value().service_id == service_id)
-            .map(|e| e.value().data.clone())
+            .find(|e| e.key().ends_with(&suffix))
+            .map(|e| e.value().clone())?;
+        self.entries.get(&key).map(|e| e.value().data.clone())
     }
 
     /// Find the store key for a service_id within a namespace (without removing)
     pub fn find_key_by_service_id(&self, ns: &str, service_id: &str) -> Option<String> {
         let ns = if ns.is_empty() { DEFAULT_NAMESPACE } else { ns };
-        self.entries
-            .iter()
-            .find(|e| e.value().namespace == ns && e.value().service_id == service_id)
-            .map(|e| e.key().clone())
+        self.by_service_id
+            .get(&Self::service_id_index_key(ns, service_id))
+            .map(|e| e.value().clone())
     }
 
     /// Remove by service_id within a namespace
     pub fn remove_by_service_id(&self, ns: &str, service_id: &str) -> bool {
         let ns = if ns.is_empty() { DEFAULT_NAMESPACE } else { ns };
-        let key = self
-            .entries
-            .iter()
-            .find(|e| e.value().namespace == ns && e.value().service_id == service_id)
-            .map(|e| e.key().clone());
-        if let Some(key) = key {
-            self.entries.remove(&key);
+        let Some((_, key)) = self
+            .by_service_id
+            .remove(&Self::service_id_index_key(ns, service_id))
+        else {
+            return false;
+        };
+        if let Some((_, entry)) = self.entries.remove(&key) {
+            self.index_remove(
+                &key,
+                &entry.namespace,
+                &entry.service_name,
+                &entry.service_id,
+            );
             self.revision.fetch_add(1, Ordering::Relaxed);
             true
         } else {
@@ -244,35 +259,106 @@ impl ConsulNamingStore {
         data: Bytes,
     ) -> Option<String> {
         let ns = if ns.is_empty() { DEFAULT_NAMESPACE } else { ns };
+        let (namespace, service_name, parsed_id) = match Self::parse_key(key) {
+            Some(parsed) if parsed.0 == ns && parsed.2 == service_id => parsed,
+            _ => return None,
+        };
 
-        // Collect first: mutating the map while holding an iterator deadlocks
-        // on the shard lock.
         let stale = self
-            .entries
-            .iter()
-            .find(|e| {
-                e.value().namespace == ns && e.value().service_id == service_id && e.key() != key
-            })
-            .map(|e| e.key().clone());
-        if let Some(ref stale_key) = stale {
-            self.entries.remove(stale_key);
+            .by_service_id
+            .insert(Self::service_id_index_key(ns, service_id), key.to_string());
+        let stale = stale.filter(|old_key| old_key != key);
+        if let Some(ref stale_key) = stale
+            && let Some((_, old_entry)) = self.entries.remove(stale_key)
+        {
+            self.index_remove(
+                stale_key,
+                &old_entry.namespace,
+                &old_entry.service_name,
+                &old_entry.service_id,
+            );
         }
 
-        let (namespace, service_name, parsed_id) = match Self::parse_key(key) {
-            Some(parsed) => parsed,
-            None => return stale,
-        };
         self.entries.insert(
             key.to_string(),
             StoredEntry {
-                data,
-                namespace,
-                service_name,
-                service_id: parsed_id,
+                data: data.clone(),
+                namespace: namespace.clone(),
+                service_name: service_name.clone(),
+                service_id: parsed_id.clone(),
             },
         );
+        self.index_insert(key, data, &namespace, &service_name, &parsed_id);
         self.bump_revision();
         stale
+    }
+
+    fn service_index_key(ns: &str, service: &str) -> String {
+        format!("{ns}/{service}")
+    }
+
+    fn service_id_index_key(ns: &str, service_id: &str) -> String {
+        format!("{ns}/{service_id}")
+    }
+
+    fn index_insert(&self, key: &str, data: Bytes, ns: &str, service_name: &str, service_id: &str) {
+        let svc_key = Self::service_index_key(ns, service_name);
+        let _ = key;
+        let _ = ns;
+        self.by_service
+            .entry(svc_key.clone())
+            .or_default()
+            .insert(service_id.to_string(), data);
+        self.recompute_tags(&svc_key);
+    }
+
+    fn index_remove(&self, key: &str, ns: &str, service_name: &str, service_id: &str) {
+        let svc_key = Self::service_index_key(ns, service_name);
+        let empty = match self.by_service.get(&svc_key) {
+            Some(map) => {
+                map.remove(service_id);
+                map.is_empty()
+            }
+            None => true,
+        };
+        if empty {
+            self.by_service.remove(&svc_key);
+            self.tags_by_service.remove(&svc_key);
+        } else {
+            self.recompute_tags(&svc_key);
+        }
+        let id_key = Self::service_id_index_key(ns, service_id);
+        if self
+            .by_service_id
+            .get(&id_key)
+            .is_some_and(|e| e.value() == key)
+        {
+            self.by_service_id.remove(&id_key);
+        }
+    }
+
+    /// Recompute the tag union for one service from its own instances only.
+    fn recompute_tags(&self, svc_key: &str) {
+        let Some(map) = self.by_service.get(svc_key) else {
+            self.tags_by_service.remove(svc_key);
+            return;
+        };
+        let mut tags: Vec<String> = Vec::new();
+        for entry in map.iter() {
+            if let Ok(reg) = serde_json::from_slice::<AgentServiceRegistration>(entry.value()) {
+                if let Some(ref reg_tags) = reg.tags {
+                    for tag in reg_tags {
+                        if !tags.contains(tag) {
+                            tags.push(tag.clone());
+                        }
+                    }
+                }
+            }
+        }
+        drop(map);
+        // An instance with no tags still contributes a service entry to
+        // `/v1/catalog/services` (with an empty tag array), matching upstream.
+        self.tags_by_service.insert(svc_key.to_string(), tags);
     }
 
     /// Scan all entries in a namespace (for internal/metrics)
@@ -322,22 +408,31 @@ impl PluginNamingStore for ConsulNamingStore {
         let (namespace, service_name, service_id) = Self::parse_key(key)
             .ok_or_else(|| PluginNamingStoreError::Storage(format!("Invalid key format: {key}")))?;
 
-        self.entries.insert(
+        if let Some(old) = self.entries.insert(
             key.to_string(),
             StoredEntry {
-                data,
-                namespace,
-                service_name,
-                service_id,
+                data: data.clone(),
+                namespace: namespace.clone(),
+                service_name: service_name.clone(),
+                service_id: service_id.clone(),
             },
+        ) {
+            self.index_remove(key, &old.namespace, &old.service_name, &old.service_id);
+        }
+        self.by_service_id.insert(
+            Self::service_id_index_key(&namespace, &service_id),
+            key.to_string(),
         );
+        self.index_insert(key, data, &namespace, &service_name, &service_id);
         self.bump_revision();
         Ok(())
     }
 
     fn deregister(&self, key: &str) -> Result<(), PluginNamingStoreError> {
-        self.entries.remove(key);
-        self.bump_revision();
+        if let Some((_, old)) = self.entries.remove(key) {
+            self.index_remove(key, &old.namespace, &old.service_name, &old.service_id);
+            self.bump_revision();
+        }
         Ok(())
     }
 
@@ -375,17 +470,24 @@ impl PluginNamingStore for ConsulNamingStore {
             .map_err(|e| PluginNamingStoreError::Serialization(e.to_string()))?;
 
         self.entries.clear();
+        self.by_service.clear();
+        self.by_service_id.clear();
+        self.tags_by_service.clear();
         for (key, value) in entries {
             if let Some((ns, svc, id)) = Self::parse_key(&key) {
+                let data = Bytes::from(value);
                 self.entries.insert(
-                    key,
+                    key.clone(),
                     StoredEntry {
-                        data: Bytes::from(value),
-                        namespace: ns,
-                        service_name: svc,
-                        service_id: id,
+                        data: data.clone(),
+                        namespace: ns.clone(),
+                        service_name: svc.clone(),
+                        service_id: id.clone(),
                     },
                 );
+                self.by_service_id
+                    .insert(Self::service_id_index_key(&ns, &id), key.clone());
+                self.index_insert(&key, data, &ns, &svc, &id);
             }
         }
         self.bump_revision();
@@ -677,6 +779,91 @@ mod tests {
         assert_eq!(store.len(), 2);
         assert_eq!(store.get_service_entries("default", "web").len(), 1);
         assert_eq!(store.get_service_entries("staging", "api").len(), 1);
+    }
+
+    #[test]
+    fn test_index_invariants_across_rename_and_deregister() {
+        let store = ConsulNamingStore::new();
+        let old_key = ConsulNamingStore::build_key("default", "old-svc", "svc-1");
+        assert!(
+            store
+                .upsert_by_service_id(
+                    "default",
+                    &old_key,
+                    "svc-1",
+                    sample_registration("old-svc", "svc-1")
+                )
+                .is_none()
+        );
+        assert_eq!(store.service_names("default"), vec!["old-svc"]);
+        assert!(
+            store
+                .service_names_with_tags("default")
+                .contains_key("old-svc")
+        );
+
+        let new_key = ConsulNamingStore::build_key("default", "new-svc", "svc-1");
+        assert_eq!(
+            store
+                .upsert_by_service_id(
+                    "default",
+                    &new_key,
+                    "svc-1",
+                    sample_registration("new-svc", "svc-1")
+                )
+                .as_deref(),
+            Some(old_key.as_str())
+        );
+        assert_eq!(store.service_names("default"), vec!["new-svc"]);
+        assert!(store.get_service_entries("default", "old-svc").is_empty());
+        assert_eq!(store.get_service_entries("default", "new-svc").len(), 1);
+        assert_eq!(
+            store.get_by_service_id("default", "svc-1"),
+            Some(sample_registration("new-svc", "svc-1"))
+        );
+        let tags = store.service_names_with_tags("default");
+        assert!(!tags.contains_key("old-svc"));
+        assert!(tags.contains_key("new-svc"));
+
+        assert!(store.remove_by_service_id("default", "svc-1"));
+        assert_eq!(store.len(), 0);
+        assert!(store.service_names("default").is_empty());
+        assert!(store.service_names_with_tags("default").is_empty());
+        assert!(store.find_key_by_service_id("default", "svc-1").is_none());
+    }
+
+    #[test]
+    fn test_index_stays_consistent_at_scale() {
+        let store = ConsulNamingStore::new();
+        let n = 2000;
+        for i in 0..n {
+            let name = format!("svc-{i:05}");
+            let id = format!("id-{i:05}");
+            let key = ConsulNamingStore::build_key("default", &name, &id);
+            store
+                .register(&key, sample_registration(&name, &id))
+                .unwrap();
+        }
+        assert_eq!(store.len(), n);
+        assert_eq!(store.service_names("default").len(), n);
+        assert_eq!(store.service_names_with_tags("default").len(), n);
+        for i in (0..n).step_by(200) {
+            let name = format!("svc-{i:05}");
+            let id = format!("id-{i:05}");
+            assert_eq!(store.get_service_entries("default", &name).len(), 1);
+            assert_eq!(
+                store.get_by_service_id("default", &id),
+                Some(sample_registration(&name, &id))
+            );
+            assert_eq!(
+                store.find_key_by_service_id("default", &id),
+                Some(ConsulNamingStore::build_key("default", &name, &id))
+            );
+            assert!(store.remove_by_service_id("default", &id));
+        }
+        assert_eq!(store.len(), n - 10);
+        assert_eq!(store.service_names("default").len(), n - 10);
+        assert_eq!(store.service_names_with_tags("default").len(), n - 10);
     }
 
     #[test]

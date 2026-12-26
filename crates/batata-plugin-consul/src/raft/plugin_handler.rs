@@ -667,6 +667,12 @@ fn apply_consul_request(
     }
     if session_destroy && resp.success {
         table_index.update(ConsulTable::KVS, log_index);
+        table_index.notify_all_kv();
+    } else if table == ConsulTable::KVS && resp.success {
+        // Cluster mode advances the KVS index through the Raft apply hook;
+        // wake key-scoped blocking queries conservatively here (the exact
+        // modified key set is not available after the request is consumed).
+        table_index.notify_all_kv();
     }
 
     resp

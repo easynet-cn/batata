@@ -589,6 +589,18 @@ impl ConsulHealthService {
             .collect()
     }
 
+    /// Get node-level checks (e.g. `serfHealth`) only.
+    pub async fn get_node_checks(&self) -> Vec<HealthCheck> {
+        self.registry
+            .get_node_checks()
+            .into_iter()
+            .map(|(config, status)| {
+                let svc_id = self.resolve_service_id(&config);
+                self.to_health_check(&config, &status, &svc_id)
+            })
+            .collect()
+    }
+
     /// Get all checks (sync version for non-async contexts)
     pub fn get_all_checks_sync(&self) -> Vec<HealthCheck> {
         self.registry
@@ -954,6 +966,14 @@ async fn build_service_health_results(
     // Get service entries from ConsulNamingStore (Consul-native data)
     let entries = naming_store.get_service_entries(namespace, service_name);
 
+    // Node-level checks (e.g. serfHealth) are shared by every instance on
+    // the same node. Snapshot them once instead of cloning/converting the
+    // entire check registry once per service instance: at 20K services with
+    // hundreds of instances per service name, the per-instance full scan
+    // turned `/v1/health/service/:name` into an O(instances * all_checks)
+    // hot path and produced ~800ms p99 latency.
+    let node_checks: Vec<HealthCheck> = health_service.get_node_checks().await;
+
     let mut results: Vec<ServiceHealth> = Vec::new();
 
     for entry_bytes in entries {
@@ -1030,9 +1050,8 @@ async fn build_service_health_results(
             .map(|c| c.node.clone())
             .unwrap_or_else(|| dc_config.node_name.clone());
 
-        let all_checks = health_service.get_all_checks().await;
-        for check in &all_checks {
-            if check.service_id.is_empty() && check.node == owning_node {
+        for check in &node_checks {
+            if check.node == owning_node {
                 // This is a node-level check (like serfHealth)
                 let already_included = checks.iter().any(|c| c.check_id == check.check_id);
                 if !already_included {

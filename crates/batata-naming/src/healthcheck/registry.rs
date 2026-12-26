@@ -917,6 +917,33 @@ impl InstanceCheckRegistry {
         result
     }
 
+    /// Get node-level checks (checks without a service association, e.g.
+    /// Consul's `serfHealth`).
+    ///
+    /// Unlike [`Self::get_all_checks`], which clones every check config and
+    /// status in the registry, this scans configs for node-level entries and
+    /// only clones those. Health queries attach node checks to every returned
+    /// instance, so at tens of thousands of service checks, cloning the full
+    /// registry on each query dominates latency.
+    pub fn get_node_checks(&self) -> Vec<(InstanceCheckConfig, InstanceCheckStatus)> {
+        let keys: Vec<String> = self
+            .configs
+            .iter()
+            .filter(|e| e.value().service_name.is_empty())
+            .map(|e| e.key().clone())
+            .collect();
+        // --- configs lock released ---
+        let mut result = Vec::new();
+        for key in &keys {
+            if let Some(config) = self.configs.get(key)
+                && let Some(status) = self.statuses.get(key)
+            {
+                result.push((config.clone(), status.clone()));
+            }
+        }
+        result
+    }
+
     /// Get checks filtered by status
     pub fn get_checks_by_status(
         &self,
@@ -1598,6 +1625,47 @@ mod tests {
 
         let all = registry.get_all_checks();
         assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn test_get_node_checks_excludes_service_checks() {
+        let ns = test_naming_service();
+        let registry = InstanceCheckRegistry::with_naming_service(ns);
+
+        let mut node = make_config("serfHealth", CheckType::None, CheckStatus::Passing);
+        node.node = "c1".to_string();
+        node.service_name.clear();
+        registry.register_check(node);
+        // Node-level TTL check (e.g. /v1/agent/check/register without a ServiceID)
+        // also has an empty service_name but a non-None check_type.
+        let mut node_ttl = make_config("node-ttl-chk-1", CheckType::Ttl, CheckStatus::Passing);
+        node_ttl.node = "c1".to_string();
+        node_ttl.service_name.clear();
+        registry.register_check(node_ttl);
+        for i in 0..64 {
+            let mut svc = make_config(
+                &format!("service:svc-{i}"),
+                CheckType::Ttl,
+                CheckStatus::Passing,
+            );
+            svc.service_name = format!("svc-{i}");
+            registry.register_check(svc);
+        }
+
+        let all = registry.get_all_checks();
+        assert_eq!(all.len(), 66);
+        let node_checks = registry.get_node_checks();
+        assert_eq!(node_checks.len(), 2);
+        assert!(
+            node_checks
+                .iter()
+                .any(|(c, _)| c.check_id == "serfHealth" && c.node == "c1")
+        );
+        assert!(
+            node_checks
+                .iter()
+                .any(|(c, _)| c.check_id == "node-ttl-chk-1")
+        );
     }
 
     #[test]

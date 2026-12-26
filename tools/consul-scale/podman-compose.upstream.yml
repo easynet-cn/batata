@@ -1,0 +1,240 @@
+# Consul large-scale A/B harness — stack for upstream Consul 2.1.1.
+services:
+  consul-server:
+    container_name: consul-server
+    image: ${BASELINE_IMAGE:-docker.io/hashicorp/consul:2.1.1}
+    environment:
+      CONSUL_LOCAL_CONFIG: '${CONSUL_LOCAL_CONFIG:-{"limits":{"http_max_conns_per_client":8192,"grpc_max_conns_per_client":8192},"acl":{"enabled":false,"default_policy":"allow"}}}'
+      # For acl-on, set acl.tokens.agent alongside initial_management so
+      # upstream's internal anti-entropy is permitted under default_policy=deny.
+    command: agent -server -bootstrap-expect=1 -client=0.0.0.0 -node=c1 -log-level=warn
+    ports:
+      - "127.0.0.1:8500:8500"
+    volumes:
+      - consul-server-data:/consul/data
+    networks:
+      - consul-scale-net
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "-H", "X-Consul-Token: root", "http://127.0.0.1:8500/v1/status/leader"]
+      interval: 5s
+      timeout: 3s
+      retries: 40
+      start_period: 10s
+
+  consul-worker-01:
+    container_name: consul-worker-01
+    image: ${WORKER_IMAGE:-localhost/batata-consul-scale-worker:local}
+    environment:
+      CONSUL_HTTP_ADDR: consul-server:8500
+      CONSUL_HTTP_TOKEN: "${CONSUL_TOKEN:-}"
+      WORKER_ID: "0"
+      WORKERS: "10"
+      MANIFEST: /data/manifest.jsonl
+      CHECK_TTL: "${CHECK_TTL:-30s}"
+      CHECK_INTERVAL: "${CHECK_INTERVAL:-10s}"
+      CHECK_TIMEOUT: "${CHECK_TIMEOUT:-2s}"
+      DEREGISTER_AFTER: "${DEREGISTER_AFTER:-2m}"
+      TTL_KEEPALIVE_SEC: "${TTL_KEEPALIVE_SEC:-10}"
+    ports:
+      - "127.0.0.1:19901:19999"
+    volumes:
+      - consul-scale-data:/data
+    networks:
+      - consul-scale-net
+
+  consul-worker-02:
+    container_name: consul-worker-02
+    image: ${WORKER_IMAGE:-localhost/batata-consul-scale-worker:local}
+    environment:
+      CONSUL_HTTP_ADDR: consul-server:8500
+      CONSUL_HTTP_TOKEN: "${CONSUL_TOKEN:-}"
+      WORKER_ID: "1"
+      WORKERS: "10"
+      MANIFEST: /data/manifest.jsonl
+      CHECK_TTL: "${CHECK_TTL:-30s}"
+      CHECK_INTERVAL: "${CHECK_INTERVAL:-10s}"
+      CHECK_TIMEOUT: "${CHECK_TIMEOUT:-2s}"
+      DEREGISTER_AFTER: "${DEREGISTER_AFTER:-2m}"
+      TTL_KEEPALIVE_SEC: "${TTL_KEEPALIVE_SEC:-10}"
+    ports:
+      - "127.0.0.1:19902:19999"
+    volumes:
+      - consul-scale-data:/data
+    networks:
+      - consul-scale-net
+
+  consul-worker-03:
+    container_name: consul-worker-03
+    image: ${WORKER_IMAGE:-localhost/batata-consul-scale-worker:local}
+    environment:
+      CONSUL_HTTP_ADDR: consul-server:8500
+      CONSUL_HTTP_TOKEN: "${CONSUL_TOKEN:-}"
+      WORKER_ID: "2"
+      WORKERS: "10"
+      MANIFEST: /data/manifest.jsonl
+      CHECK_TTL: "${CHECK_TTL:-30s}"
+      CHECK_INTERVAL: "${CHECK_INTERVAL:-10s}"
+      CHECK_TIMEOUT: "${CHECK_TIMEOUT:-2s}"
+      DEREGISTER_AFTER: "${DEREGISTER_AFTER:-2m}"
+      TTL_KEEPALIVE_SEC: "${TTL_KEEPALIVE_SEC:-10}"
+    ports:
+      - "127.0.0.1:19903:19999"
+    volumes:
+      - consul-scale-data:/data
+    networks:
+      - consul-scale-net
+
+  consul-worker-04:
+    container_name: consul-worker-04
+    image: ${WORKER_IMAGE:-localhost/batata-consul-scale-worker:local}
+    environment:
+      CONSUL_HTTP_ADDR: consul-server:8500
+      CONSUL_HTTP_TOKEN: "${CONSUL_TOKEN:-}"
+      WORKER_ID: "3"
+      WORKERS: "10"
+      MANIFEST: /data/manifest.jsonl
+      CHECK_TTL: "${CHECK_TTL:-30s}"
+      CHECK_INTERVAL: "${CHECK_INTERVAL:-10s}"
+      CHECK_TIMEOUT: "${CHECK_TIMEOUT:-2s}"
+      DEREGISTER_AFTER: "${DEREGISTER_AFTER:-2m}"
+      TTL_KEEPALIVE_SEC: "${TTL_KEEPALIVE_SEC:-10}"
+    ports:
+      - "127.0.0.1:19904:19999"
+    volumes:
+      - consul-scale-data:/data
+    networks:
+      - consul-scale-net
+
+  consul-worker-05:
+    container_name: consul-worker-05
+    image: ${WORKER_IMAGE:-localhost/batata-consul-scale-worker:local}
+    environment:
+      CONSUL_HTTP_ADDR: consul-server:8500
+      CONSUL_HTTP_TOKEN: "${CONSUL_TOKEN:-}"
+      WORKER_ID: "4"
+      WORKERS: "10"
+      MANIFEST: /data/manifest.jsonl
+      CHECK_TTL: "${CHECK_TTL:-30s}"
+      CHECK_INTERVAL: "${CHECK_INTERVAL:-10s}"
+      CHECK_TIMEOUT: "${CHECK_TIMEOUT:-2s}"
+      DEREGISTER_AFTER: "${DEREGISTER_AFTER:-2m}"
+      TTL_KEEPALIVE_SEC: "${TTL_KEEPALIVE_SEC:-10}"
+    ports:
+      - "127.0.0.1:19905:19999"
+    volumes:
+      - consul-scale-data:/data
+    networks:
+      - consul-scale-net
+
+  consul-worker-06:
+    container_name: consul-worker-06
+    image: ${WORKER_IMAGE:-localhost/batata-consul-scale-worker:local}
+    environment:
+      CONSUL_HTTP_ADDR: consul-server:8500
+      CONSUL_HTTP_TOKEN: "${CONSUL_TOKEN:-}"
+      WORKER_ID: "5"
+      WORKERS: "10"
+      MANIFEST: /data/manifest.jsonl
+      CHECK_TTL: "${CHECK_TTL:-30s}"
+      CHECK_INTERVAL: "${CHECK_INTERVAL:-10s}"
+      CHECK_TIMEOUT: "${CHECK_TIMEOUT:-2s}"
+      DEREGISTER_AFTER: "${DEREGISTER_AFTER:-2m}"
+      TTL_KEEPALIVE_SEC: "${TTL_KEEPALIVE_SEC:-10}"
+    ports:
+      - "127.0.0.1:19906:19999"
+    volumes:
+      - consul-scale-data:/data
+    networks:
+      - consul-scale-net
+
+  consul-worker-07:
+    container_name: consul-worker-07
+    image: ${WORKER_IMAGE:-localhost/batata-consul-scale-worker:local}
+    environment:
+      CONSUL_HTTP_ADDR: consul-server:8500
+      CONSUL_HTTP_TOKEN: "${CONSUL_TOKEN:-}"
+      WORKER_ID: "6"
+      WORKERS: "10"
+      MANIFEST: /data/manifest.jsonl
+      CHECK_TTL: "${CHECK_TTL:-30s}"
+      CHECK_INTERVAL: "${CHECK_INTERVAL:-10s}"
+      CHECK_TIMEOUT: "${CHECK_TIMEOUT:-2s}"
+      DEREGISTER_AFTER: "${DEREGISTER_AFTER:-2m}"
+      TTL_KEEPALIVE_SEC: "${TTL_KEEPALIVE_SEC:-10}"
+    ports:
+      - "127.0.0.1:19907:19999"
+    volumes:
+      - consul-scale-data:/data
+    networks:
+      - consul-scale-net
+
+  consul-worker-08:
+    container_name: consul-worker-08
+    image: ${WORKER_IMAGE:-localhost/batata-consul-scale-worker:local}
+    environment:
+      CONSUL_HTTP_ADDR: consul-server:8500
+      CONSUL_HTTP_TOKEN: "${CONSUL_TOKEN:-}"
+      WORKER_ID: "7"
+      WORKERS: "10"
+      MANIFEST: /data/manifest.jsonl
+      CHECK_TTL: "${CHECK_TTL:-30s}"
+      CHECK_INTERVAL: "${CHECK_INTERVAL:-10s}"
+      CHECK_TIMEOUT: "${CHECK_TIMEOUT:-2s}"
+      DEREGISTER_AFTER: "${DEREGISTER_AFTER:-2m}"
+      TTL_KEEPALIVE_SEC: "${TTL_KEEPALIVE_SEC:-10}"
+    ports:
+      - "127.0.0.1:19908:19999"
+    volumes:
+      - consul-scale-data:/data
+    networks:
+      - consul-scale-net
+
+  consul-worker-09:
+    container_name: consul-worker-09
+    image: ${WORKER_IMAGE:-localhost/batata-consul-scale-worker:local}
+    environment:
+      CONSUL_HTTP_ADDR: consul-server:8500
+      CONSUL_HTTP_TOKEN: "${CONSUL_TOKEN:-}"
+      WORKER_ID: "8"
+      WORKERS: "10"
+      MANIFEST: /data/manifest.jsonl
+      CHECK_TTL: "${CHECK_TTL:-30s}"
+      CHECK_INTERVAL: "${CHECK_INTERVAL:-10s}"
+      CHECK_TIMEOUT: "${CHECK_TIMEOUT:-2s}"
+      DEREGISTER_AFTER: "${DEREGISTER_AFTER:-2m}"
+      TTL_KEEPALIVE_SEC: "${TTL_KEEPALIVE_SEC:-10}"
+    ports:
+      - "127.0.0.1:19909:19999"
+    volumes:
+      - consul-scale-data:/data
+    networks:
+      - consul-scale-net
+
+  consul-worker-10:
+    container_name: consul-worker-10
+    image: ${WORKER_IMAGE:-localhost/batata-consul-scale-worker:local}
+    environment:
+      CONSUL_HTTP_ADDR: consul-server:8500
+      CONSUL_HTTP_TOKEN: "${CONSUL_TOKEN:-}"
+      WORKER_ID: "9"
+      WORKERS: "10"
+      MANIFEST: /data/manifest.jsonl
+      CHECK_TTL: "${CHECK_TTL:-30s}"
+      CHECK_INTERVAL: "${CHECK_INTERVAL:-10s}"
+      CHECK_TIMEOUT: "${CHECK_TIMEOUT:-2s}"
+      DEREGISTER_AFTER: "${DEREGISTER_AFTER:-2m}"
+      TTL_KEEPALIVE_SEC: "${TTL_KEEPALIVE_SEC:-10}"
+    ports:
+      - "127.0.0.1:19910:19999"
+    volumes:
+      - consul-scale-data:/data
+    networks:
+      - consul-scale-net
+
+networks:
+  consul-scale-net:
+    name: consul-scale-net
+volumes:
+  consul-server-data:
+  consul-scale-data:
+    name: consul-scale-data

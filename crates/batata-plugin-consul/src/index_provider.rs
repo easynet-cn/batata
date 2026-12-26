@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use dashmap::DashMap;
 use rocksdb::DB;
 use tokio::sync::watch;
 
@@ -142,6 +143,16 @@ pub struct ConsulTableIndex {
     /// behavior used by isolated unit tests; production code always attaches
     /// the Consul RocksDB before serving requests.
     persisted_db: Arc<RwLock<Option<Arc<DB>>>>,
+    /// Exact-key blocking-query waiters on `/v1/kv/{key}`.
+    ///
+    /// Upstream Consul's KV blocking query registers a memdb watch on the
+    /// exact key (or its prefix for `?recurse`/`?keys`). Waking the whole
+    /// `KVS` table on every single-key write turned thousands of independent
+    /// watchers into a thundering herd; these channels preserve the exact
+    /// `X-Consul-Index` high-water mark while waking only affected watchers.
+    kv_exact_watches: Arc<DashMap<String, watch::Sender<u64>>>,
+    /// Prefix blocking-query waiters on `/v1/kv/{prefix}?recurse` / `?keys`.
+    kv_prefix_watches: Arc<DashMap<String, watch::Sender<u64>>>,
 }
 
 impl ConsulTableIndex {
@@ -162,6 +173,8 @@ impl ConsulTableIndex {
             partitions: Arc::new(TableState::new(1)),
             events: Arc::new(TableState::new(1)),
             persisted_db: Arc::new(RwLock::new(None)),
+            kv_exact_watches: Arc::new(DashMap::new()),
+            kv_prefix_watches: Arc::new(DashMap::new()),
         }
     }
 
@@ -342,6 +355,79 @@ impl ConsulTableIndex {
         }
     }
 
+    /// Block until a KV change relevant to `key` (or `prefix` when `recurse`
+    /// is true) advances the KVS index past `target_index`, or until `wait`.
+    ///
+    /// The returned `X-Consul-Index` is still the KVS table high-water mark,
+    /// matching upstream; only the wake-up is scoped to the watched keyspace.
+    pub async fn wait_for_kv_change(
+        &self,
+        key: &str,
+        recurse: bool,
+        target_index: u64,
+        wait: Option<Duration>,
+    ) -> bool {
+        let state = &self.kvs;
+        if target_index == 0 || state.index.load(Ordering::SeqCst) > target_index {
+            return true;
+        }
+        let timeout = wait.unwrap_or(DEFAULT_BLOCKING_WAIT).min(MAX_BLOCKING_WAIT);
+        let watches = if recurse {
+            &self.kv_prefix_watches
+        } else {
+            &self.kv_exact_watches
+        };
+        if watches.len() > 65536 {
+            watches.retain(|_, tx| tx.receiver_count() > 0);
+        }
+        let initial = state.index.load(Ordering::SeqCst);
+        let tx = watches
+            .entry(key.to_string())
+            .or_insert_with(|| watch::channel(initial).0)
+            .clone();
+        let mut rx = tx.subscribe();
+        tokio::select! {
+            changed = rx.wait_for(|i| *i > target_index) => changed.is_ok(),
+            _ = tokio::time::sleep(timeout) => state.index.load(Ordering::SeqCst) > target_index,
+        }
+    }
+
+    /// Wake KV blocking queries affected by a write to `key`.
+    ///
+    /// Must be called after advancing the `KVS` table index.
+    pub fn notify_kv_key(&self, key: &str) {
+        let idx = self.current_index(ConsulTable::KVS);
+        if let Some(tx) = self.kv_exact_watches.get(key)
+            && tx.receiver_count() > 0
+        {
+            let _ = tx.send(idx);
+        }
+        for entry in self.kv_prefix_watches.iter() {
+            let prefix = entry.key();
+            if (prefix.is_empty() || key.starts_with(prefix)) && entry.value().receiver_count() > 0
+            {
+                let _ = entry.value().send(idx);
+            }
+        }
+    }
+
+    /// Conservatively wake every KV blocking query (session invalidation,
+    /// prefix/tree deletion, or cluster-mode replication where the exact key
+    /// set is not available to the index hook).
+    pub fn notify_all_kv(&self) {
+        let idx = self.current_index(ConsulTable::KVS);
+        for entry in self.kv_exact_watches.iter() {
+            if entry.value().receiver_count() > 0 {
+                let _ = entry.value().send(idx);
+            }
+        }
+        for entry in self.kv_prefix_watches.iter() {
+            if entry.value().receiver_count() > 0 {
+                let _ = entry.value().send(idx);
+            }
+        }
+    }
+
     /// Parse the `wait` query parameter from Consul/Go duration format.
     ///
     /// Delegates to the unified `parse_go_duration` which supports all
@@ -500,6 +586,60 @@ mod tests {
 
         let reached = handle.await.unwrap();
         assert!(!reached, "KVS wait should NOT be woken by Sessions update");
+    }
+
+    #[tokio::test]
+    async fn test_kv_wake_is_scoped_to_watched_key() {
+        let idx = ConsulTableIndex::new();
+        let a = idx.clone();
+        let b = idx.clone();
+
+        let ha = tokio::spawn(async move {
+            a.wait_for_kv_change("scale/a", false, 1, Some(Duration::from_secs(2)))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let new_idx = idx.increment(ConsulTable::KVS);
+        let hb = tokio::spawn(async move {
+            b.wait_for_kv_change("scale/b", false, new_idx, Some(Duration::from_secs(2)))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        idx.notify_kv_key("scale/a");
+
+        assert!(ha.await.unwrap(), "exact-key watcher must wake");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !hb.is_finished(),
+            "unrelated exact-key watcher must not wake early on another key"
+        );
+        idx.increment(ConsulTable::KVS);
+        idx.notify_kv_key("scale/b");
+        assert!(hb.await.unwrap(), "watcher must wake on its own key");
+    }
+
+    #[tokio::test]
+    async fn test_kv_prefix_wake_matches_upstream_prefix_semantics() {
+        let idx = ConsulTableIndex::new();
+        let p = idx.clone();
+        let hp = tokio::spawn(async move {
+            p.wait_for_kv_change("scale/", true, 1, Some(Duration::from_secs(2)))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        idx.increment(ConsulTable::KVS);
+        idx.notify_kv_key("unrelated/key");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !hp.is_finished(),
+            "prefix watcher must not wake on a key outside its prefix"
+        );
+        idx.increment(ConsulTable::KVS);
+        idx.notify_kv_key("scale/kv/0001");
+        assert!(
+            hp.await.unwrap(),
+            "prefix watcher must wake on matching key"
+        );
     }
 
     #[test]

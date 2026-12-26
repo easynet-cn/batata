@@ -5724,6 +5724,47 @@ async fn test_blocking_query_wakes_when_the_key_changes() {
     );
 }
 
+/// Upstream Consul watches the exact key (or prefix with `?recurse`). An
+/// unrelated key write must not wake an exact-key waiter early, otherwise
+/// thousands of independent watchers wake on every single-key mutation.
+#[actix_web::test]
+async fn test_kv_blocking_query_ignores_unrelated_key_write() {
+    let app = create_test_app().await;
+    let base = kv_put(&app, "bq/scoped", "v1").await;
+
+    let blocking = async {
+        let start = std::time::Instant::now();
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/v1/kv/bq/scoped?index={base}&wait=2s"))
+                .to_request(),
+        )
+        .await;
+        (resp, start.elapsed())
+    };
+    let writer = async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        kv_put(&app, "bq/unrelated", "v1").await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        kv_put(&app, "bq/scoped", "v2").await
+    };
+
+    let ((blocked, elapsed), _) = tokio::join!(blocking, writer);
+    assert!(
+        consul_index_of(&blocked) > base,
+        "blocking query must observe the watched key write"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(110),
+        "unrelated key write must not wake the exact-key waiter early, took {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "watched key write must wake promptly, took {elapsed:?}"
+    );
+}
+
 /// With nothing changing, the wait expires and the *unchanged* index comes back.
 #[actix_web::test]
 async fn test_blocking_query_times_out_when_nothing_changes() {

@@ -2233,7 +2233,7 @@ pub async fn get_kv(
             .as_deref()
             .and_then(ConsulIndexProvider::parse_wait_duration);
         let reached = index_provider
-            .wait_for_change(ConsulTable::KVS, target_index, wait_dur)
+            .wait_for_kv_change(&key, recurse || keys_only, target_index, wait_dur)
             .await;
         if !reached {
             let has_data = kv_service.get(&key).is_some()
@@ -2369,6 +2369,7 @@ pub async fn put_kv(
     crate::api_metrics::incr_endpoint("kv_put", "success");
     if success && !kv_service.is_replicated() {
         index_provider.increment(ConsulTable::KVS);
+        index_provider.notify_kv_key(&key);
     }
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::KVS));
     consul_ok(&meta).json(success)
@@ -2419,6 +2420,7 @@ pub async fn delete_kv(
 
     if applied && !kv_service.is_replicated() {
         index_provider.increment(ConsulTable::KVS);
+        index_provider.notify_kv_key(&key);
     }
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::KVS));
     consul_ok(&meta).json(if cas_delete { applied } else { true })
@@ -2493,6 +2495,18 @@ pub async fn txn(
             )
         })
     });
+    let txn_write_keys: Vec<(String, bool)> = ops
+        .iter()
+        .filter_map(|op| {
+            let kv = op.kv.as_ref()?;
+            let verb = kv.verb.to_ascii_lowercase();
+            let write = matches!(
+                verb.as_str(),
+                "set" | "cas" | "delete" | "delete-cas" | "delete-tree" | "lock" | "unlock"
+            );
+            write.then(|| (kv.key.clone(), verb == "delete-tree"))
+        })
+        .collect();
     let result = kv_service.transaction(ops).await;
 
     // A failed replicated write is a service error, not a transaction conflict.
@@ -2507,6 +2521,13 @@ pub async fn txn(
     }
     if has_write && !kv_service.is_replicated() {
         index_provider.increment(ConsulTable::KVS);
+        if txn_write_keys.iter().any(|(_, tree)| *tree) {
+            index_provider.notify_all_kv();
+        } else {
+            for (k, _) in &txn_write_keys {
+                index_provider.notify_kv_key(k);
+            }
+        }
     }
     HttpResponse::Ok().json(result)
 }

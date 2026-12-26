@@ -224,6 +224,7 @@ impl ConsulResultHandler {
             );
             // Wake blocking queries watching KVS/Sessions tables
             idx.increment(ConsulTable::KVS);
+            idx.notify_all_kv();
             idx.increment(ConsulTable::Sessions);
         });
     }

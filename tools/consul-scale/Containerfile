@@ -1,0 +1,21 @@
+# Consul scale worker image — consul/api v1.35.1 Go SDK worker + HTTP/TCP
+# probe echo listener. Build the linux/arm64 static binary first:
+#   GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/consul-scale-worker ./cmd/consul-scale-worker
+# Then:
+#   podman build -f Containerfile -t localhost/batata-consul-scale-worker:local .
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY bin/consul-scale-worker /usr/local/bin/consul-scale-worker
+
+ENV CONSUL_HTTP_ADDR=consul-server:8500 \
+    MANIFEST=/data/manifest.jsonl \
+    LISTEN_PORT=19999 \
+    PROBE_PORT_BASE=21000 \
+    PORTS_PER_WORKER=100
+
+WORKDIR /data
+EXPOSE 19999 21000-21999
+ENTRYPOINT ["/usr/local/bin/consul-scale-worker"]
