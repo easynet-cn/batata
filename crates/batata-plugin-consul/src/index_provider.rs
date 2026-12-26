@@ -17,6 +17,11 @@ use tokio::sync::watch;
 
 use crate::constants::{CF_CONSUL_INDEXES, CF_CONSUL_KV};
 
+/// Prefix for durable KV graveyard rows inside the `consul_indexes` CF.
+/// Kept separate from the fixed `ConsulTable::ALL` keys so table restore never
+/// confuses a tombstone with a table high-water mark.
+const KV_TOMBSTONE_PREFIX: &str = "kvs_tombstone:";
+
 /// Maximum blocking query wait time (10 minutes, consistent with Consul).
 const MAX_BLOCKING_WAIT: Duration = Duration::from_secs(600);
 
@@ -153,6 +158,21 @@ pub struct ConsulTableIndex {
     kv_exact_watches: Arc<DashMap<String, watch::Sender<u64>>>,
     /// Prefix blocking-query waiters on `/v1/kv/{prefix}?recurse` / `?keys`.
     kv_prefix_watches: Arc<DashMap<String, watch::Sender<u64>>>,
+    /// Upstream KV graveyard (`state.Graveyard` / "tombstones" table).
+    ///
+    /// Deleting a key or tree removes its memdb entry but leaves a tombstone at
+    /// that key/prefix with the delete's Raft log index. `KVSList` combines the
+    /// max `ModifyIndex` of matching entries with the max tombstone index under
+    /// the requested prefix so `X-Consul-Index` never falls back to the full
+    /// table high-water mark on unrelated writes.
+    kv_graveyard: Arc<DashMap<String, u64>>,
+    /// Latest `ModifyIndex` of every live KV key (`CF_CONSUL_KV` mirror).
+    ///
+    /// Blocking-query wake-ups must recompute the scoped index without touching
+    /// RocksDB: at 10K concurrent watchers a per-waiter `get_cf` saturates the
+    /// blocking pool and turns a 4 ms wake into seconds. This map is updated
+    /// on every committed KV mutation in both standalone and Raft apply paths.
+    kv_key_index: Arc<DashMap<String, u64>>,
 }
 
 impl ConsulTableIndex {
@@ -175,6 +195,8 @@ impl ConsulTableIndex {
             persisted_db: Arc::new(RwLock::new(None)),
             kv_exact_watches: Arc::new(DashMap::new()),
             kv_prefix_watches: Arc::new(DashMap::new()),
+            kv_graveyard: Arc::new(DashMap::new()),
+            kv_key_index: Arc::new(DashMap::new()),
         }
     }
 
@@ -246,6 +268,17 @@ impl ConsulTableIndex {
             }
         }
 
+        for item in db.iterator_cf(cf, rocksdb::IteratorMode::Start).flatten() {
+            let Ok(key) = std::str::from_utf8(&item.0) else {
+                continue;
+            };
+            if let Some(tombstone_key) = key.strip_prefix(KV_TOMBSTONE_PREFIX)
+                && let Ok(index) = decode_index(&item.1, ConsulTable::KVS)
+            {
+                self.observe_tombstone(tombstone_key, index);
+            }
+        }
+
         // A committed FSM write may precede the durable index update on a
         // crash. KV entries carry their authoritative ModifyIndex, so use it
         // to advance the restored table index to at least that value.
@@ -254,6 +287,9 @@ impl ConsulTableIndex {
                 .iterator_cf(kv_cf, rocksdb::IteratorMode::Start)
                 .flatten()
             {
+                let Ok(key) = std::str::from_utf8(&item.0) else {
+                    continue;
+                };
                 let Ok(stored) = serde_json::from_slice::<serde_json::Value>(&item.1) else {
                     continue;
                 };
@@ -263,6 +299,7 @@ impl ConsulTableIndex {
                     .and_then(|value| value.as_u64())
                 {
                     self.observe(ConsulTable::KVS, index);
+                    self.observe_kv_key(key, index);
                 }
             }
         }
@@ -355,23 +392,122 @@ impl ConsulTableIndex {
         }
     }
 
+    /// Record a KV deletion tombstone at `key` (exact delete) or `prefix`
+    /// (recursive delete), matching upstream `kvsGraveyard.InsertTxn`.
+    /// The graveyard is persisted so `X-Consul-Index` survives restarts without
+    /// regressing on deleted subtrees.
+    pub fn record_kv_tombstone(&self, key: &str, index: u64) {
+        self.record_kv_tombstone_inner(key, index, false);
+    }
+
+    /// Recursive-delete tombstone: also drops live key indexes under `prefix`.
+    pub fn record_kv_tombstone_tree(&self, prefix: &str, index: u64) {
+        self.record_kv_tombstone_inner(prefix, index, true);
+    }
+
+    fn record_kv_tombstone_inner(&self, key: &str, index: u64, tree: bool) {
+        if index == 0 {
+            return;
+        }
+        self.observe_tombstone(key, index);
+        if tree {
+            self.kv_key_index.retain(|k, _| !k.starts_with(key));
+        } else {
+            self.kv_key_index.remove(key);
+        }
+        let db = self
+            .persisted_db
+            .read()
+            .map_err(|e| anyhow::anyhow!("index provider DB lock poisoned: {e}"))
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(db) = db {
+            let cf = db.cf_handle(CF_CONSUL_INDEXES);
+            if let Some(cf) = cf {
+                let tombstone_key = format!("{KV_TOMBSTONE_PREFIX}{key}");
+                if let Err(e) = db.put_cf(cf, tombstone_key.as_bytes(), index.to_be_bytes()) {
+                    tracing::error!(
+                        key,
+                        index,
+                        error = %e,
+                        "failed to persist KV tombstone index"
+                    );
+                }
+            } else {
+                tracing::error!("Consul index column family missing; KV tombstone not persisted");
+            }
+        }
+    }
+
+    fn observe_tombstone(&self, key: &str, index: u64) -> u64 {
+        let mut entry = self.kv_graveyard.entry(key.to_string()).or_insert(0);
+        let new_index = (*entry).max(index);
+        *entry = new_index;
+        new_index
+    }
+
+    /// Upstream `Graveyard::GetMaxIndexTxn`: maximum tombstone index under
+    /// `prefix` (including tombstones at `prefix` itself).
+    pub fn kv_graveyard_max_index(&self, prefix: &str) -> u64 {
+        let mut max_index = 0u64;
+        for entry in self.kv_graveyard.iter() {
+            if prefix.is_empty() || entry.key().starts_with(prefix) {
+                max_index = max_index.max(*entry.value());
+            }
+        }
+        max_index
+    }
+
+    /// Record the latest `ModifyIndex` of a live KV key.
+    pub fn observe_kv_key(&self, key: &str, index: u64) {
+        if index == 0 {
+            return;
+        }
+        let mut entry = self.kv_key_index.entry(key.to_string()).or_insert(0);
+        *entry = (*entry).max(index);
+    }
+
+    /// O(1) live-key `ModifyIndex` lookup; 0 means the key is absent.
+    pub fn kv_key_index(&self, key: &str) -> u64 {
+        self.kv_key_index.get(key).map(|v| *v).unwrap_or(0)
+    }
+
+    /// Maximum `ModifyIndex` among live keys under `prefix` (in-memory).
+    pub fn kv_prefix_range_max(&self, prefix: &str) -> u64 {
+        let mut max_index = 0u64;
+        for entry in self.kv_key_index.iter() {
+            if prefix.is_empty() || entry.key().starts_with(prefix) {
+                max_index = max_index.max(*entry.value());
+            }
+        }
+        max_index
+    }
+
     /// Block until a KV change relevant to `key` (or `prefix` when `recurse`
-    /// is true) advances the KVS index past `target_index`, or until `wait`.
+    /// is true) advances the **scoped** KV index past `target_index`.
     ///
-    /// The returned `X-Consul-Index` is still the KVS table high-water mark,
-    /// matching upstream; only the wake-up is scoped to the watched keyspace.
-    pub async fn wait_for_kv_change(
+    /// Matches upstream `blockingquery.Query`: the client's `?index=` is
+    /// compared against the same per-key/per-prefix index returned in
+    /// `X-Consul-Index`, not the whole-table high-water mark. The per-key/prefix
+    /// watch channel is only a wake-up signal; on every wake (including a
+    /// conservative `notify_all_kv`) the current scoped index is recomputed so
+    /// unrelated writes never return a spurious response.
+    pub async fn wait_for_kv_change<F>(
         &self,
         key: &str,
         recurse: bool,
         target_index: u64,
         wait: Option<Duration>,
-    ) -> bool {
-        let state = &self.kvs;
-        if target_index == 0 || state.index.load(Ordering::SeqCst) > target_index {
+        scoped_index: F,
+    ) -> bool
+    where
+        F: Fn() -> u64,
+    {
+        if target_index == 0 || scoped_index() > target_index {
             return true;
         }
         let timeout = wait.unwrap_or(DEFAULT_BLOCKING_WAIT).min(MAX_BLOCKING_WAIT);
+        let deadline = tokio::time::Instant::now() + timeout;
         let watches = if recurse {
             &self.kv_prefix_watches
         } else {
@@ -380,15 +516,26 @@ impl ConsulTableIndex {
         if watches.len() > 65536 {
             watches.retain(|_, tx| tx.receiver_count() > 0);
         }
-        let initial = state.index.load(Ordering::SeqCst);
+        let initial = self.current_index(ConsulTable::KVS);
         let tx = watches
             .entry(key.to_string())
             .or_insert_with(|| watch::channel(initial).0)
             .clone();
         let mut rx = tx.subscribe();
-        tokio::select! {
-            changed = rx.wait_for(|i| *i > target_index) => changed.is_ok(),
-            _ = tokio::time::sleep(timeout) => state.index.load(Ordering::SeqCst) > target_index,
+        loop {
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return scoped_index() > target_index;
+                    }
+                    if scoped_index() > target_index {
+                        return true;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return scoped_index() > target_index;
+                }
+            }
         }
     }
 
@@ -594,15 +741,25 @@ mod tests {
         let a = idx.clone();
         let b = idx.clone();
 
+        let a2 = a.clone();
         let ha = tokio::spawn(async move {
-            a.wait_for_kv_change("scale/a", false, 1, Some(Duration::from_secs(2)))
-                .await
+            a.wait_for_kv_change("scale/a", false, 1, Some(Duration::from_secs(2)), || {
+                a2.current_index(ConsulTable::KVS)
+            })
+            .await
         });
         tokio::time::sleep(Duration::from_millis(10)).await;
         let new_idx = idx.increment(ConsulTable::KVS);
+        let b2 = b.clone();
         let hb = tokio::spawn(async move {
-            b.wait_for_kv_change("scale/b", false, new_idx, Some(Duration::from_secs(2)))
-                .await
+            b.wait_for_kv_change(
+                "scale/b",
+                false,
+                new_idx,
+                Some(Duration::from_secs(2)),
+                || b2.current_index(ConsulTable::KVS),
+            )
+            .await
         });
         tokio::time::sleep(Duration::from_millis(10)).await;
         idx.notify_kv_key("scale/a");
@@ -622,9 +779,12 @@ mod tests {
     async fn test_kv_prefix_wake_matches_upstream_prefix_semantics() {
         let idx = ConsulTableIndex::new();
         let p = idx.clone();
+        let p2 = p.clone();
         let hp = tokio::spawn(async move {
-            p.wait_for_kv_change("scale/", true, 1, Some(Duration::from_secs(2)))
-                .await
+            p.wait_for_kv_change("scale/", true, 1, Some(Duration::from_secs(2)), || {
+                p2.current_index(ConsulTable::KVS)
+            })
+            .await
         });
         tokio::time::sleep(Duration::from_millis(10)).await;
         idx.increment(ConsulTable::KVS);
@@ -673,5 +833,22 @@ mod tests {
         let restored = ConsulTableIndex::new();
         restored.attach_db(db).unwrap();
         assert_eq!(restored.current_index(ConsulTable::KVS), 777);
+    }
+
+    #[test]
+    fn test_kv_tombstone_survives_reopen() {
+        let (db, _dir) = crate::kv::open_temp_consul_db();
+        let index = ConsulTableIndex::new();
+        index.attach_db(db.clone()).unwrap();
+        index.update(ConsulTable::KVS, 400);
+        index.record_kv_tombstone("pfx/deleted", 410);
+        index.record_kv_tombstone("other/deleted", 420);
+
+        let restored = ConsulTableIndex::new();
+        restored.attach_db(db).unwrap();
+        assert_eq!(restored.kv_graveyard_max_index("pfx/"), 410);
+        assert_eq!(restored.kv_graveyard_max_index("other/"), 420);
+        assert_eq!(restored.kv_graveyard_max_index("missing/"), 0);
+        assert_eq!(restored.kv_graveyard_max_index(""), 420);
     }
 }

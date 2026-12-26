@@ -222,8 +222,12 @@ impl ConsulResultHandler {
                 invalidated.len(),
                 check_id_owned
             );
-            // Wake blocking queries watching KVS/Sessions tables
-            idx.increment(ConsulTable::KVS);
+            // Wake blocking queries watching KVS/Sessions tables. Standalone
+            // session destroy already allocated a shared KVS index for the
+            // released/deleted keys; avoid advancing KVS twice there.
+            if !session_service.has_index_provider() {
+                idx.increment(ConsulTable::KVS);
+            }
             idx.notify_all_kv();
             idx.increment(ConsulTable::Sessions);
         });

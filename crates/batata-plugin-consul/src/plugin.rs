@@ -296,8 +296,11 @@ impl ConsulPlugin {
         // so Go SDK lock monitors never saw the leader channel close.
         let session = ConsulSessionService::with_rocks(shared_db.clone())
             .with_node_name(self.dc_config.node_name.clone())
-            .with_lock_delay(lock_delay.clone());
-        let kv = ConsulKVService::with_rocks(shared_db.clone()).with_lock_delay(lock_delay);
+            .with_lock_delay(lock_delay.clone())
+            .with_index_provider(index_provider.clone());
+        let kv = ConsulKVService::with_rocks(shared_db.clone())
+            .with_lock_delay(lock_delay)
+            .with_index_provider(index_provider.clone());
         let check_index = Arc::new(crate::check_index::ConsulCheckIndex::new());
         let peering = Arc::new(ConsulPeeringService::new());
         let config_entry = ConsulConfigEntryService::new();

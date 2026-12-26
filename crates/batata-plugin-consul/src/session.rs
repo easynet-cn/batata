@@ -64,6 +64,9 @@ pub struct ConsulSessionService {
     raft_node: Option<Arc<ConsulRaftWriter>>,
     /// Shared leader-local lock-delay map, used by standalone session destroy.
     lock_delay: crate::lock_delay::ConsulLockDelay,
+    /// Shared table index provider (standalone mode only), so session destroy
+    /// allocates an upstream-equivalent KVS index for released/deleted keys.
+    index_provider: Option<ConsulIndexProvider>,
 }
 
 impl ConsulSessionService {
@@ -80,6 +83,7 @@ impl ConsulSessionService {
             _temp_dir: Some(temp_dir),
             raft_node: None,
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
+            index_provider: None,
         }
     }
 
@@ -87,6 +91,17 @@ impl ConsulSessionService {
     pub fn with_node_name(mut self, node_name: String) -> Self {
         self.node_name = node_name;
         self
+    }
+
+    /// Attach the shared table index provider (standalone mode only).
+    pub fn with_index_provider(mut self, index_provider: ConsulIndexProvider) -> Self {
+        self.index_provider = Some(index_provider);
+        self
+    }
+
+    /// Whether this service allocates KVS delete indexes from the shared provider.
+    pub fn has_index_provider(&self) -> bool {
+        self.index_provider.is_some()
     }
 
     /// Create a new session service backed by an existing RocksDB instance.
@@ -147,6 +162,7 @@ impl ConsulSessionService {
             _temp_dir: None,
             raft_node: None,
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
+            index_provider: None,
         }
     }
 
@@ -167,6 +183,7 @@ impl ConsulSessionService {
             _temp_dir: Some(temp_dir),
             raft_node: None,
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
+            index_provider: None,
         }
     }
 
@@ -205,6 +222,7 @@ impl ConsulSessionService {
             _temp_dir: None,
             raft_node: Some(raft_node),
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
+            index_provider: None,
         }
     }
 
@@ -347,15 +365,33 @@ impl ConsulSessionService {
             // Standalone uses the same FSM helper as Raft apply so `release`
             // and `delete` behave identically in both deployment modes.
             // Capture the delay payload before the helper removes the session
-            // index.
+            // index. The delete index must come from the shared KVS sequence:
+            // using a unix timestamp here would put released keys' ModifyIndex
+            // in a different numeric domain from X-Consul-Index and break
+            // blocking queries / CAS on those keys.
             let delay_info = crate::raft::plugin_handler::session_delay_info(&self.db, session_id);
+            let delete_index = self
+                .index_provider
+                .as_ref()
+                .map(|p| p.increment(ConsulTable::KVS))
+                .unwrap_or_else(current_unix_secs);
             let success = crate::raft::plugin_handler::apply_session_destroy(
                 &self.db,
                 session_id,
-                current_unix_secs(),
+                delete_index,
             )
             .success;
             if success {
+                if let Some(provider) = &self.index_provider {
+                    for key in &delay_info.keys {
+                        if stored.session.behavior == "delete" {
+                            provider.record_kv_tombstone(key, delete_index);
+                        } else {
+                            provider.observe_kv_key(key, delete_index);
+                        }
+                    }
+                    provider.notify_all_kv();
+                }
                 self.lock_delay
                     .set_keys(&delay_info.keys, stored.session.lock_delay);
             }
@@ -799,10 +835,13 @@ pub async fn destroy_session(
     // SessionDestroy, on every node. No client-side KV mutation here.
     let destroyed = session_service.destroy_session(&session_id).await;
     if destroyed {
-        // Wake local blocking queries (e.g., Go SDK Lock monitor). In
-        // cluster mode the FSM also advances the replicated KVS index.
-        index_provider.increment(ConsulTable::KVS);
-        index_provider.notify_all_kv();
+        // With a shared provider, standalone destroy already advanced KVS and
+        // woke key/prefix watchers with the committed delete index; avoid a
+        // second increment. Cluster mode advances KVS via the FSM apply hook.
+        if !session_service.has_index_provider() {
+            index_provider.increment(ConsulTable::KVS);
+            index_provider.notify_all_kv();
+        }
         index_provider.increment(ConsulTable::Sessions);
     }
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Sessions));

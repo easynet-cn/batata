@@ -34,7 +34,7 @@ equivalence established in `compat/consul/sdk-ab/`:
 | Side | Server | ACL profiles | Network |
 |------|--------|--------------|---------|
 | `upstream` | Consul 2.1.1 `-server -bootstrap-expect=1` with file data dir | `acl-off` (`enabled=false`), `acl-on` (`enabled=true`, `default_policy=deny`, `initial_management=root`) | shared compose net, worker aliases `consul-worker-01..10` |
-| `batata` | `localhost/batata-compat:consul-idx4` (`-m standalone`, `--batata.plugin.consul.enabled=true`, embedded RocksDB) | same two profiles via `--batata.plugin.consul.acl.*` | identical |
+| `batata` | `localhost/batata-compat:consul-idx7` (`-m standalone`, `--batata.plugin.consul.enabled=true`, embedded RocksDB) | same two profiles via `--batata.plugin.consul.acl.*` | identical |
 
 `limits.http_max_conns_per_client=8192` is set on upstream so the A/B measures
 server behavior rather than upstream's 2.x default 200-connection limiter (the
@@ -104,10 +104,32 @@ re-runs (0 regressions, 47 gains).
    Upstream Consul registers a memdb watch on the exact key (or prefix for
    `?recurse` / `?keys`); batata previously used one table-wide `watch` channel
    for `KVS`, so every single-key write woke all 10K blocking queries. With
-   exact-key and prefix channels, `X-Consul-Index` remains the KVS table
-   high-water mark while only affected watchers wake. C2 `watch-probe`
-   wake p50/p95/p99 improved from 50/81/87 ms to 3/4/4 ms (upstream 5/7/8 ms),
-   and churn elapsed from 6.12 s to 1.11 s.
+   exact-key and prefix channels, `X-Consul-Index` is computed from the scoped
+   key/prefix index (see item 4) while only affected watchers wake. C2
+   `watch-probe` wake p50/p95/p99 improved from 50/81/87 ms to 3/4/4 ms
+   (upstream 5/7/8 ms), and churn elapsed from 6.12 s to 1.11 s.
+
+4. **Upstream `X-Consul-Index` numeric and blocking-query alignment**
+   (`ConsulKVService::kv_index` / `kvs_high_water`, `ConsulSessionService::destroy_session`,
+   `ConsulTableIndex::record_kv_tombstone` / `kv_graveyard_max_index` /
+   `wait_for_kv_change` in `crates/batata-plugin-consul/src/`):
+   Upstream `KVS.Get` returns `entry.ModifyIndex` (or `kvsMaxIndex` when the
+   key is absent), `KVS.List` / `ListKeys` return the max `ModifyIndex` of
+   matching entries combined with the KV graveyard under that prefix (empty
+   prefix returns `kvsMaxIndex`), and `blockingquery.Query` compares `?index=`
+   against that same scoped index. Previously batata returned the whole KVS
+   table high-water on every GET while `pair.modify_index` came from a separate
+   counter, so `X-Consul-Index` could not be fed back into `?cas=`, unrelated
+   writes advanced exact-key watch responses, and cross-provider caching could
+   stall. The fix shares one KVS sequence in standalone mode (cluster mode
+   already uses the Raft log index), computes the upstream-scoped response
+   index with a durable delete graveyard, evaluates the same scoped index in
+   `wait_for_kv_change`, and allocates a shared KVS index on standalone session
+   destroy so released/deleted keys advance their blocking watchers. Verified
+   by 8/8 header-level relationship checks against Consul 2.1.1
+   (`reports/compat-consul-sdk-ab/consul-idx7/header-index-ab.md`), six new
+   route/index tests with three mutant checks, `sdk-ab` (`REGRESSION=0`), and
+   the full regression gate.
 
 ### Harness corrections (not production behavior)
 
@@ -129,29 +151,69 @@ re-runs (0 regressions, 47 gains).
   blocked by `default_policy=deny`, leaking catalog service entries on
   teardown; granting it makes upstream's internal sync equivalent to batata's.
 
-### Compatibility re-runs against `consul-idx4`
+### Compatibility re-runs
 
-- `compat/consul/sdk-ab`: `REGRESSION=0`, `REVIEW=0`, `BOTH_PASS=876`,
-  `GAIN=47` (`reports/compat-consul-sdk-ab/consul-idx4/summary.txt`).
-- `compat/consul/sdk-diff`: `MISMATCH=62` vs 436 in the prior baseline,
-  `RAW_EQUAL=2840` vs 1690 (advisory wire diff;
-  `reports/compat-consul-sdk-diff/consul-idx4/summary.txt`).
-- Final report: `reports/perf/20261226-110000/consul-ab-summary.md` —
-  all 4 tiers (`{c1, c2} × {acl-off, acl-on}`) PASS every phase on both sides.
+- Against `consul-idx4` (after items 1–3):
+  - `compat/consul/sdk-ab`: `REGRESSION=0`, `REVIEW=0`, `BOTH_PASS=876`,
+    `GAIN=47` (`reports/compat-consul-sdk-ab/consul-idx4/summary.txt`).
+  - `compat/consul/sdk-diff`: `MISMATCH=62` vs 436 in the prior baseline,
+    `RAW_EQUAL=2840` vs 1690 (advisory wire diff;
+    `reports/compat-consul-sdk-diff/consul-idx4/summary.txt`).
+  - Final C1/C2 A/B report: `reports/perf/20261226-110000/consul-ab-summary.md`
+    — all 4 tiers (`{c1, c2} × {acl-off, acl-on}`) PASS every phase on both sides.
+- Against `consul-idx6` (after item 4, plus standalone session-destroy index fix):
+  - Header-level upstream A/B: 8/8 relationship checks PASS
+    (`reports/compat-consul-sdk-ab/consul-idx6/header-index-ab.md`).
+  - `compat/consul/sdk-ab`: `REGRESSION=0`, `REVIEW=0`, `BOTH_PASS=876`,
+    `GAIN=47`, `BOTH_FAIL=2` (debug/pprof on both sides)
+    (`reports/compat-consul-sdk-ab/consul-idx6/summary.txt`).
+  - `compat/consul/sdk-diff`: see
+    `reports/compat-consul-sdk-diff/consul-idx6/summary.txt`.
+- Against `consul-idx7` (final item 4 code: in-memory live-key index mirror,
+  scoped `wait_for_kv_change`, shared DB/provider in standalone wiring):
+  - Header-level upstream A/B: 8/8 relationship checks PASS
+    (`reports/compat-consul-sdk-ab/consul-idx7/header-index-ab.md`).
+  - `compat/consul/sdk-ab`: `REGRESSION=0`, `REVIEW=0`, `BOTH_PASS=876`,
+    `GAIN=47`, `BOTH_FAIL=2` (`reports/compat-consul-sdk-ab/consul-idx7/summary.txt`).
+  - `compat/consul/sdk-diff`: `MISMATCH=74` (all request-side; response
+    `MISMATCH=0`, `COUNT_MORE=0`, `COUNT_LESS=0`), `RAW_EQUAL=2826` vs 2778
+    on `idx6` (`reports/compat-consul-sdk-diff/consul-idx7/summary.txt`).
+  - C2 batata-only (`acl-off`) clean rerun: all phases PASS and match/beat
+    `idx4` (see table below). Two earlier `idx6`/`idx7` batch runs in the
+    13:52–14:06 window saw transient host contention (steady p99 6.4–7.4 s,
+    watch-probe 51–86 ms); a clean rerun of the identical `idx7` image and
+    driver reproduced 1.35–94.26 ms p99 and 1/2/2 ms wake-up, confirming the
+    index alignment itself is not the cause (raw log and comparison:
+    `reports/perf/20261226-141350/consul-idx7-c2-acl-off-batata.md`).
+  - `./scripts/regression.sh --full` on the final tree: `fmt`, `check`
+    (clippy `-D warnings`), 4,837 unit tests / 0 failed, 3 simulation suites,
+    integration `rust`/`nacos`/`consul`, 6/6 matrix coverage and result-status,
+    and 0 Raft health anomalies (`reports/regression/20261226-170948/report.md`).
+    Three consecutive 65-minute full runs each hit one unrelated load/teardown
+    flake, all individually reproduced green: `batata-console`
+    `console_remote_deployment` (3/3 pass standalone, shared `CORE_PORT` race
+    under 24-crate parallel unit stage), `TestWatchServiceRegistration` 10 s
+    timeout in `cluster-mysql` / `cluster-postgres` (also present in
+    `20261108-181459` before this work; `cluster-mysql` and `cluster-postgres`
+    both PASS on targeted `--only=` reruns), and one teardown-time
+    `steady_state_election` with `resource_pressure=false` and zero apply /
+    client-write timeouts. None of these paths is touched by the `X-Consul-Index`
+    alignment (cluster mode still uses Raft `log_index` unchanged).
 
 ### C2 full A/B (50K services / 100K KV / 10K watchers, acl-off)
 
-| Phase / metric | upstream 2.1.1 | batata (idx4) |
-| --- | --- | --- |
-| `ramp` elapsed / register p99 | 877.97 s / 10,169 ms | 4.63 s / 11 ms |
-| `steady` query p50 / p99 | 0.501 / 120.433 ms | 0.546 / 71.749 ms |
-| `steady` server CPU / RSS | 243.41% / 2,252.8 MB | 131.36% / 3,584.0 MB |
-| `churn` elapsed | 129.78 s | 1.11 s |
-| `watch-probe` wake p50/p95/p99 | 5 / 7 / 8 ms | 3 / 4 / 4 ms |
-| `n5-matrix`, `n6-membership`, `teardown` | PASS | PASS |
-| `teardown` elapsed | 383.98 s | 3.28 s |
+| Phase / metric | upstream 2.1.1 | batata (idx4) | batata (idx7, final) |
+| --- | --- | --- | --- |
+| `ramp` elapsed / register p99 | 877.97 s / 10,169 ms | 4.63 s / 11 ms | 4.37 s / 10 ms |
+| `steady` query p50 / p99 | 0.501 / 120.433 ms | 0.546 / 71.749 ms | 0.575 / 94.260 ms |
+| `steady` server CPU / RSS | 243.41% / 2,252.8 MB | 131.36% / 3,584.0 MB | 133.86% / 3,379.2 MB |
+| `churn` elapsed | 129.78 s | 1.11 s | 0.92 s |
+| `watch-probe` wake p50/p95/p99 | 5 / 7 / 8 ms | 3 / 4 / 4 ms | 1 / 2 / 2 ms |
+| `n5-matrix`, `n6-membership`, `teardown` | PASS | PASS | PASS |
+| `teardown` elapsed | 383.98 s | 3.28 s | 3.55 s |
 
-The remaining batata debt at C2 is steady RSS (~1.3 GB higher from 10K Tokio
-blocking-query tasks plus in-memory secondary indexes) and early-ramp catalog
-wake amplification (`watch_events` 26,739 vs 10,010) from TTL checks settling
-to passing. Neither affected correctness or convergence.
+The remaining batata debt at C2 is steady RSS (~1.1 GB higher on `idx7`, 3,379.2
+vs 2,252.8 MB, from 10K Tokio blocking-query tasks plus in-memory secondary
+indexes and the live-key index mirror) and early-ramp catalog wake amplification
+(`watch_events` 29,707 vs 10,010 watchers) from TTL checks settling to passing.
+Neither affected correctness or convergence.

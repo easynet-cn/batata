@@ -1,0 +1,14 @@
+run=consul-idx7
+--- images ---
+docker.io/hashicorp/consul:2.1.1=aa908b4f1bebc338ba400f371e13fb47b4f3810529ecbc8586f4650f1112b443
+localhost/batata-compat:consul-idx7=56112905185e937210d7e0468dc5ef1bec0b006fb2047da2fe6f9e60020cad6b
+batata-sdk-ab-consul-go:local=05f9a5deaae4cd1c7254f68ec31cc5d235fdaac32098d0a2f1290af0e35f7f9e
+acl_off_baseline_rc=0
+acl_off_batata_rc=0
+acl_on_baseline_rc=0
+acl_on_batata_rc=0
+note=advisory only; verdicts do not affect any gate
+--- behaviour ---
+[acl-off] BOTH_PASS=421 BOTH_FAIL=1 BOTH_SKIP=22 BASE_ONLY=7 COMBO_ONLY=65 REGRESSION=0 GAIN=22 REVIEW=0
+[acl-on] BOTH_PASS=455 BOTH_FAIL=1 BOTH_SKIP=24 BASE_ONLY=7 COMBO_ONLY=26 REGRESSION=0 GAIN=25 REVIEW=0
+[total] BASE_ONLY=14 BOTH_FAIL=2 BOTH_PASS=876 BOTH_SKIP=46 COMBO_ONLY=91 GAIN=47 REGRESSION=0 REVIEW=0

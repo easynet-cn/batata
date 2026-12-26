@@ -417,6 +417,62 @@ fn apply_consul_request(
     // so blocking queries see the cascaded release/delete.
     let session_destroy = matches!(&request, ConsulRaftRequest::SessionDestroy { .. });
     let kv_transaction = matches!(&request, ConsulRaftRequest::KVTransaction { .. });
+    // Capture affected KV keys before `request` is consumed by the match below
+    // so the in-memory key-index mirror and graveyard stay consistent with the
+    // committed FSM state (used by O(1) X-Consul-Index / blocking wake-ups).
+    let mut kv_written_keys: Vec<String> = Vec::new();
+    let mut kv_tombstones: Vec<(String, bool)> = Vec::new();
+    match &request {
+        ConsulRaftRequest::KVPut { key, .. }
+        | ConsulRaftRequest::KVCas { key, .. }
+        | ConsulRaftRequest::KVAcquireSession { key, .. }
+        | ConsulRaftRequest::KVReleaseSessionKey { key, .. } => {
+            kv_written_keys.push(key.clone());
+        }
+        ConsulRaftRequest::KVReleaseSession { updates, .. } => {
+            kv_written_keys.extend(updates.iter().map(|(key, _)| key.clone()));
+        }
+        ConsulRaftRequest::KVDelete { key, .. } | ConsulRaftRequest::KVCasDelete { key, .. } => {
+            kv_tombstones.push((key.clone(), false));
+        }
+        ConsulRaftRequest::KVDeletePrefix { prefix } if !prefix.is_empty() => {
+            kv_tombstones.push((prefix.clone(), true));
+        }
+        ConsulRaftRequest::KVTransaction { ops } => {
+            for op in ops {
+                let Some(kv) = op.kv.as_ref() else { continue };
+                let verb = kv.verb.to_ascii_lowercase();
+                match verb.as_str() {
+                    "set" | "cas" | "lock" | "unlock" => kv_written_keys.push(kv.key.clone()),
+                    "delete" | "delete-cas" => kv_tombstones.push((kv.key.clone(), false)),
+                    "delete-tree" if !kv.key.is_empty() => {
+                        kv_tombstones.push((kv.key.clone(), true));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ConsulRaftRequest::SessionDestroy { session_id } => {
+            let delay_info = session_delay_info(db, session_id);
+            let delete_behavior = db
+                .get_cf(cf_sessions(db), session_id.as_bytes())
+                .ok()
+                .flatten()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|val| {
+                    val.get("session")
+                        .and_then(|s| s.get("Behavior").or_else(|| s.get("behavior")))
+                        .and_then(|b| b.as_str().map(|s| s == "delete"))
+                })
+                .unwrap_or(false);
+            if delete_behavior {
+                kv_tombstones.extend(delay_info.keys.into_iter().map(|k| (k, false)));
+            } else {
+                kv_written_keys = delay_info.keys;
+            }
+        }
+        _ => {}
+    }
 
     let resp = match request {
         ConsulRaftRequest::KVPut {
@@ -664,6 +720,16 @@ fn apply_consul_request(
     // wake blocking queries as if the KV table had changed.
     if !kv_transaction || resp.success {
         table_index.update(table, log_index);
+        for key in &kv_written_keys {
+            table_index.observe_kv_key(key, log_index);
+        }
+        for (key, tree) in &kv_tombstones {
+            if *tree {
+                table_index.record_kv_tombstone_tree(key, log_index);
+            } else {
+                table_index.record_kv_tombstone(key, log_index);
+            }
+        }
     }
     if session_destroy && resp.success {
         table_index.update(ConsulTable::KVS, log_index);

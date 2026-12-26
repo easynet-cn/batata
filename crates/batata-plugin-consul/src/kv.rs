@@ -402,6 +402,13 @@ pub struct ConsulKVService {
     _temp_dir: Option<Arc<tempfile::TempDir>>,
     /// Optional Raft writer for cluster mode replication (via core Raft PluginWrite)
     raft_node: Option<Arc<ConsulRaftWriter>>,
+    /// Shared table index provider. Attached only in standalone mode so that
+    /// `KVPair.ModifyIndex`, `?cas=`, and `X-Consul-Index` share one sequence,
+    /// matching upstream's single Raft log index. Cluster mode leaves this
+    /// `None`: the FSM rewrites committed entries with the Raft `log_index`,
+    /// and bumping the table index before Raft apply would wake watchers for
+    /// writes that never committed.
+    index_provider: Option<ConsulIndexProvider>,
     /// Leader-local lock-delay map (standalone enforcement; cluster guard uses
     /// the same shared instance on the leader).
     lock_delay: crate::lock_delay::ConsulLockDelay,
@@ -422,6 +429,7 @@ impl ConsulKVService {
             notify: Arc::new(Notify::new()),
             _temp_dir: Some(temp_dir),
             raft_node: None,
+            index_provider: None,
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
             #[cfg(test)]
             fail_raft_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -439,6 +447,7 @@ impl ConsulKVService {
             notify: Arc::new(Notify::new()),
             _temp_dir: None,
             raft_node: None,
+            index_provider: None,
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
             #[cfg(test)]
             fail_raft_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -456,6 +465,7 @@ impl ConsulKVService {
             notify: Arc::new(Notify::new()),
             _temp_dir: None,
             raft_node: Some(raft_node),
+            index_provider: None,
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
             #[cfg(test)]
             fail_raft_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -466,6 +476,19 @@ impl ConsulKVService {
     pub fn with_lock_delay(mut self, lock_delay: crate::lock_delay::ConsulLockDelay) -> Self {
         self.lock_delay = lock_delay;
         self
+    }
+
+    /// Attach the shared table index provider (standalone mode only).
+    /// See [`Self::index_provider`] for why cluster mode does not attach it.
+    pub fn with_index_provider(mut self, index_provider: ConsulIndexProvider) -> Self {
+        self.index_provider = Some(index_provider);
+        self
+    }
+
+    /// Whether this service allocates `ModifyIndex` from the shared table
+    /// index provider (standalone mode).
+    pub fn has_index_provider(&self) -> bool {
+        self.index_provider.is_some()
     }
 
     /// Whether writes are replicated through Raft. The FSM advances the
@@ -533,14 +556,66 @@ impl ConsulKVService {
     // Internal helpers
     // ========================================================================
 
-    /// Get the next index
-    fn next_index(&self) -> u64 {
-        self.index.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    /// Get the next index.
+    ///
+    /// In standalone mode this advances the shared KVS table index so every
+    /// `ModifyIndex` and `X-Consul-Index` share a single upstream-equivalent
+    /// sequence; in cluster mode the FSM rewrites `ModifyIndex` with the
+    /// committed Raft log index.
+    fn next_index(&self, key: &str) -> u64 {
+        match self.index_provider.as_ref() {
+            Some(provider) => {
+                let index = provider.increment(ConsulTable::KVS);
+                if !key.is_empty() {
+                    provider.observe_kv_key(key, index);
+                }
+                index
+            }
+            None => self.index.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        }
     }
 
-    /// Get current index for watch operations
+    /// Get current local index for watch operations
     pub fn current_index(&self) -> u64 {
         self.index.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// KVS table high-water mark (`kvsMaxIndex` in upstream), taking the shared
+    /// provider when attached and falling back to the handler's provider in
+    /// isolated tests.
+    pub fn kvs_high_water(&self, index_provider: &ConsulIndexProvider) -> u64 {
+        self.index_provider
+            .as_ref()
+            .unwrap_or(index_provider)
+            .current_index(ConsulTable::KVS)
+            .max(1)
+    }
+
+    /// Upstream `KVS.Get` / `KVS.List` response index (`X-Consul-Index`) for
+    /// `key`:
+    ///
+    /// * Exact key: `entry.ModifyIndex` when present, otherwise `kvsMaxIndex`.
+    /// * `?recurse` / `?keys` with empty prefix: `kvsMaxIndex`.
+    /// * `?recurse` / `?keys` with non-empty prefix: max `ModifyIndex` of
+    ///   matching entries combined with the max KV graveyard index under that
+    ///   prefix; falls back to `kvsMaxIndex` when neither exists.
+    pub fn kv_index(&self, index_provider: &ConsulIndexProvider, key: &str, list: bool) -> u64 {
+        let provider = self.index_provider.as_ref().unwrap_or(index_provider);
+        let table = self.kvs_high_water(index_provider);
+        if !list {
+            // O(1) in-memory live-key lookup; missing keys return kvsMaxIndex.
+            return match provider.kv_key_index(key) {
+                0 => table,
+                live => live,
+            };
+        }
+        if key.is_empty() {
+            return table;
+        }
+        let scoped = provider
+            .kv_prefix_range_max(key)
+            .max(provider.kv_graveyard_max_index(key));
+        if scoped == 0 { table } else { scoped.max(1) }
     }
 
     /// Read a stored KV entry from RocksDB (blocking-pool helper).
@@ -704,7 +779,7 @@ impl ConsulKVService {
         encoded_value: Option<String>,
         flags: Option<u64>,
     ) -> StoredKV {
-        let index = self.next_index();
+        let index = self.next_index(key);
         let now = current_timestamp();
 
         if let Some(mut existing) = self.get_stored_async(key).await {
@@ -838,7 +913,7 @@ impl ConsulKVService {
     ) -> Result<bool, String> {
         if let Some(mut existing) = self.get_stored_async(&key).await {
             if existing.pair.modify_index == cas_index {
-                existing.pair.modify_index = self.next_index();
+                existing.pair.modify_index = self.next_index(&key);
                 existing.pair.value = Some(BASE64.encode(value.as_bytes()));
                 if let Some(f) = flags {
                     existing.pair.flags = f;
@@ -890,7 +965,7 @@ impl ConsulKVService {
             None => stored.pair.lock_index += 1,
         }
         stored.pair.session = Some(session_id.to_string());
-        stored.pair.modify_index = self.next_index();
+        stored.pair.modify_index = self.next_index(key);
         stored.modified_at = current_timestamp();
 
         if self.raft_node.is_some() {
@@ -931,7 +1006,7 @@ impl ConsulKVService {
             return Ok(false);
         }
         stored.pair.session = None;
-        stored.pair.modify_index = self.next_index();
+        stored.pair.modify_index = self.next_index(key);
         stored.modified_at = current_timestamp();
 
         if self.raft_node.is_some() {
@@ -1195,7 +1270,7 @@ impl ConsulKVService {
         }
 
         stored.pair.session = Some(session_id.to_string());
-        stored.pair.modify_index = self.next_index();
+        stored.pair.modify_index = self.next_index(key);
         stored.modified_at = current_timestamp();
 
         if let Some(ref raft) = self.raft_node {
@@ -1263,7 +1338,7 @@ impl ConsulKVService {
         }
 
         stored.pair.session = None;
-        stored.pair.modify_index = self.next_index();
+        stored.pair.modify_index = self.next_index(key);
         stored.modified_at = current_timestamp();
 
         if let Some(ref raft) = self.raft_node {
@@ -1346,7 +1421,7 @@ impl ConsulKVService {
                 && stored.pair.session.as_deref() == Some(session_id)
             {
                 stored.pair.session = None;
-                stored.pair.modify_index = self.next_index();
+                stored.pair.modify_index = self.next_index(kv_key);
                 stored.modified_at = current_timestamp();
                 if let Ok(json) = serde_json::to_string(&stored) {
                     updates.push((kv_key.to_string(), json));
@@ -1475,7 +1550,7 @@ impl ConsulKVService {
             };
         }
 
-        let index = self.next_index();
+        let index = self.next_index("");
         let result = match apply_kv_transaction_ops(&self.db, &ops, index) {
             Ok(result) => result,
             Err(e) => return txn_write_failure(0, &e),
@@ -2224,31 +2299,25 @@ pub async fn get_kv(
             .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
     }
 
-    // Handle blocking watch request using the unified index provider.
-    // This ensures blocking queries use the same index (Raft log index in cluster mode)
-    // as the X-Consul-Index header returned to clients.
+    // Upstream blocking queries compare `?index=` against the same scoped index
+    // returned in `X-Consul-Index` (`entry.ModifyIndex` for exact keys, max
+    // matching entry/tombstone index for prefixes), not the whole-table
+    // high-water mark. Re-evaluating the scoped index on each wake prevents
+    // both hot loops and spurious returns on unrelated writes.
+    let list = recurse || keys_only;
     if let Some(target_index) = query.index {
         let wait_dur = query
             .wait
             .as_deref()
             .and_then(ConsulIndexProvider::parse_wait_duration);
-        let reached = index_provider
-            .wait_for_kv_change(&key, recurse || keys_only, target_index, wait_dur)
+        index_provider
+            .wait_for_kv_change(&key, list, target_index, wait_dur, || {
+                kv_service.kv_index(&index_provider, &key, list)
+            })
             .await;
-        if !reached {
-            let has_data = kv_service.get(&key).is_some()
-                || kv_service
-                    .get_prefix(&key)
-                    .iter()
-                    .any(|p| !p.key.is_empty());
-            if !has_data {
-                let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::KVS));
-                return consul_not_found(&meta).finish();
-            }
-        }
     }
 
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::KVS));
+    let meta = ConsulResponseMeta::new(kv_service.kv_index(&index_provider, &key, list));
 
     // Handle keys-only request — support both ?separator and ?seperator (Consul legacy)
     if keys_only {
@@ -2368,10 +2437,14 @@ pub async fn put_kv(
     // `raft_write_unavailable` records the error counter for the 503 path.
     crate::api_metrics::incr_endpoint("kv_put", "success");
     if success && !kv_service.is_replicated() {
-        index_provider.increment(ConsulTable::KVS);
+        // Standalone writes already allocate their ModifyIndex from the shared
+        // provider via `next_index()`; avoid advancing the index twice.
+        if !kv_service.has_index_provider() {
+            index_provider.increment(ConsulTable::KVS);
+        }
         index_provider.notify_kv_key(&key);
     }
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::KVS));
+    let meta = ConsulResponseMeta::new(kv_service.kvs_high_water(&index_provider));
     consul_ok(&meta).json(success)
 }
 
@@ -2419,10 +2492,17 @@ pub async fn delete_kv(
     crate::api_metrics::incr_endpoint("kv_delete", "success");
 
     if applied && !kv_service.is_replicated() {
-        index_provider.increment(ConsulTable::KVS);
+        let delete_index = index_provider.increment(ConsulTable::KVS);
+        // Upstream `kvsDeleteTxn` / `kvsDeleteTreeTxn` leave a tombstone so
+        // prefix queries keep the delete index even after the entry is gone.
+        if recurse {
+            index_provider.record_kv_tombstone_tree(&key, delete_index);
+        } else {
+            index_provider.record_kv_tombstone(&key, delete_index);
+        }
         index_provider.notify_kv_key(&key);
     }
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::KVS));
+    let meta = ConsulResponseMeta::new(kv_service.kvs_high_water(&index_provider));
     consul_ok(&meta).json(if cas_delete { applied } else { true })
 }
 
@@ -2495,7 +2575,7 @@ pub async fn txn(
             )
         })
     });
-    let txn_write_keys: Vec<(String, bool)> = ops
+    let txn_write_keys: Vec<(String, String)> = ops
         .iter()
         .filter_map(|op| {
             let kv = op.kv.as_ref()?;
@@ -2504,7 +2584,7 @@ pub async fn txn(
                 verb.as_str(),
                 "set" | "cas" | "delete" | "delete-cas" | "delete-tree" | "lock" | "unlock"
             );
-            write.then(|| (kv.key.clone(), verb == "delete-tree"))
+            write.then(|| (kv.key.clone(), verb))
         })
         .collect();
     let result = kv_service.transaction(ops).await;
@@ -2520,8 +2600,25 @@ pub async fn txn(
         return HttpResponse::Conflict().json(result);
     }
     if has_write && !kv_service.is_replicated() {
-        index_provider.increment(ConsulTable::KVS);
-        if txn_write_keys.iter().any(|(_, tree)| *tree) {
+        let txn_index = if kv_service.has_index_provider() {
+            kv_service.kvs_high_water(&index_provider)
+        } else {
+            index_provider.increment(ConsulTable::KVS)
+        };
+        for (k, verb) in &txn_write_keys {
+            match verb.as_str() {
+                "delete-tree" if !k.is_empty() => {
+                    index_provider.record_kv_tombstone_tree(k, txn_index);
+                }
+                "delete" | "delete-cas" => {
+                    index_provider.record_kv_tombstone(k, txn_index);
+                }
+                _ => {
+                    index_provider.observe_kv_key(k, txn_index);
+                }
+            }
+        }
+        if txn_write_keys.iter().any(|(_, verb)| verb == "delete-tree") {
             index_provider.notify_all_kv();
         } else {
             for (k, _) in &txn_write_keys {

@@ -132,13 +132,21 @@ fn test_app_with_acl(
     let registry = Arc::new(batata_naming::InstanceCheckRegistry::with_naming_service(
         naming_service,
     ));
-    let kv_service = ConsulKVService::new();
-    let session_service = ConsulSessionService::new();
+    // Mirror production standalone wiring: KV and session services share one
+    // RocksDB (the `kidx:` session-to-key index must be visible to both), and
+    // both allocate KVS indexes from the same provider that serves
+    // X-Consul-Index and blocking queries.
+    let (shared_db, temp_dir) = crate::kv::open_temp_consul_db();
+    let index_provider = crate::index_provider::ConsulIndexProvider::new();
+    index_provider.attach_db(shared_db.clone()).unwrap();
+    let kv_service =
+        ConsulKVService::with_rocks(shared_db.clone()).with_index_provider(index_provider.clone());
+    let session_service =
+        ConsulSessionService::with_rocks(shared_db).with_index_provider(index_provider.clone());
     let check_index = Arc::new(crate::check_index::ConsulCheckIndex::new());
     let health_service = ConsulHealthService::new(registry.clone(), check_index.clone());
     let naming_store = Arc::new(crate::naming_store::ConsulNamingStore::new());
     let agent_service = ConsulAgentService::new(naming_store.clone(), registry, check_index);
-    let index_provider = crate::index_provider::ConsulIndexProvider::new();
     let event_service = ConsulEventService::new(index_provider.clone());
     let snapshot_service = ConsulSnapshotService::new();
     let query_service = ConsulQueryService::new();
@@ -153,6 +161,7 @@ fn test_app_with_acl(
     let coordinate_service = crate::coordinate::ConsulCoordinateService::new();
 
     App::new()
+        .app_data(web::Data::new(temp_dir))
         .app_data(web::Data::new(kv_service))
         .app_data(web::Data::new(session_service))
         .app_data(web::Data::new(health_service))
@@ -173,18 +182,12 @@ fn test_app_with_acl(
         ))
         .app_data(web::Data::new(crate::peering::ConsulPeeringService::new()))
         .app_data(web::Data::new(
-            crate::namespace::ConsulNamespaceService::new(
-                crate::index_provider::ConsulIndexProvider::new(),
-            ),
+            crate::namespace::ConsulNamespaceService::new(index_provider.clone()),
         ))
         .app_data(web::Data::new(
-            crate::partition::ConsulPartitionService::new(
-                crate::index_provider::ConsulIndexProvider::new(),
-            ),
+            crate::partition::ConsulPartitionService::new(index_provider.clone()),
         ))
-        .app_data(web::Data::new(
-            crate::index_provider::ConsulIndexProvider::new(),
-        ))
+        .app_data(web::Data::new(index_provider))
         .app_data(web::Data::new(coordinate_service))
         .service(crate::api::v1::routes())
 }
@@ -6715,4 +6718,186 @@ async fn test_http_txn_rejects_more_than_128_ops() {
 
     let resp = put_json!(&app, "/v1/txn", ops);
     assert_eq!(resp.status(), 413);
+}
+
+// ========================================================================
+// Upstream X-Consul-Index numeric semantics (KVS.Get / KVS.List)
+//
+// Upstream `KVS.Get` returns `entry.ModifyIndex` for an existing key and
+// `kvsMaxIndex` for a missing key; `KVS.List` (?recurse / ?keys) returns the
+// max `ModifyIndex` of matching entries plus the graveyard (tombstone) index
+// under that prefix, or `kvsMaxIndex` for an empty prefix. The same scoped
+// index drives `?index=` blocking queries and `?cas=` checks.
+// ========================================================================
+
+#[actix_web::test]
+async fn test_kv_exact_index_is_entry_modify_index_not_table_high_water() {
+    let app = create_test_app().await;
+    let idx_a = kv_put(&app, "idx/a", "v1").await;
+    let idx_b = kv_put(&app, "idx/b", "v2").await;
+    assert!(idx_b > idx_a);
+    assert_eq!(kv_get_index(&app, "idx/a").await, idx_a);
+    assert_eq!(kv_get_index(&app, "idx/b").await, idx_b);
+
+    let idx_c = kv_put(&app, "idx/c", "v3").await;
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri("/v1/kv/idx/missing")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 404);
+    assert_eq!(consul_index_of(&resp), idx_c);
+}
+
+#[actix_web::test]
+async fn test_kv_cas_accepts_x_consul_index_from_get() {
+    let app = create_test_app().await;
+    let base = kv_put(&app, "cas/header", "v1").await;
+    let header = kv_get_index(&app, "cas/header").await;
+    assert_eq!(header, base);
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/v1/kv/cas/header?cas={header}"))
+            .set_payload("v2")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let body: bool = test::read_body_json(resp).await;
+    assert!(body, "X-Consul-Index must be usable directly as ?cas=");
+
+    let stale = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri(&format!("/v1/kv/cas/header?cas={header}"))
+            .set_payload("v3")
+            .to_request(),
+    )
+    .await;
+    let body: bool = test::read_body_json(stale).await;
+    assert!(!body, "stale index must fail CAS");
+}
+
+#[actix_web::test]
+async fn test_kv_exact_blocking_does_not_hot_loop_on_table_high_water() {
+    let app = create_test_app().await;
+    let idx_a = kv_put(&app, "bqx/a", "v1").await;
+    let idx_b = kv_put(&app, "bqx/b", "v2").await;
+    assert!(idx_b > idx_a);
+
+    let start = std::time::Instant::now();
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri(&format!("/v1/kv/bqx/a?index={idx_a}&wait=150ms"))
+            .to_request(),
+    )
+    .await;
+    assert!(
+        start.elapsed() >= std::time::Duration::from_millis(120),
+        "unrelated key write must not immediately satisfy exact-key blocking query"
+    );
+    assert_eq!(
+        consul_index_of(&resp),
+        idx_a,
+        "timeout response must keep the exact key's ModifyIndex"
+    );
+}
+
+#[actix_web::test]
+async fn test_kv_prefix_index_tracks_entries_and_tombstones() {
+    let app = create_test_app().await;
+    let idx_a = kv_put(&app, "pfx/a", "v1").await;
+    let idx_b = kv_put(&app, "pfx/b", "v2").await;
+    let idx_other = kv_put(&app, "other/x", "v3").await;
+    assert!(idx_other > idx_b);
+    assert_eq!(kv_get_index(&app, "pfx/?recurse").await, idx_b);
+    assert_eq!(kv_get_index(&app, "pfx/?keys").await, idx_b);
+
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::delete().uri("/v1/kv/pfx/b").to_request(),
+    )
+    .await;
+    assert_eq!(resp.status(), 200);
+    let del_idx = consul_index_of(&resp);
+    assert!(del_idx > idx_other);
+    assert_eq!(kv_get_index(&app, "pfx/?recurse").await, del_idx);
+    assert_eq!(kv_get_index(&app, "pfx/?keys").await, del_idx);
+    assert_eq!(kv_get_index(&app, "pfx/a").await, idx_a);
+    assert_eq!(kv_get_index(&app, "?recurse").await, del_idx);
+}
+
+#[actix_web::test]
+async fn test_kv_prefix_blocking_scoped_to_prefix_index() {
+    let app = create_test_app().await;
+    let idx_a = kv_put(&app, "pb/a", "v1").await;
+    let _idx_other = kv_put(&app, "other/x", "v2").await;
+
+    let start = std::time::Instant::now();
+    let blocking = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri(&format!("/v1/kv/pb/?recurse&index={idx_a}&wait=5s"))
+            .to_request(),
+    );
+    let writer = async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = kv_put(&app, "other/y", "v3").await;
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        kv_put(&app, "pb/b", "v4").await
+    };
+    let (blocked, new_idx) = tokio::join!(blocking, writer);
+    assert_eq!(consul_index_of(&blocked), new_idx);
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "prefix waiter should wake on matching write, not timeout"
+    );
+}
+
+#[actix_web::test]
+async fn test_session_destroy_advances_exact_key_blocking_index() {
+    let app = create_test_app().await;
+    let session_resp = test::call_service(
+        &app,
+        test::TestRequest::put()
+            .uri("/v1/session/create")
+            .set_json(serde_json::json!({ "Name": "idx-destroy" }))
+            .to_request(),
+    )
+    .await;
+    let session: serde_json::Value = test::read_body_json(session_resp).await;
+    let sid = session["ID"].as_str().unwrap();
+
+    let base = kv_put(&app, &format!("lock/idx?acquire={sid}"), "v1").await;
+    assert_eq!(kv_get_index(&app, "lock/idx").await, base);
+
+    let blocking = test::call_service(
+        &app,
+        test::TestRequest::get()
+            .uri(&format!("/v1/kv/lock/idx?index={base}&wait=5s"))
+            .to_request(),
+    );
+    let destroyer = async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::put()
+                .uri(&format!("/v1/session/destroy/{sid}"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+    };
+    let (blocked, _) = tokio::join!(blocking, destroyer);
+    let new_idx = consul_index_of(&blocked);
+    assert!(
+        new_idx > base,
+        "session destroy must advance exact-key blocking index"
+    );
+    assert_eq!(kv_get_index(&app, "lock/idx").await, new_idx);
 }
