@@ -49,6 +49,10 @@ use crate::raft::ConsulRaftWriter;
 pub const FORWARDED_HEADER: &str = "x-batata-consul-forwarded";
 /// Header reporting the node that proxied the request.
 pub const FORWARDED_BY_HEADER: &str = "x-batata-consul-forwarded-by";
+/// Header carrying the contacted node's Consul node name when a session
+/// creation is proxied to the Raft leader, so the session is attributed to the
+/// agent the client actually talked to (upstream Consul semantics).
+pub const ORIGIN_NODE_HEADER: &str = "x-batata-consul-origin-node";
 
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(610);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -500,7 +504,7 @@ where
             .path_and_query()
             .map(|v| v.as_str().to_string())
             .unwrap_or_else(|| path.clone());
-        let (headers, already_forwarded) = copy_forward_headers(&req);
+        let (mut headers, already_forwarded) = copy_forward_headers(&req);
 
         // In `ExternalDb` mode the KV/Session service attaches an
         // `IndexProvider` for local index allocation and blocking-query
@@ -527,6 +531,16 @@ where
                 return Box::pin(
                     async move { Ok(req.into_response(response).map_into_right_body()) },
                 );
+            }
+
+            // Session creation assigns `Node` from the contacted agent's
+            // datacenter config. When proxied to the leader, carry that name
+            // explicitly so the leader does not attribute the session to
+            // itself.
+            if path == "/v1/session/create"
+                && let Some(dc) = req.app_data::<web::Data<crate::model::ConsulDatacenterConfig>>()
+            {
+                headers.push((ORIGIN_NODE_HEADER.to_string(), dc.node_name.clone()));
             }
 
             let url = if leader_addr.contains("://") {
@@ -939,6 +953,51 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
         assert_eq!(actix_web::test::read_body(resp).await, "from-leader");
         assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[actix_web::test]
+    async fn forwards_session_create_with_origin_node_name() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/v1/session/create"))
+            .and(wiremock::matchers::header(
+                ORIGIN_NODE_HEADER,
+                "contacted-node",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("from-leader"))
+            .mount(&server)
+            .await;
+
+        let mut dc = crate::model::ConsulDatacenterConfig::new("dc1".to_string());
+        dc.node_name = "contacted-node".to_string();
+        let kv = crate::kv::ConsulKVService::new()
+            .with_index_provider(crate::index_provider::ConsulIndexProvider::new());
+        let policy: Arc<dyn ConsulReadPolicy> = Arc::new(FakePolicy {
+            leader: false,
+            leader_addr: Some(server.address().to_string()),
+            verify_ok: true,
+            verify_calls: Arc::new(AtomicUsize::new(0)),
+        });
+        let app = actix_web::test::init_service(
+            actix_web::App::new()
+                .app_data(web::Data::new(kv))
+                .app_data(web::Data::new(dc))
+                .app_data(web::Data::new(policy))
+                .wrap(ConsulReadConsistency::new())
+                .route(
+                    "/v1/session/create",
+                    web::put().to(|| async { HttpResponse::Ok().body("local") }),
+                ),
+        )
+        .await;
+
+        let req = actix_web::test::TestRequest::put()
+            .uri("/v1/session/create")
+            .set_json(serde_json::json!({"Name": "s1", "TTL": "30s"}))
+            .to_request();
+        let resp = actix_web::test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(actix_web::test::read_body(resp).await, "from-leader");
     }
 
     #[actix_web::test]

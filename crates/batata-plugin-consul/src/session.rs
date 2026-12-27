@@ -912,7 +912,20 @@ pub async fn create_session(
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
 
-    let session = session_service.create_session(body.into_inner()).await;
+    let mut create_req = body.into_inner();
+    // When the request was proxied to the leader in hybrid Cluster +
+    // ExternalDb mode, preserve the contacted agent's node name instead of
+    // defaulting to the leader's own name.
+    if create_req.node.is_none()
+        && let Some(node) = req
+            .headers()
+            .get(crate::read_consistency::ORIGIN_NODE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+    {
+        create_req.node = Some(node.to_string());
+    }
+    let session = session_service.create_session(create_req).await;
     let response = SessionCreateResponse {
         id: session.id.clone(),
     };
