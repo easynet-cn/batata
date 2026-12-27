@@ -13,6 +13,15 @@
 //! leader's Consul HTTP endpoint; the leader runs a Raft ReadIndex barrier only
 //! for `?consistent`. `?stale` stays local.
 //!
+//! In hybrid `Cluster + ExternalDb` mode KV/Session/Txn are written directly to
+//! the shared database instead of through Raft. Each node keeps an in-memory
+//! `ConsulIndexProvider` (table high-water marks, per-key indexes and blocking
+//! query waiters) that is only advanced on writes served by that node. Because
+//! reads are forwarded to the leader, followers must also forward DB-backed
+//! writes to the leader; otherwise the leader's local indexes never advance and
+//! blocking queries time out. Leadership also serializes DB writes through one
+//! node. Agent-local and Raft-owned surfaces are never proxied.
+//!
 //! Upstream can proxy every read because its whole FSM is replicated to every
 //! server. Batata only replicates a subset: ACL entities, namespaces,
 //! partitions, autopilot config, config entries, catalog/health views and agent
@@ -166,12 +175,28 @@ fn is_local_only_path(path: &str) -> bool {
 }
 
 /// Whether a request is eligible for leader forwarding.
-fn should_forward(method: &Method, path: &str, decision: ConsistencyDecision) -> bool {
-    decision.forward
-        && matches!(*method, Method::GET | Method::HEAD)
-        && path.starts_with("/v1/")
-        && is_leader_read_path(path)
-        && !is_local_only_path(path)
+///
+/// `forward_db_writes` is enabled only in `ExternalDb` mode, where KV/Session
+/// state lives in the shared DB but the in-memory blocking-query indexes are
+/// node-local. Forwarding writes to the leader keeps writes and reads on the
+/// same index provider; Raft-backed writes already replicate through the FSM
+/// and must stay local.
+fn should_forward(
+    method: &Method,
+    path: &str,
+    decision: ConsistencyDecision,
+    forward_db_writes: bool,
+) -> bool {
+    let eligible =
+        path.starts_with("/v1/") && is_leader_read_path(path) && !is_local_only_path(path);
+    if !eligible {
+        return false;
+    }
+    match *method {
+        Method::GET | Method::HEAD => decision.forward,
+        Method::PUT | Method::POST | Method::DELETE | Method::PATCH => forward_db_writes,
+        _ => false,
+    }
 }
 
 /// Split a Raft `host:port` address, normalising IPv6 brackets away.
@@ -477,7 +502,15 @@ where
             .unwrap_or_else(|| path.clone());
         let (headers, already_forwarded) = copy_forward_headers(&req);
 
-        if should_forward(&method, &path, decision) && !policy.is_leader() {
+        // In `ExternalDb` mode the KV/Session service attaches an
+        // `IndexProvider` for local index allocation and blocking-query
+        // wakeups. Those in-memory indexes are node-local, so writes must be
+        // served by the leader just like reads.
+        let forward_db_writes = req
+            .app_data::<web::Data<crate::kv::ConsulKVService>>()
+            .map(|kv| kv.has_index_provider())
+            .unwrap_or(false);
+        if should_forward(&method, &path, decision, forward_db_writes) && !policy.is_leader() {
             let leader_addr = policy.leader_http_addr();
             let Some(leader_addr) = leader_addr.filter(|addr| !addr.is_empty()) else {
                 let response = leader_unavailable(None, "leader unknown", decision.consistency);
@@ -693,18 +726,68 @@ mod tests {
         assert!(!should_forward(
             &Method::GET,
             "/v1/agent/services",
-            decision
+            decision,
+            false
         ));
-        assert!(!should_forward(&Method::GET, "/v1/status/leader", decision));
-        assert!(!should_forward(&Method::POST, "/v1/kv/key", decision));
-        assert!(should_forward(&Method::GET, "/v1/kv/key", decision));
-        assert!(should_forward(&Method::HEAD, "/v1/session/list", decision));
+        assert!(!should_forward(
+            &Method::GET,
+            "/v1/status/leader",
+            decision,
+            false
+        ));
+        assert!(!should_forward(
+            &Method::POST,
+            "/v1/kv/key",
+            decision,
+            false
+        ));
+        assert!(should_forward(&Method::GET, "/v1/kv/key", decision, false));
+        assert!(should_forward(
+            &Method::HEAD,
+            "/v1/session/list",
+            decision,
+            false
+        ));
         assert!(!should_forward(
             &Method::HEAD,
             "/v1/catalog/services",
-            decision
+            decision,
+            false
         ));
         assert!(is_agent_local_path("/v1/agent/self"));
+    }
+
+    #[test]
+    fn external_db_mode_forwards_db_backed_writes_to_leader() {
+        let decision = ConsistencyDecision {
+            forward: true,
+            verify: false,
+            consistency: "leader",
+        };
+        for method in [Method::PUT, Method::POST, Method::DELETE, Method::PATCH] {
+            for path in ["/v1/kv/key", "/v1/session/create", "/v1/txn"] {
+                assert!(
+                    should_forward(&method, path, decision, true),
+                    "{method} {path} must be forwarded in ExternalDb mode"
+                );
+                assert!(
+                    !should_forward(&method, path, decision, false),
+                    "{method} {path} must stay local in RocksDB/Raft mode"
+                );
+            }
+        }
+        // Raft-owned and agent-local writes are never proxied.
+        for path in [
+            "/v1/agent/service/register",
+            "/v1/catalog/register",
+            "/v1/acl/bootstrap",
+            "/v1/health/check",
+        ] {
+            assert!(
+                !should_forward(&Method::PUT, path, decision, true),
+                "{path} must stay local"
+            );
+        }
     }
 
     #[test]
@@ -736,7 +819,7 @@ mod tests {
             "/v1/connect/ca/roots",
         ] {
             assert!(
-                !should_forward(&Method::GET, path, decision),
+                !should_forward(&Method::GET, path, decision, true),
                 "{path} must be served by the contacted node"
             );
         }
@@ -749,7 +832,7 @@ mod tests {
             "/v1/txn",
         ] {
             assert!(
-                should_forward(&Method::GET, path, decision),
+                should_forward(&Method::GET, path, decision, true),
                 "{path} must still be forwarded"
             );
         }
