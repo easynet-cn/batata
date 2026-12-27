@@ -66,6 +66,10 @@ services:
     build:
       context: ../..
       dockerfile: Containerfile
+      args:
+        RUST_IMAGE: ${RUST_IMAGE:-rust:1.101.0-bookworm}
+        CARGO_PROFILE_RELEASE_LTO: ${CARGO_PROFILE_RELEASE_LTO:-thin}
+        APT_MIRROR: ${APT_MIRROR:-http://deb.debian.org}
     container_name: batata-server-test
     depends_on:
       mysql-test:

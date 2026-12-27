@@ -163,11 +163,23 @@ case "$cmd" in
         VERSION="${1:-latest}"
         TAG="${TAG:-batata:${VERSION}}"
 
+        if [ ! -f console-ui/index.html ]; then
+            echo "==> Warning: console-ui/index.html missing; build will fail." >&2
+            echo "    Copy the built batata-ui SPA to ./console-ui/ first." >&2
+        fi
+
         echo "==> Building Batata container image: ${TAG}"
         echo "    Containerfile: Containerfile"
         echo ""
 
+        BUILD_ARGS=()
+        [ -n "${RUST_IMAGE:-}" ] && BUILD_ARGS+=(--build-arg "RUST_IMAGE=${RUST_IMAGE}")
+        [ -n "${CARGO_PROFILE_RELEASE_LTO:-}" ] && \
+            BUILD_ARGS+=(--build-arg "CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO}")
+        [ -n "${APT_MIRROR:-}" ] && BUILD_ARGS+=(--build-arg "APT_MIRROR=${APT_MIRROR}")
+
         podman build \
+            "${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}" \
             -t "${TAG}" \
             -f Containerfile \
             --format oci \

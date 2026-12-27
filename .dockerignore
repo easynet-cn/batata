@@ -1,15 +1,29 @@
-# Keep the container build context small and reproducible.
+# Keep container build contexts small and reproducible.
+# Podman reads .containerignore first; Docker reads .dockerignore.
+# Keep both files in sync; only Cargo.toml, Cargo.lock, crates/, proto/,
+# conf/ and console-ui/ are needed by Containerfile.
 .git/
 .github/
+.workbuddy/
+.claude/
+.trae/
+.vscode/
 target/
 **/target/
-sdk-tests/
+reports/
+data/
 docs/
 deploy/
 scripts/
-console-ui/
-logs/
+dist/
+compat/
+sdk-tests/
+tools/
 *.md
-!conf/
+*.log
+*.pyc
+__pycache__/
+.DS_Store
 .dockerignore
+.containerignore
 Containerfile

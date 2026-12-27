@@ -166,7 +166,13 @@ async fn execute_tcp_check(addr: &str, timeout_duration: Duration) -> (bool, Str
 /// Upstream Consul expects a valid TLS certificate by default
 /// (`TLSSkipVerify` defaults to `false`); only checks explicitly opting into
 /// `tls_skip_verify` disable verification. Reusing clients avoids rebuilding
-/// TLS connectors and connection pools on every probe.
+/// TLS connectors on every probe, but idle HTTP connections must **not** be
+/// pooled: `CheckHTTP.Start()` in `consul/agent/checks/check.go:388-390` sets
+/// `trans.DisableKeepAlives = true` ("to prevent failing checks due to the
+/// keepalive interval"), so every probe opens a fresh TCP connection. With a
+/// pooled keep-alive connection, closing the probe listener (N5 `down`) can
+/// keep passing checks indefinitely on the stale connection instead of
+/// flipping them critical like upstream.
 fn http_check_client(tls_skip_verify: bool) -> &'static reqwest::Client {
     static VERIFIED: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     static INSECURE: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
@@ -176,7 +182,9 @@ fn http_check_client(tls_skip_verify: bool) -> &'static reqwest::Client {
         &VERIFIED
     };
     slot.get_or_init(|| {
-        let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(5));
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(0);
         if tls_skip_verify {
             builder = builder.danger_accept_invalid_certs(true);
         }
@@ -897,6 +905,68 @@ mod tests {
         assert!(
             prod[docker].contains(".kill_on_drop(true)"),
             "timed-out docker checks must kill the child process"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_check_does_not_reuse_keepalive_after_listener_close() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let listener = Arc::new(
+            TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind local probe listener"),
+        );
+        let addr = listener.local_addr().expect("local addr");
+        let (ready_tx, ready_rx) = oneshot::channel::<()>();
+        let (close_tx, close_rx) = oneshot::channel::<()>();
+        let listener_for_conn = Arc::clone(&listener);
+        let close_listener = tokio::spawn(async move {
+            let _ = close_rx.await;
+            drop(listener);
+        });
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener_for_conn.accept().await.expect("accept probe");
+            drop(listener_for_conn);
+            let _ = ready_tx.send(());
+            // Mirror Go's http.Server.Serve(ln): closing the listener stops
+            // accepting new connections, but an already-accepted keep-alive
+            // connection keeps serving requests on the same socket.
+            let mut buf = [0u8; 1024];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                if stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                    )
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let url = format!("http://{}/health", addr);
+
+        let (status, _) = execute_http_check(&url, Duration::from_secs(2), false).await;
+        assert_eq!(status, CheckStatus::Passing);
+        ready_rx.await.expect("probe server ready");
+
+        let _ = close_tx.send(());
+        close_listener.await.expect("listener close task");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (status, _) = execute_http_check(&url, Duration::from_secs(2), false).await;
+        server.abort();
+        assert_eq!(
+            status,
+            CheckStatus::Critical,
+            "HTTP health checks must not pass over a stale keep-alive connection"
         );
     }
 }

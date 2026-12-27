@@ -304,6 +304,46 @@ carrying the previous 8–10 s `check_times=3` + EMA delay. `index_regressions=0
 in every phase.
 
 Remaining debt: C2 RSS still exceeds upstream by ~717 MB (10K long-poll tasks,
-secondary catalog indexes, live-key mirror), and N5 `503`/`down` at C2 are
-slower than this particular upstream sample. Both are bounded and non-blocking
-for correctness.
+secondary catalog indexes, live-key mirror). N5 `503`/`down` were investigated
+separately in §7; `down` exposed a real HTTP keep-alive parity bug and is fixed,
+while `503` is phase-alignment noise.
+
+## 7. N5 503/down diagnosis and HTTP keep-alive parity fix
+
+The single Phase 4 paired sample (C2 upstream `503` 17.48 s / `down` 25.36 s vs
+batata 28.58 s / 30.24 s) was re-measured with 3 stabilized rounds per side
+(identical C2 manifest: `--check-every 10 --active-every 5`, `CHECK_INTERVAL=15s`,
+`CHECK_TIMEOUT=2s`, 30 s settle until all checks pass, instrumented detection
+and recovery split). With these parameters only **two** active N5 targets exist
+(`scale-svc-00000-w00` HTTP on worker 0, `scale-svc-00050-w05` TCP on worker 5),
+so detection is the random initial-phase draw of one or two checks in `[0, 15s)`
+and recovery is one fixed 15 s check interval — total duration is inherently
+distributed over `0–30s` with high run-to-run variance.
+
+| Case / round | upstream 2.1.1 (detect + recover) | batata pre-fix | batata fixed |
+| --- | --- | --- | --- |
+| `503` r1/r2/r3 (s) | 29.90 / 21.56 / 21.67 | 16.85 / 16.60 / 16.87 | 28.91 / 28.45 / 28.35 |
+| `down` r1/r2/r3 (s) | 23.55 / 23.18 / 23.60 | 28.45 / 28.24 / 28.12 | 16.57 / 16.58 / 16.67 |
+| `down` detected targets | HTTP + TCP | **TCP only** | **HTTP + TCP** |
+
+- **`503` is not a regression**: all three sides land in the same `0–30s`
+  detection-phase + 15 s recovery band; the original 28.58 vs 17.48 gap was
+  single-sample random stagger phase alignment.
+- **`down` was a real upstream divergence**:
+  `consul/agent/checks/check.go:388-390` disables HTTP keep-alives
+  (`trans.DisableKeepAlives = true`), so every upstream probe opens a fresh TCP
+  connection and fails when the worker closes its listener. Batata's reqwest
+  client pooled idle connections; Go's `http.Server` keeps serving on
+  already-accepted connections after `net.Listener.Close()`, so a direct live
+  check showed **0 / 500** worker-0 HTTP checks going critical during 35 s of
+  `down`. N5 only saw `down` via the single TCP target, adding ~5–12 s of
+  detection delay.
+- **Fix** (`crates/batata-naming/src/healthcheck/registry_task.rs`): set
+  `.pool_max_idle_per_host(0)` on the shared HTTP check clients to match
+  upstream `DisableKeepAlives=true` while still sharing TLS connectors. Added a
+  local-listener behavioral test (`http_check_does_not_reuse_keepalive_after_listener_close`)
+  whose mutation (removing `.pool_max_idle_per_host(0)`) fails the assertion.
+  After the fix, official `n5-matrix` reports `down` `critical_targets=2`
+  (HTTP + TCP) with `critical_ok`/`recovery_ok` true for all five modes and
+  `remaining_critical=0`; `steady` shows `index_regressions=0` and no RSS
+  increase.

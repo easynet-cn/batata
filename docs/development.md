@@ -191,12 +191,37 @@ Keep this in sync with the SDK MSRV badge in the root READMEs and the SDK
 `Requirements` sections.
 
 `batata-server` is built with the current stable Rust toolchain, not the SDK
-MSRV. `Containerfile` and `compat/nacos/yudao/Containerfile` both pin the
-builder to `rust:1.101.0-bookworm`, matching the host toolchain used by CI
-(`dtolnay/rust-toolchain@stable`). Server-only dependencies such as `kube`
+MSRV. `Containerfile` and `compat/nacos/yudao/Containerfile` both default to
+`rust:1.101.0-bookworm` via `ARG RUST_IMAGE`, matching the host toolchain used
+by CI (`dtolnay/rust-toolchain@stable`). Server-only dependencies such as `kube`
 5.x and `sea-orm` 2.x require newer Rust than 1.89, so they are not part of
 the published SDK MSRV guarantee. Bump the container builder tag when stable
 advances; do not lower it to 1.89.
+
+If the Docker Official Image for that version has not been published yet (or
+your registry mirror has not synced it), override the builder without editing
+the Containerfile. `APT_MIRROR` can likewise point at a reachable Debian
+mirror (use `http://`, since the runtime slim stage has no CA certificates
+until apt installs them):
+
+```bash
+podman build \
+  --build-arg RUST_IMAGE=rust:1.100.1-bookworm \
+  --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn \
+  -f Containerfile -t batata:local .
+```
+
+`scripts/podman.sh build` and the Podman compose files forward `RUST_IMAGE`,
+`APT_MIRROR` and `CARGO_PROFILE_RELEASE_LTO` from the environment. Container
+builds default to `CARGO_PROFILE_RELEASE_LTO=thin` (overridable via
+`--build-arg`) so linking fits in a 16 GB Podman VM; the workspace profile
+itself still uses `fat` LTO. Dependencies are compiled in a separate cached
+layer driven only by `Cargo.toml`/`Cargo.lock` and `proto/`, using an explicit
+list of workspace crate manifests — keep that list in sync when adding crates.
+The runtime image bundles `conf/` and the `batata-ui` SPA from `./console-ui/`,
+so copy the built SPA there before building (same convention as the release
+tarball). `.containerignore` and `.dockerignore` are kept identical to exclude
+`reports/`, `data/` and other non-build directories from the build context.
 
 **Hard rule:** a published crate must not depend on a `publish = false`
 workspace crate through a path-only dependency. `cargo package` strips `path`
