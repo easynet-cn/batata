@@ -7,8 +7,8 @@
 
 use std::sync::Arc;
 
+use crate::store::{ConsulStore, rocks::RocksStore};
 use dashmap::DashMap;
-use rocksdb::DB;
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
@@ -35,10 +35,10 @@ pub enum AclStore {
         /// The `item` field.
         binding_rules: Arc<DashMap<String, BindingRule>>,
     },
-    /// RocksDB as single source of truth (for persistent/cluster mode)
+    /// Persistent byte store (RocksDB or the shared external database)
     Persistent {
-        #[doc = "The `db` field."]
-        db: Arc<DB>,
+        #[doc = "The `store` field."]
+        store: Arc<dyn ConsulStore>,
     },
 }
 
@@ -55,39 +55,47 @@ impl AclStore {
     }
 
     /// Create a persistent store backed by RocksDB
-    pub fn persistent(db: Arc<DB>) -> Self {
-        Self::Persistent { db }
+    pub fn persistent(db: Arc<rocksdb::DB>) -> Self {
+        Self::Persistent {
+            store: Arc::new(RocksStore::new(db)),
+        }
+    }
+
+    /// Create a persistent store backed by any [`ConsulStore`].
+    pub fn persistent_store(store: Arc<dyn ConsulStore>) -> Self {
+        Self::Persistent { store }
     }
 
     // ========================================================================
-    // Generic RocksDB helpers
+    // Generic store helpers
     // ========================================================================
 
-    fn rocks_db(&self) -> Option<&Arc<DB>> {
+    fn persistent_store_ref(&self) -> Option<&Arc<dyn ConsulStore>> {
         match self {
-            Self::Persistent { db } => Some(db),
+            Self::Persistent { store } => Some(store),
             Self::Memory { .. } => None,
         }
     }
 
-    fn rocks_get_raw(&self, key: &str) -> Option<Vec<u8>> {
-        let db = self.rocks_db()?;
-        let cf = db.cf_handle(CF_CONSUL_ACL)?;
-        db.get_cf(cf, key.as_bytes()).ok().flatten()
+    async fn rocks_get_raw(&self, key: &str) -> Option<Vec<u8>> {
+        let store = self.persistent_store_ref()?;
+        store
+            .get(CF_CONSUL_ACL, key.as_bytes())
+            .await
+            .ok()
+            .flatten()
     }
 
-    fn rocks_get<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Option<T> {
-        let bytes = self.rocks_get_raw(key)?;
+    async fn rocks_get<T: for<'de> Deserialize<'de>>(&self, key: &str) -> Option<T> {
+        let bytes = self.rocks_get_raw(key).await?;
         serde_json::from_slice(&bytes).ok()
     }
 
-    fn rocks_put<T: Serialize>(&self, key: &str, value: &T) {
-        if let Some(db) = self.rocks_db()
-            && let Some(cf) = db.cf_handle(CF_CONSUL_ACL)
-        {
+    async fn rocks_put<T: Serialize>(&self, key: &str, value: &T) {
+        if let Some(store) = self.persistent_store_ref() {
             match serde_json::to_vec(value) {
                 Ok(bytes) => {
-                    if let Err(e) = db.put_cf(cf, key.as_bytes(), &bytes) {
+                    if let Err(e) = store.put(CF_CONSUL_ACL, key.as_bytes(), &bytes).await {
                         error!("Failed to persist ACL '{}': {}", key, e);
                     }
                 }
@@ -98,46 +106,36 @@ impl AclStore {
         }
     }
 
-    fn rocks_put_raw(&self, key: &str, value: &[u8]) {
-        if let Some(db) = self.rocks_db()
-            && let Some(cf) = db.cf_handle(CF_CONSUL_ACL)
-            && let Err(e) = db.put_cf(cf, key.as_bytes(), value)
+    async fn rocks_put_raw(&self, key: &str, value: &[u8]) {
+        if let Some(store) = self.persistent_store_ref()
+            && let Err(e) = store.put(CF_CONSUL_ACL, key.as_bytes(), value).await
         {
             error!("Failed to persist ACL '{}': {}", key, e);
         }
     }
 
-    fn rocks_delete(&self, key: &str) {
-        if let Some(db) = self.rocks_db()
-            && let Some(cf) = db.cf_handle(CF_CONSUL_ACL)
-            && let Err(e) = db.delete_cf(cf, key.as_bytes())
+    async fn rocks_delete(&self, key: &str) {
+        if let Some(store) = self.persistent_store_ref()
+            && let Err(e) = store.delete(CF_CONSUL_ACL, key.as_bytes()).await
         {
             error!("Failed to delete ACL '{}': {}", key, e);
         }
     }
 
     /// List all values with a given key prefix, deserializing each as T.
-    fn rocks_list<T: for<'de> Deserialize<'de>>(&self, prefix: &str) -> Vec<T> {
-        let db = match self.rocks_db() {
-            Some(db) => db,
-            None => return vec![],
+    async fn rocks_list<T: for<'de> Deserialize<'de>>(&self, prefix: &str) -> Vec<T> {
+        let Some(store) = self.persistent_store_ref() else {
+            return vec![];
         };
-        let cf = match db.cf_handle(CF_CONSUL_ACL) {
-            Some(cf) => cf,
-            None => return vec![],
-        };
-
-        let prefix_bytes = prefix.as_bytes();
-        let mut results = Vec::new();
-        let iter = db.iterator_cf(
-            cf,
-            rocksdb::IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward),
-        );
-        for item in iter.flatten() {
-            let (key_bytes, value_bytes) = item;
-            if !key_bytes.starts_with(prefix_bytes) {
-                break;
+        let rows = match store.scan(CF_CONSUL_ACL, prefix.as_bytes()).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                error!("Failed to list ACL prefix '{}': {}", prefix, e);
+                return vec![];
             }
+        };
+        let mut results = Vec::new();
+        for (_, value_bytes) in rows {
             if let Ok(val) = serde_json::from_slice::<T>(&value_bytes) {
                 results.push(val);
             }
@@ -153,45 +151,48 @@ impl AclStore {
     // ========================================================================
 
     /// The `get_token` method.
-    pub fn get_token(&self, secret_id: &str) -> Option<AclToken> {
+    pub async fn get_token(&self, secret_id: &str) -> Option<AclToken> {
         match self {
             Self::Memory { tokens, .. } => tokens.get(secret_id).map(|e| e.value().clone()),
-            Self::Persistent { .. } => self.rocks_get(&format!("token::{}", secret_id)),
+            Self::Persistent { .. } => self.rocks_get(&format!("token::{}", secret_id)).await,
         }
     }
 
     /// The `put_token` method.
-    pub fn put_token(&self, secret_id: &str, token: &AclToken) {
+    pub async fn put_token(&self, secret_id: &str, token: &AclToken) {
         match self {
             Self::Memory { tokens, .. } => {
                 tokens.insert(secret_id.to_string(), token.clone());
             }
             Self::Persistent { .. } => {
-                self.rocks_put(&format!("token::{}", secret_id), token);
+                self.rocks_put(&format!("token::{}", secret_id), token)
+                    .await;
                 // Maintain accessor → secret_id index
                 self.rocks_put_raw(
                     &format!("token_accessor::{}", token.accessor_id),
                     secret_id.as_bytes(),
-                );
+                )
+                .await;
             }
         }
     }
 
     /// The `delete_token_by_secret` method.
-    pub fn delete_token_by_secret(&self, secret_id: &str) -> Option<AclToken> {
+    pub async fn delete_token_by_secret(&self, secret_id: &str) -> Option<AclToken> {
         match self {
             Self::Memory { tokens, .. } => tokens.remove(secret_id).map(|(_, t)| t),
             Self::Persistent { .. } => {
-                let token: AclToken = self.rocks_get(&format!("token::{}", secret_id))?;
-                self.rocks_delete(&format!("token::{}", secret_id));
-                self.rocks_delete(&format!("token_accessor::{}", token.accessor_id));
+                let token: AclToken = self.rocks_get(&format!("token::{}", secret_id)).await?;
+                self.rocks_delete(&format!("token::{}", secret_id)).await;
+                self.rocks_delete(&format!("token_accessor::{}", token.accessor_id))
+                    .await;
                 Some(token)
             }
         }
     }
 
     /// Find token by accessor_id. Returns (secret_id, token).
-    pub fn find_token_by_accessor(&self, accessor_id: &str) -> Option<(String, AclToken)> {
+    pub async fn find_token_by_accessor(&self, accessor_id: &str) -> Option<(String, AclToken)> {
         match self {
             Self::Memory { tokens, .. } => tokens.iter().find_map(|entry| {
                 if entry.value().accessor_id == accessor_id {
@@ -202,25 +203,26 @@ impl AclStore {
             }),
             Self::Persistent { .. } => {
                 let secret_id = String::from_utf8(
-                    self.rocks_get_raw(&format!("token_accessor::{}", accessor_id))?,
+                    self.rocks_get_raw(&format!("token_accessor::{}", accessor_id))
+                        .await?,
                 )
                 .ok()?;
-                let token = self.rocks_get(&format!("token::{}", secret_id))?;
+                let token = self.rocks_get(&format!("token::{}", secret_id)).await?;
                 Some((secret_id, token))
             }
         }
     }
 
     /// The `list_tokens` method.
-    pub fn list_tokens(&self) -> Vec<AclToken> {
+    pub async fn list_tokens(&self) -> Vec<AclToken> {
         match self {
             Self::Memory { tokens, .. } => tokens.iter().map(|e| e.value().clone()).collect(),
-            Self::Persistent { .. } => self.rocks_list("token::"),
+            Self::Persistent { .. } => self.rocks_list("token::").await,
         }
     }
 
     /// Delete tokens matching a predicate. Returns removed (secret_id, token) pairs.
-    pub fn retain_tokens<F: Fn(&str, &AclToken) -> bool>(
+    pub async fn retain_tokens<F: Fn(&str, &AclToken) -> bool>(
         &self,
         keep: F,
     ) -> Vec<(String, AclToken)> {
@@ -238,13 +240,14 @@ impl AclStore {
                 removed
             }
             Self::Persistent { .. } => {
-                let all = self.list_tokens();
+                let all = self.list_tokens().await;
                 let mut removed = Vec::new();
                 for token in all {
                     let secret_id = token.secret_id.clone().unwrap_or_default();
                     if !keep(&secret_id, &token) {
-                        self.rocks_delete(&format!("token::{}", secret_id));
-                        self.rocks_delete(&format!("token_accessor::{}", token.accessor_id));
+                        self.rocks_delete(&format!("token::{}", secret_id)).await;
+                        self.rocks_delete(&format!("token_accessor::{}", token.accessor_id))
+                            .await;
                         removed.push((secret_id, token));
                     }
                 }
@@ -254,35 +257,37 @@ impl AclStore {
     }
 
     /// Check if a token with the given accessor_id exists (O(1) via index).
-    pub fn has_token_by_accessor(&self, accessor_id: &str) -> bool {
+    pub async fn has_token_by_accessor(&self, accessor_id: &str) -> bool {
         match self {
             Self::Memory { tokens, .. } => {
                 tokens.iter().any(|e| e.value().accessor_id == accessor_id)
             }
             Self::Persistent { .. } => self
                 .rocks_get_raw(&format!("token_accessor::{}", accessor_id))
+                .await
                 .is_some(),
         }
     }
 
     /// Find token by accessor_id and return it (O(1) via index).
-    pub fn get_token_by_accessor(&self, accessor_id: &str) -> Option<AclToken> {
+    pub async fn get_token_by_accessor(&self, accessor_id: &str) -> Option<AclToken> {
         self.find_token_by_accessor(accessor_id)
+            .await
             .map(|(_, token)| token)
     }
 
     /// Check if any token matches a predicate.
     /// NOTE: For accessor_id checks, prefer `has_token_by_accessor()` (O(1) vs O(N)).
-    pub fn any_token<F: Fn(&AclToken) -> bool>(&self, f: F) -> bool {
+    pub async fn any_token<F: Fn(&AclToken) -> bool>(&self, f: F) -> bool {
         match self {
             Self::Memory { tokens, .. } => tokens.iter().any(|e| f(e.value())),
-            Self::Persistent { .. } => self.list_tokens().iter().any(&f),
+            Self::Persistent { .. } => self.list_tokens().await.iter().any(&f),
         }
     }
 
     /// Find first token matching a predicate.
     /// NOTE: For accessor_id lookups, prefer `get_token_by_accessor()` (O(1) vs O(N)).
-    pub fn find_token<F: Fn(&AclToken) -> bool>(&self, f: F) -> Option<AclToken> {
+    pub async fn find_token<F: Fn(&AclToken) -> bool>(&self, f: F) -> Option<AclToken> {
         match self {
             Self::Memory { tokens, .. } => tokens.iter().find_map(|e| {
                 if f(e.value()) {
@@ -291,7 +296,7 @@ impl AclStore {
                     None
                 }
             }),
-            Self::Persistent { .. } => self.list_tokens().into_iter().find(|t| f(t)),
+            Self::Persistent { .. } => self.list_tokens().await.into_iter().find(|t| f(t)),
         }
     }
 
@@ -303,42 +308,49 @@ impl AclStore {
     // ========================================================================
 
     /// The `get_policy` method.
-    pub fn get_policy(&self, id_or_name: &str) -> Option<AclPolicy> {
+    pub async fn get_policy(&self, id_or_name: &str) -> Option<AclPolicy> {
         match self {
             Self::Memory { policies, .. } => policies.get(id_or_name).map(|e| e.value().clone()),
             Self::Persistent { .. } => {
                 // Try by ID first
-                if let Some(p) = self.rocks_get::<AclPolicy>(&format!("policy::{}", id_or_name)) {
+                if let Some(p) = self
+                    .rocks_get::<AclPolicy>(&format!("policy::{}", id_or_name))
+                    .await
+                {
                     return Some(p);
                 }
                 // Try by name (via secondary index)
-                let id =
-                    String::from_utf8(self.rocks_get_raw(&format!("policy_name::{}", id_or_name))?)
-                        .ok()?;
-                self.rocks_get(&format!("policy::{}", id))
+                let id = String::from_utf8(
+                    self.rocks_get_raw(&format!("policy_name::{}", id_or_name))
+                        .await?,
+                )
+                .ok()?;
+                self.rocks_get(&format!("policy::{}", id)).await
             }
         }
     }
 
     /// The `put_policy` method.
-    pub fn put_policy(&self, policy: &AclPolicy) {
+    pub async fn put_policy(&self, policy: &AclPolicy) {
         match self {
             Self::Memory { policies, .. } => {
                 policies.insert(policy.id.clone(), policy.clone());
                 policies.insert(policy.name.clone(), policy.clone());
             }
             Self::Persistent { .. } => {
-                self.rocks_put(&format!("policy::{}", policy.id), policy);
+                self.rocks_put(&format!("policy::{}", policy.id), policy)
+                    .await;
                 self.rocks_put_raw(
                     &format!("policy_name::{}", policy.name),
                     policy.id.as_bytes(),
-                );
+                )
+                .await;
             }
         }
     }
 
     /// Remove a policy by ID. Returns the removed policy if found.
-    pub fn remove_policy(&self, id: &str) -> Option<AclPolicy> {
+    pub async fn remove_policy(&self, id: &str) -> Option<AclPolicy> {
         match self {
             Self::Memory { policies, .. } => {
                 let (_, policy) = policies.remove(id)?;
@@ -346,38 +358,40 @@ impl AclStore {
                 Some(policy)
             }
             Self::Persistent { .. } => {
-                let policy: AclPolicy = self.rocks_get(&format!("policy::{}", id))?;
-                self.rocks_delete(&format!("policy::{}", id));
-                self.rocks_delete(&format!("policy_name::{}", policy.name));
+                let policy: AclPolicy = self.rocks_get(&format!("policy::{}", id)).await?;
+                self.rocks_delete(&format!("policy::{}", id)).await;
+                self.rocks_delete(&format!("policy_name::{}", policy.name))
+                    .await;
                 Some(policy)
             }
         }
     }
 
     /// Remove the name index for an old name (used when renaming a policy).
-    pub fn remove_policy_name_index(&self, name: &str) {
+    pub async fn remove_policy_name_index(&self, name: &str) {
         match self {
             Self::Memory { policies, .. } => {
                 policies.remove(name);
             }
             Self::Persistent { .. } => {
-                self.rocks_delete(&format!("policy_name::{}", name));
+                self.rocks_delete(&format!("policy_name::{}", name)).await;
             }
         }
     }
 
     /// The `policy_name_exists` method.
-    pub fn policy_name_exists(&self, name: &str) -> bool {
+    pub async fn policy_name_exists(&self, name: &str) -> bool {
         match self {
             Self::Memory { policies, .. } => policies.contains_key(name),
             Self::Persistent { .. } => self
                 .rocks_get_raw(&format!("policy_name::{}", name))
+                .await
                 .is_some(),
         }
     }
 
     /// The `list_policies` method.
-    pub fn list_policies(&self) -> Vec<AclPolicy> {
+    pub async fn list_policies(&self) -> Vec<AclPolicy> {
         match self {
             Self::Memory { policies, .. } => {
                 let mut seen = std::collections::HashSet::new();
@@ -393,7 +407,7 @@ impl AclStore {
                     })
                     .collect()
             }
-            Self::Persistent { .. } => self.rocks_list("policy::"),
+            Self::Persistent { .. } => self.rocks_list("policy::").await,
         }
     }
 
@@ -405,37 +419,43 @@ impl AclStore {
     // ========================================================================
 
     /// The `get_role` method.
-    pub fn get_role(&self, id_or_name: &str) -> Option<AclRole> {
+    pub async fn get_role(&self, id_or_name: &str) -> Option<AclRole> {
         match self {
             Self::Memory { roles, .. } => roles.get(id_or_name).map(|e| e.value().clone()),
             Self::Persistent { .. } => {
-                if let Some(r) = self.rocks_get::<AclRole>(&format!("role::{}", id_or_name)) {
+                if let Some(r) = self
+                    .rocks_get::<AclRole>(&format!("role::{}", id_or_name))
+                    .await
+                {
                     return Some(r);
                 }
-                let id =
-                    String::from_utf8(self.rocks_get_raw(&format!("role_name::{}", id_or_name))?)
-                        .ok()?;
-                self.rocks_get(&format!("role::{}", id))
+                let id = String::from_utf8(
+                    self.rocks_get_raw(&format!("role_name::{}", id_or_name))
+                        .await?,
+                )
+                .ok()?;
+                self.rocks_get(&format!("role::{}", id)).await
             }
         }
     }
 
     /// The `put_role` method.
-    pub fn put_role(&self, role: &AclRole) {
+    pub async fn put_role(&self, role: &AclRole) {
         match self {
             Self::Memory { roles, .. } => {
                 roles.insert(role.id.clone(), role.clone());
                 roles.insert(role.name.clone(), role.clone());
             }
             Self::Persistent { .. } => {
-                self.rocks_put(&format!("role::{}", role.id), role);
-                self.rocks_put_raw(&format!("role_name::{}", role.name), role.id.as_bytes());
+                self.rocks_put(&format!("role::{}", role.id), role).await;
+                self.rocks_put_raw(&format!("role_name::{}", role.name), role.id.as_bytes())
+                    .await;
             }
         }
     }
 
     /// Remove a role by ID. Returns the removed role if found.
-    pub fn remove_role(&self, id: &str) -> Option<AclRole> {
+    pub async fn remove_role(&self, id: &str) -> Option<AclRole> {
         match self {
             Self::Memory { roles, .. } => {
                 let (_, role) = roles.remove(id)?;
@@ -443,28 +463,29 @@ impl AclStore {
                 Some(role)
             }
             Self::Persistent { .. } => {
-                let role: AclRole = self.rocks_get(&format!("role::{}", id))?;
-                self.rocks_delete(&format!("role::{}", id));
-                self.rocks_delete(&format!("role_name::{}", role.name));
+                let role: AclRole = self.rocks_get(&format!("role::{}", id)).await?;
+                self.rocks_delete(&format!("role::{}", id)).await;
+                self.rocks_delete(&format!("role_name::{}", role.name))
+                    .await;
                 Some(role)
             }
         }
     }
 
     /// Remove the name index for an old name (used when renaming a role).
-    pub fn remove_role_name_index(&self, name: &str) {
+    pub async fn remove_role_name_index(&self, name: &str) {
         match self {
             Self::Memory { roles, .. } => {
                 roles.remove(name);
             }
             Self::Persistent { .. } => {
-                self.rocks_delete(&format!("role_name::{}", name));
+                self.rocks_delete(&format!("role_name::{}", name)).await;
             }
         }
     }
 
     /// The `list_roles` method.
-    pub fn list_roles(&self) -> Vec<AclRole> {
+    pub async fn list_roles(&self) -> Vec<AclRole> {
         match self {
             Self::Memory { roles, .. } => {
                 let mut seen = std::collections::HashSet::new();
@@ -480,7 +501,7 @@ impl AclStore {
                     })
                     .collect()
             }
-            Self::Persistent { .. } => self.rocks_list("role::"),
+            Self::Persistent { .. } => self.rocks_list("role::").await,
         }
     }
 
@@ -491,34 +512,35 @@ impl AclStore {
     // ========================================================================
 
     /// The `get_auth_method` method.
-    pub fn get_auth_method(&self, name: &str) -> Option<AuthMethod> {
+    pub async fn get_auth_method(&self, name: &str) -> Option<AuthMethod> {
         match self {
             Self::Memory { auth_methods, .. } => auth_methods.get(name).map(|e| e.value().clone()),
-            Self::Persistent { .. } => self.rocks_get(&format!("auth_method::{}", name)),
+            Self::Persistent { .. } => self.rocks_get(&format!("auth_method::{}", name)).await,
         }
     }
 
     /// The `put_auth_method` method.
-    pub fn put_auth_method(&self, method: &AuthMethod) {
+    pub async fn put_auth_method(&self, method: &AuthMethod) {
         match self {
             Self::Memory { auth_methods, .. } => {
                 auth_methods.insert(method.name.clone(), method.clone());
             }
             Self::Persistent { .. } => {
-                self.rocks_put(&format!("auth_method::{}", method.name), method);
+                self.rocks_put(&format!("auth_method::{}", method.name), method)
+                    .await;
             }
         }
     }
 
     /// The `remove_auth_method` method.
-    pub fn remove_auth_method(&self, name: &str) -> bool {
+    pub async fn remove_auth_method(&self, name: &str) -> bool {
         match self {
             Self::Memory { auth_methods, .. } => auth_methods.remove(name).is_some(),
             Self::Persistent { .. } => {
                 let key = format!("auth_method::{}", name);
-                let existed = self.rocks_get_raw(&key).is_some();
+                let existed = self.rocks_get_raw(&key).await.is_some();
                 if existed {
-                    self.rocks_delete(&key);
+                    self.rocks_delete(&key).await;
                 }
                 existed
             }
@@ -526,12 +548,12 @@ impl AclStore {
     }
 
     /// The `list_auth_methods` method.
-    pub fn list_auth_methods(&self) -> Vec<AuthMethod> {
+    pub async fn list_auth_methods(&self) -> Vec<AuthMethod> {
         match self {
             Self::Memory { auth_methods, .. } => {
                 auth_methods.iter().map(|e| e.value().clone()).collect()
             }
-            Self::Persistent { .. } => self.rocks_list("auth_method::"),
+            Self::Persistent { .. } => self.rocks_list("auth_method::").await,
         }
     }
 
@@ -542,34 +564,35 @@ impl AclStore {
     // ========================================================================
 
     /// The `get_binding_rule` method.
-    pub fn get_binding_rule(&self, id: &str) -> Option<BindingRule> {
+    pub async fn get_binding_rule(&self, id: &str) -> Option<BindingRule> {
         match self {
             Self::Memory { binding_rules, .. } => binding_rules.get(id).map(|e| e.value().clone()),
-            Self::Persistent { .. } => self.rocks_get(&format!("binding_rule::{}", id)),
+            Self::Persistent { .. } => self.rocks_get(&format!("binding_rule::{}", id)).await,
         }
     }
 
     /// The `put_binding_rule` method.
-    pub fn put_binding_rule(&self, rule: &BindingRule) {
+    pub async fn put_binding_rule(&self, rule: &BindingRule) {
         match self {
             Self::Memory { binding_rules, .. } => {
                 binding_rules.insert(rule.id.clone(), rule.clone());
             }
             Self::Persistent { .. } => {
-                self.rocks_put(&format!("binding_rule::{}", rule.id), rule);
+                self.rocks_put(&format!("binding_rule::{}", rule.id), rule)
+                    .await;
             }
         }
     }
 
     /// The `remove_binding_rule` method.
-    pub fn remove_binding_rule(&self, id: &str) -> bool {
+    pub async fn remove_binding_rule(&self, id: &str) -> bool {
         match self {
             Self::Memory { binding_rules, .. } => binding_rules.remove(id).is_some(),
             Self::Persistent { .. } => {
                 let key = format!("binding_rule::{}", id);
-                let existed = self.rocks_get_raw(&key).is_some();
+                let existed = self.rocks_get_raw(&key).await.is_some();
                 if existed {
-                    self.rocks_delete(&key);
+                    self.rocks_delete(&key).await;
                 }
                 existed
             }
@@ -577,12 +600,12 @@ impl AclStore {
     }
 
     /// The `list_binding_rules` method.
-    pub fn list_binding_rules(&self) -> Vec<BindingRule> {
+    pub async fn list_binding_rules(&self) -> Vec<BindingRule> {
         match self {
             Self::Memory { binding_rules, .. } => {
                 binding_rules.iter().map(|e| e.value().clone()).collect()
             }
-            Self::Persistent { .. } => self.rocks_list("binding_rule::"),
+            Self::Persistent { .. } => self.rocks_list("binding_rule::").await,
         }
     }
 }

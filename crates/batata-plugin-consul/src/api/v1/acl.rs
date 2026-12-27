@@ -454,7 +454,7 @@ async fn acl_admin_guard(
 
     if !is_public_acl_route(&path) {
         if let Some(acl) = req.app_data::<web::Data<AclService>>() {
-            let authz = acl.authorize_acl_admin(req.request(), write);
+            let authz = acl.authorize_acl_admin(req.request(), write).await;
             if !authz.allowed {
                 return Ok(req.into_response(HttpResponse::Forbidden().consul_error(&authz.reason)));
             }

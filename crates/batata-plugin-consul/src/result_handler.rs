@@ -562,7 +562,7 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        assert_eq!(session_service.list_sessions().len(), 1);
+        assert_eq!(session_service.list_sessions().await.len(), 1);
 
         // Trigger serfHealth check going critical
         handler.on_check_critical("serfHealth");
@@ -574,7 +574,7 @@ mod tests {
         // after the initial check-critical event.
         for _ in 0..20 {
             tokio::task::yield_now().await;
-            if session_service.list_sessions().is_empty() {
+            if session_service.list_sessions().await.is_empty() {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -582,7 +582,7 @@ mod tests {
 
         // Session should be invalidated
         assert_eq!(
-            session_service.list_sessions().len(),
+            session_service.list_sessions().await.len(),
             0,
             "Session linked to serfHealth should be invalidated"
         );
@@ -617,7 +617,7 @@ mod tests {
         handler.on_check_critical("service:web-1");
 
         assert_eq!(
-            session_service.list_sessions().len(),
+            session_service.list_sessions().await.len(),
             1,
             "Session not linked to failing check should survive"
         );

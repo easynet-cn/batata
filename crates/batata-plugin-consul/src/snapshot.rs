@@ -304,7 +304,9 @@ pub async fn save_snapshot(
     _query: web::Query<SnapshotQueryParams>,
 ) -> HttpResponse {
     // ACL check - requires operator:read at minimum
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -327,7 +329,9 @@ pub async fn restore_snapshot(
     _query: web::Query<SnapshotQueryParams>,
 ) -> HttpResponse {
     // ACL check - requires operator:write
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -349,7 +353,9 @@ pub async fn save_snapshot_persistent(
     snapshot_service: web::Data<ConsulSnapshotServicePersistent>,
     _query: web::Query<SnapshotQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -371,7 +377,9 @@ pub async fn restore_snapshot_persistent(
     body: web::Bytes,
     _query: web::Query<SnapshotQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }

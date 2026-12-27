@@ -16,6 +16,7 @@ batata-consistency = { workspace = true }
 batata-plugin = { workspace = true }
 batata-core = { workspace = true }
 batata-mesh = { workspace = true }
+batata-persistence = { workspace = true }
 
 # Web framework
 actix-web = { workspace = true }
@@ -50,6 +51,8 @@ anyhow = { workspace = true }
 
 # Database
 sea-orm = { workspace = true }
+sea-orm-migration = { workspace = true }
+sea-query = "1.0"
 
 # Storage
 rocksdb = { workspace = true }

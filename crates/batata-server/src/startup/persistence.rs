@@ -294,7 +294,10 @@ async fn init_embedded_standalone(
         Some(rocks_config.to_cf_options_with_cache(&shared_cache)),
         Some(rocks_config.to_history_cf_options(&shared_cache)),
         Some(rocks_config.to_write_options()),
-        &[],
+        &batata_plugin_consul::constants::CONSUL_COLUMN_FAMILIES
+            .iter()
+            .map(|cf| (*cf).to_string())
+            .collect::<Vec<_>>(),
     )
     .await
     .map_err(|e| format!("Failed to initialize RocksDB state machine: {}", e))?;

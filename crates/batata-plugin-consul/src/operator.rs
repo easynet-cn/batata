@@ -749,7 +749,9 @@ pub async fn get_raft_configuration(
     operator_service: web::Data<ConsulOperatorService>,
     _query: web::Query<OperatorQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -776,7 +778,9 @@ pub async fn transfer_leader(
     operator_service: web::Data<ConsulOperatorService>,
     query: web::Query<TransferLeaderParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1062,7 +1066,9 @@ pub async fn remove_raft_peer(
     operator_service: web::Data<ConsulOperatorService>,
     query: web::Query<RaftPeerParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1108,7 +1114,9 @@ pub async fn get_autopilot_configuration(
     operator_service: web::Data<ConsulOperatorService>,
     _query: web::Query<OperatorQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1125,7 +1133,9 @@ pub async fn set_autopilot_configuration(
     query: web::Query<AutopilotConfigParams>,
     body: web::Json<AutopilotConfiguration>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1146,7 +1156,9 @@ pub async fn get_autopilot_health(
     operator_service: web::Data<ConsulOperatorService>,
     _query: web::Query<OperatorQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1166,7 +1178,9 @@ pub async fn get_autopilot_state(
     operator_service: web::Data<ConsulOperatorService>,
     _query: web::Query<OperatorQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1184,7 +1198,9 @@ pub async fn keyring_list(
     query: web::Query<KeyringParams>,
 ) -> HttpResponse {
     // Keyring list requires the KeyringRead permission (read operation).
-    let authz = acl_service.authorize_request(&req, ResourceType::Keyring, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Keyring, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1216,7 +1232,9 @@ pub async fn keyring_install(
     body: web::Json<KeyringRequest>,
 ) -> HttpResponse {
     // Keyring install requires the KeyringWrite permission (write operation).
-    let authz = acl_service.authorize_request(&req, ResourceType::Keyring, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Keyring, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1249,7 +1267,9 @@ pub async fn keyring_use(
     body: web::Json<KeyringRequest>,
 ) -> HttpResponse {
     // Keyring use requires the KeyringWrite permission (write operation).
-    let authz = acl_service.authorize_request(&req, ResourceType::Keyring, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Keyring, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1282,7 +1302,9 @@ pub async fn keyring_remove(
     body: web::Json<KeyringRequest>,
 ) -> HttpResponse {
     // Keyring remove requires the KeyringWrite permission (write operation).
-    let authz = acl_service.authorize_request(&req, ResourceType::Keyring, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Keyring, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1313,7 +1335,9 @@ pub async fn get_operator_usage(
     catalog_service: web::Data<ConsulCatalogService>,
     _query: web::Query<OperatorQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1359,7 +1383,9 @@ pub async fn get_operator_utilization(
     acl_service: web::Data<AclService>,
     _query: web::Query<OperatorQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }

@@ -323,7 +323,9 @@ pub async fn list_partitions(
     acl_service: web::Data<AclService>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -340,7 +342,9 @@ pub async fn read_partition(
     path: web::Path<String>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -365,7 +369,9 @@ pub async fn create_partition(
     body: web::Json<Partition>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -400,7 +406,9 @@ pub async fn update_partition(
     body: web::Json<Partition>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -435,7 +443,9 @@ pub async fn delete_partition(
     path: web::Path<String>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }

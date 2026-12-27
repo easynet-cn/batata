@@ -45,7 +45,9 @@ pub async fn export_kv(
     query: web::Query<ConsulExportRequest>,
 ) -> HttpResponse {
     // Check ACL authorization for key read
-    let authz = acl_service.authorize_request(&req, ResourceType::Key, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Key, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().json(ConsulError::new(&authz.reason));
     }
@@ -105,7 +107,9 @@ pub async fn import_kv(
     body: web::Json<Vec<ConsulKVExportItem>>,
 ) -> HttpResponse {
     // Check ACL authorization for key write
-    let authz = acl_service.authorize_request(&req, ResourceType::Key, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Key, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().json(ConsulError::new(&authz.reason));
     }

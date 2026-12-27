@@ -64,7 +64,7 @@ impl ConsulTable {
     ///
     /// Matches upstream Consul's `IndexEntry{Key: <table name>, Value: idx}`
     /// rows; renaming a key would silently reset that table's watch index.
-    fn index_key(self) -> &'static str {
+    pub fn index_key(self) -> &'static str {
         match self {
             ConsulTable::KVS => "kvs",
             ConsulTable::Sessions => "sessions",
@@ -163,8 +163,8 @@ pub struct ConsulTableIndex {
     events: Arc<TableState>,
     /// Durable table-index store. `None` keeps the historical in-memory-only
     /// behavior used by isolated unit tests; production code always attaches
-    /// the Consul RocksDB before serving requests.
-    persisted_db: Arc<RwLock<Option<Arc<DB>>>>,
+    /// a Consul store before serving requests.
+    persisted_store: Arc<RwLock<Option<crate::store::IndexSink>>>,
     /// Exact-key blocking-query waiters on `/v1/kv/{key}`.
     ///
     /// Upstream Consul's KV blocking query registers a memdb watch on the
@@ -224,7 +224,7 @@ impl ConsulTableIndex {
             namespaces: Arc::new(TableState::new(1)),
             partitions: Arc::new(TableState::new(1)),
             events: Arc::new(TableState::new(1)),
-            persisted_db: Arc::new(RwLock::new(None)),
+            persisted_store: Arc::new(RwLock::new(None)),
             kv_exact_watches: Arc::new(DashMap::new()),
             kv_prefix_watches: Arc::new(DashMap::new()),
             kv_graveyard: Arc::new(DashMap::new()),
@@ -278,11 +278,83 @@ impl ConsulTableIndex {
     /// KV body still carries the old `ModifyIndex`.
     pub fn attach_db(&self, db: Arc<DB>) -> Result<()> {
         self.restore_from_db(&db)?;
+        let sink =
+            crate::store::IndexSink::Rocks(Arc::new(crate::store::rocks::RocksStore::new(db)));
         let mut guard = self
-            .persisted_db
+            .persisted_store
             .write()
             .map_err(|e| anyhow::anyhow!("index provider DB lock poisoned: {e}"))?;
-        *guard = Some(db);
+        *guard = Some(sink);
+        Ok(())
+    }
+
+    /// Attach a [`ConsulStore`] (RocksDB or SQL-backed) and restore all
+    /// high-water marks and KV tombstones from it.
+    pub async fn attach_store(&self, store: Arc<dyn crate::store::ConsulStore>) -> Result<()> {
+        self.restore_from_store(store.as_ref()).await?;
+        let sink = store
+            .index_sink()
+            .ok_or_else(|| anyhow::anyhow!("Consul store does not support an index sink"))?;
+        let mut guard = self
+            .persisted_store
+            .write()
+            .map_err(|e| anyhow::anyhow!("index provider DB lock poisoned: {e}"))?;
+        *guard = Some(sink);
+        Ok(())
+    }
+
+    /// Restore from whatever store backs the durable CFs. Shared by RocksDB
+    /// and SQL backends because both expose the same byte-level scan API.
+    async fn restore_from_store(&self, store: &dyn crate::store::ConsulStore) -> Result<()> {
+        for table in ConsulTable::ALL {
+            let restored = store
+                .get(CF_CONSUL_INDEXES, table.index_key().as_bytes())
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("reading persisted index for {}: {e}", table.index_key())
+                })?;
+            if let Some(bytes) = restored {
+                let index = decode_index(&bytes, table)?;
+                self.observe(table, index);
+            }
+        }
+
+        let index_rows = store
+            .scan(CF_CONSUL_INDEXES, b"")
+            .await
+            .map_err(|e| anyhow::anyhow!("scanning Consul index rows: {e}"))?;
+        for (key_bytes, value_bytes) in index_rows {
+            let Ok(key) = std::str::from_utf8(&key_bytes) else {
+                continue;
+            };
+            if let Some(tombstone_key) = key.strip_prefix(KV_TOMBSTONE_PREFIX)
+                && let Ok(index) = decode_index(&value_bytes, ConsulTable::KVS)
+            {
+                self.observe_tombstone(tombstone_key, index);
+            }
+        }
+
+        let kv_rows = store
+            .scan(CF_CONSUL_KV, b"")
+            .await
+            .map_err(|e| anyhow::anyhow!("scanning Consul KV rows: {e}"))?;
+        for (key_bytes, value_bytes) in kv_rows {
+            let Ok(key) = std::str::from_utf8(&key_bytes) else {
+                continue;
+            };
+            let Ok(stored) = serde_json::from_slice::<serde_json::Value>(&value_bytes) else {
+                continue;
+            };
+            if let Some(index) = stored
+                .get("pair")
+                .and_then(|pair| pair.get("ModifyIndex"))
+                .and_then(|value| value.as_u64())
+            {
+                self.observe(ConsulTable::KVS, index);
+                self.observe_kv_key(key, index);
+            }
+        }
+
         Ok(())
     }
 
@@ -294,9 +366,9 @@ impl ConsulTableIndex {
             .context("Consul index column family is missing")?;
 
         for table in ConsulTable::ALL {
-            let restored = db
-                .get_cf(cf, table.index_key().as_bytes())
-                .with_context(|| format!("reading persisted index for {}", table.index_key()))?;
+            let restored = db.get_cf(cf, table.index_key().as_bytes()).map_err(|e| {
+                anyhow::anyhow!("reading persisted index for {}: {e}", table.index_key())
+            })?;
             if let Some(bytes) = restored {
                 let index = decode_index(&bytes, table)?;
                 self.observe(table, index);
@@ -358,25 +430,18 @@ impl ConsulTableIndex {
     }
 
     fn persist(&self, table: ConsulTable, index: u64) {
-        let db = self
-            .persisted_db
+        let store = self
+            .persisted_store
             .read()
-            .map_err(|e| anyhow::anyhow!("index provider DB lock poisoned: {e}"))
+            .map_err(|e| anyhow::anyhow!("index provider store lock poisoned: {e}"))
             .ok()
             .and_then(|guard| guard.clone());
-        let Some(db) = db else { return };
-        let Some(cf) = db.cf_handle(CF_CONSUL_INDEXES) else {
-            tracing::error!("Consul index column family missing; index update was not persisted");
-            return;
-        };
-        if let Err(e) = db.put_cf(cf, table.index_key().as_bytes(), index.to_be_bytes()) {
-            tracing::error!(
-                table = table.index_key(),
-                index,
-                error = %e,
-                "failed to persist Consul table index"
-            );
-        }
+        let Some(sink) = store else { return };
+        sink.put(crate::store::WriteOp::put(
+            CF_CONSUL_INDEXES,
+            table.index_key().as_bytes().to_vec(),
+            index.to_be_bytes().to_vec(),
+        ));
     }
 
     /// Update a table's index after a successful Raft write.
@@ -561,27 +626,19 @@ impl ConsulTableIndex {
         } else {
             self.kv_key_index.remove(key);
         }
-        let db = self
-            .persisted_db
+        let store = self
+            .persisted_store
             .read()
-            .map_err(|e| anyhow::anyhow!("index provider DB lock poisoned: {e}"))
+            .map_err(|e| anyhow::anyhow!("index provider store lock poisoned: {e}"))
             .ok()
             .and_then(|guard| guard.clone());
-        if let Some(db) = db {
-            let cf = db.cf_handle(CF_CONSUL_INDEXES);
-            if let Some(cf) = cf {
-                let tombstone_key = format!("{KV_TOMBSTONE_PREFIX}{key}");
-                if let Err(e) = db.put_cf(cf, tombstone_key.as_bytes(), index.to_be_bytes()) {
-                    tracing::error!(
-                        key,
-                        index,
-                        error = %e,
-                        "failed to persist KV tombstone index"
-                    );
-                }
-            } else {
-                tracing::error!("Consul index column family missing; KV tombstone not persisted");
-            }
+        if let Some(sink) = store {
+            let tombstone_key = format!("{KV_TOMBSTONE_PREFIX}{key}");
+            sink.put(crate::store::WriteOp::put(
+                CF_CONSUL_INDEXES,
+                tombstone_key.into_bytes(),
+                index.to_be_bytes().to_vec(),
+            ));
         }
     }
 

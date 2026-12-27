@@ -1695,8 +1695,8 @@ mod tests {
     }
 
     /// Tests expiry cleanup of the state store.
-    #[test]
-    fn test_oidc_state_store_expired_cleanup() {
+    #[tokio::test]
+    async fn test_oidc_state_store_expired_cleanup() {
         // Use a 10ms TTL.
         let store = OidcStateStore::with_ttl(Duration::from_millis(10));
 
@@ -1966,8 +1966,8 @@ mod tests {
     }
 
     /// Tests that `claim_mappings` handles non-existent claims.
-    #[test]
-    fn test_apply_claim_mappings_missing_claim() {
+    #[tokio::test]
+    async fn test_apply_claim_mappings_missing_claim() {
         let mut claim_mappings = HashMap::new();
         claim_mappings.insert("nonexistent".to_string(), "missing_var".to_string());
 

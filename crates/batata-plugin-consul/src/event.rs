@@ -298,7 +298,9 @@ pub async fn fire_event(
     let name = path.into_inner();
 
     // Check ACL authorization for event write
-    let authz = acl_service.authorize_request(&req, ResourceType::Query, &name, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Query, &name, true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -339,7 +341,9 @@ pub async fn list_events(
     _index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Check ACL authorization for event read
-    let authz = acl_service.authorize_request(&req, ResourceType::Query, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Query, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }

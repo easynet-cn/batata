@@ -270,7 +270,9 @@ pub async fn ui_nodes(
     _query: web::Query<UINodeQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Node, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Node, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -295,7 +297,9 @@ pub async fn ui_node_info(
     path: web::Path<String>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Node, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Node, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -323,7 +327,9 @@ pub async fn ui_exported_services(
     _query: web::Query<UIExportedServicesQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -343,7 +349,9 @@ pub async fn ui_catalog_overview(
     _query: web::Query<UICatalogOverviewQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -415,7 +423,9 @@ pub async fn ui_gateway_services_nodes(
     path: web::Path<String>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -436,7 +446,9 @@ pub async fn ui_gateway_intentions(
     path: web::Path<String>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -459,7 +471,9 @@ pub async fn ui_service_topology(
     query: web::Query<UIServiceTopologyQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -566,7 +580,9 @@ pub async fn ui_metrics_proxy(
     acl_service: web::Data<AclService>,
     dc_config: web::Data<ConsulDatacenterConfig>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -634,7 +650,9 @@ pub async fn federation_state_list(
     naming_store: web::Data<ConsulNamingStore>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -660,7 +678,9 @@ pub async fn federation_state_mesh_gateways(
     naming_store: web::Data<ConsulNamingStore>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -694,7 +714,9 @@ pub async fn federation_state_get(
     path: web::Path<String>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -729,7 +751,9 @@ pub async fn assign_service_virtual_ip(
     body: web::Json<AssignServiceVIPsRequest>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }

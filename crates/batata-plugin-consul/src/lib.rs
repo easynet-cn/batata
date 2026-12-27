@@ -39,12 +39,16 @@ pub mod api;
 pub mod constants;
 /// The `consul_meta` module.
 pub mod consul_meta;
+/// The `migration` module.
+pub mod migration;
 /// The `plugin` module.
 pub mod plugin;
 /// The `raft` module.
 pub mod raft;
 /// The `read_consistency` module.
 pub mod read_consistency;
+/// The `store` module.
+pub mod store;
 
 /// The `acl` module.
 pub mod acl;

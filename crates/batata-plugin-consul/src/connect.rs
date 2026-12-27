@@ -1274,7 +1274,9 @@ pub async fn get_discovery_chain(
     _query: web::Query<DiscoveryChainQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1309,7 +1311,9 @@ pub async fn get_proxy_config(
     let namespace = dc_config.resolve_ns(&query.ns);
 
     // ACL: proxy config carries service identity — require service:read.
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &service_id, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &service_id, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1361,7 +1365,9 @@ pub async fn list_exported_services(
     _query: web::Query<ServiceVisibilityQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1378,7 +1384,9 @@ pub async fn list_imported_services(
     _query: web::Query<ServiceVisibilityQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1397,7 +1405,9 @@ pub async fn post_discovery_chain(
     body: web::Json<DiscoveryChainOverrides>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1421,7 +1431,9 @@ pub async fn get_discovery_chain_persistent(
     _query: web::Query<DiscoveryChainQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1441,7 +1453,9 @@ pub async fn post_discovery_chain_persistent(
     body: web::Json<DiscoveryChainOverrides>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1460,7 +1474,9 @@ pub async fn list_exported_services_persistent(
     _query: web::Query<ServiceVisibilityQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1477,7 +1493,9 @@ pub async fn list_imported_services_persistent(
     _query: web::Query<ServiceVisibilityQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }

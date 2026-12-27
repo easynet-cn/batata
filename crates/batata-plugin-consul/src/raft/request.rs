@@ -454,6 +454,41 @@ impl ConsulRaftRequest {
             Self::Noop => "Noop",
         }
     }
+
+    /// Whether this request mutates only DB-backed state (KV, Session, ACL).
+    ///
+    /// With `ExternalDb` storage these operations go directly to the shared
+    /// database on every node, so the Raft FSM must reject them rather than
+    /// writing stale RocksDB column families that are excluded from snapshots.
+    pub fn is_db_backed(&self) -> bool {
+        matches!(
+            self,
+            Self::KVPut { .. }
+                | Self::KVDelete { .. }
+                | Self::KVCasDelete { .. }
+                | Self::KVDeletePrefix { .. }
+                | Self::KVAcquireSession { .. }
+                | Self::KVReleaseSessionKey { .. }
+                | Self::KVReleaseSession { .. }
+                | Self::KVCas { .. }
+                | Self::KVTransaction { .. }
+                | Self::SessionCreate { .. }
+                | Self::SessionDestroy { .. }
+                | Self::SessionRenew { .. }
+                | Self::SessionCleanupExpired { .. }
+                | Self::ACLTokenSet { .. }
+                | Self::ACLTokenDelete { .. }
+                | Self::ACLPolicySet { .. }
+                | Self::ACLPolicyDelete { .. }
+                | Self::ACLRoleSet { .. }
+                | Self::ACLRoleDelete { .. }
+                | Self::ACLAuthMethodSet { .. }
+                | Self::ACLAuthMethodDelete { .. }
+                | Self::ACLBootstrap { .. }
+                | Self::ACLBindingRuleSet { .. }
+                | Self::ACLBindingRuleDelete { .. }
+        )
+    }
 }
 
 /// Response from a Consul Raft operation.

@@ -100,12 +100,26 @@ impl ConsulLockDelay {
 pub struct ConsulLockDelayGuard {
     delay: ConsulLockDelay,
     db: Arc<DB>,
+    /// External DB store for `consul_sessions` in `ExternalDb` mode.
+    /// When present, `on_accepted` reads the destroyed session's lock-delay
+    /// metadata from the shared database instead of RocksDB.
+    store: Option<Arc<dyn crate::store::ConsulStore>>,
 }
 
 impl ConsulLockDelayGuard {
     /// Build a guard sharing the given lock-delay map and committed state.
     pub fn new(delay: ConsulLockDelay, db: Arc<DB>) -> Self {
-        Self { delay, db }
+        Self {
+            delay,
+            db,
+            store: None,
+        }
+    }
+
+    /// Bind the guard to a DB-backed Consul store (`ExternalDb` mode).
+    pub fn with_store(mut self, store: Arc<dyn crate::store::ConsulStore>) -> Self {
+        self.store = Some(store);
+        self
     }
 
     fn consul_request(request: &RaftRequest) -> Option<ConsulRaftRequest> {
@@ -158,7 +172,13 @@ impl RaftWriteGuard for ConsulLockDelayGuard {
         else {
             return;
         };
-        let info = crate::raft::plugin_handler::session_delay_info(&self.db, &session_id);
+        let info = match self.store.as_ref() {
+            Some(store) => {
+                crate::raft::plugin_handler::session_delay_info_store(store.as_ref(), &session_id)
+                    .await
+            }
+            None => crate::raft::plugin_handler::session_delay_info(&self.db, &session_id),
+        };
         self.delay.set_keys(&info.keys, info.lock_delay_nanos);
     }
 }
@@ -333,6 +353,32 @@ mod tests {
             .await;
 
         assert!(delay.is_active("lock/key"));
+    }
+
+    #[tokio::test]
+    async fn store_backed_guard_records_delay_from_consul_store() {
+        let delay = ConsulLockDelay::default();
+        let (db, _dir) = open_temp_consul_db();
+        let cf = db.cf_handle(CF_CONSUL_SESSIONS).unwrap();
+        db.put_cf(
+            cf,
+            b"session-db",
+            r#"{"session":{"ID":"session-db","LockDelay":2000000000}}"#.as_bytes(),
+        )
+        .unwrap();
+        db.put_cf(cf, b"kidx:session-db:db/key", b"").unwrap();
+        let store: Arc<dyn crate::store::ConsulStore> =
+            Arc::new(crate::store::rocks::RocksStore::new(db.clone()));
+        let guard = ConsulLockDelayGuard::new(delay.clone(), db).with_store(store);
+
+        let request = ConsulRaftRequest::SessionDestroy {
+            session_id: "session-db".to_string(),
+        };
+        guard
+            .on_accepted(&plugin_write(&request, CONSUL_PLUGIN_ID))
+            .await;
+
+        assert!(delay.is_active("db/key"));
     }
 
     #[test]

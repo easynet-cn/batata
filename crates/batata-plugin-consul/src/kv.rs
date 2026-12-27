@@ -412,6 +412,10 @@ pub struct ConsulKVService {
     /// Leader-local lock-delay map (standalone enforcement; cluster guard uses
     /// the same shared instance on the leader).
     lock_delay: crate::lock_delay::ConsulLockDelay,
+    /// Optional external store used for standalone writes when the server
+    /// runs with `ExternalDb` storage. `None` keeps the direct RocksDB path
+    /// (embedded standalone, cluster, and tests).
+    store: Option<Arc<dyn crate::store::ConsulStore>>,
     /// Test-only switch that makes `try_put` behave as if Raft rejected the
     /// write, so the HTTP fail-closed wiring can be exercised without a live
     /// Raft cluster.
@@ -431,6 +435,7 @@ impl ConsulKVService {
             raft_node: None,
             index_provider: None,
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
+            store: None,
             #[cfg(test)]
             fail_raft_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -449,6 +454,7 @@ impl ConsulKVService {
             raft_node: None,
             index_provider: None,
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
+            store: None,
             #[cfg(test)]
             fail_raft_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -467,6 +473,7 @@ impl ConsulKVService {
             raft_node: Some(raft_node),
             index_provider: None,
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
+            store: None,
             #[cfg(test)]
             fail_raft_writes: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -485,8 +492,17 @@ impl ConsulKVService {
         self
     }
 
+    /// Route KV/session writes through an external [`ConsulStore`]
+    /// (`ExternalDb` standalone and cluster modes). When attached, the store
+    /// is the single source of truth and takes priority over Raft/RocksDB;
+    /// reads also use the store directly.
+    pub fn with_store(mut self, store: Arc<dyn crate::store::ConsulStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
     /// Whether this service allocates `ModifyIndex` from the shared table
-    /// index provider (standalone mode).
+    /// index provider (DB-direct mode).
     pub fn has_index_provider(&self) -> bool {
         self.index_provider.is_some()
     }
@@ -495,7 +511,7 @@ impl ConsulKVService {
     /// durable table indexes on every node, so HTTP handlers must not add a
     /// second local increment on the replicated write path.
     pub fn is_replicated(&self) -> bool {
-        self.raft_node.is_some()
+        self.store.is_none() && self.raft_node.is_some()
     }
 
     /// Satisfy a linearizable read guarantee when the caller requested
@@ -511,6 +527,11 @@ impl ConsulKVService {
     pub async fn ensure_linearizable_read(
         &self,
     ) -> Result<(), crate::consul_meta::LinearizableReadError> {
+        // DB-backed KV reads hit the shared external database directly, which
+        // is already linearizable without Raft leadership barriers.
+        if self.store.is_some() {
+            return Ok(());
+        }
         let Some(ref raft) = self.raft_node else {
             return Ok(());
         };
@@ -623,19 +644,31 @@ impl ConsulKVService {
         if scoped == 0 { table } else { scoped.max(1) }
     }
 
+    /// Read raw stored KV bytes from RocksDB (blocking-pool helper).
+    fn read_stored_bytes(db: &Arc<DB>, key: &str) -> Option<Vec<u8>> {
+        let cf = db.cf_handle(CF_CONSUL_KV)?;
+        db.get_cf(cf, key.as_bytes()).ok()?
+    }
+
     /// Read a stored KV entry from RocksDB (blocking-pool helper).
     fn read_stored(db: &Arc<DB>, key: &str) -> Option<StoredKV> {
-        let cf = db.cf_handle(CF_CONSUL_KV)?;
-        let bytes = db.get_cf(cf, key.as_bytes()).ok()??;
+        let bytes = Self::read_stored_bytes(db, key)?;
         serde_json::from_slice(&bytes).ok()
     }
 
     /// Offloaded read for `async fn` callers so RocksDB I/O never freezes the
-    /// single-threaded Actix worker.
+    /// single-threaded Actix worker. Uses the attached [`ConsulStore`] when
+    /// present (`ExternalDb` standalone and cluster modes).
     async fn get_stored_async(&self, key: &str) -> Option<StoredKV> {
-        let db = self.db.clone();
-        let key = key.to_string();
-        batata_common::blocking::run_blocking(move || Self::read_stored(&db, &key)).await
+        let bytes = if let Some(store) = self.store.as_ref() {
+            store.get(CF_CONSUL_KV, key.as_bytes()).await.ok()??
+        } else {
+            let db = self.db.clone();
+            let key = key.to_string();
+            batata_common::blocking::run_blocking(move || Self::read_stored_bytes(&db, &key))
+                .await?
+        };
+        serde_json::from_slice(&bytes).ok()
     }
 
     /// Write a stored KV entry to RocksDB (blocking-pool helper).
@@ -654,14 +687,29 @@ impl ConsulKVService {
 
     /// Offloaded write for `async fn` callers (standalone mode only).
     async fn put_stored_async(&self, key: &str, stored: &StoredKV) {
-        let db = self.db.clone();
-        let key = key.to_string();
-        let stored = stored.clone();
         let modify_index = stored.pair.modify_index;
-        let notify_key = key.clone();
-        batata_common::blocking::run_blocking(move || Self::write_stored(&db, &key, &stored)).await;
-        // Only now that RocksDB holds the new value may scoped blocking
-        // queries observe this key's new ModifyIndex.
+        let notify_key = key.to_string();
+        if let Some(store) = self.store.clone() {
+            let key = key.to_string();
+            let stored = stored.clone();
+            let result = async {
+                let bytes = serde_json::to_vec(&stored)
+                    .map_err(|e| format!("failed to serialize KV '{}': {}", key, e))?;
+                store.put(CF_CONSUL_KV, key.as_bytes(), &bytes).await
+            }
+            .await;
+            if let Err(e) = result {
+                error!("Failed to write KV entry '{}': {}", notify_key, e);
+            }
+        } else {
+            let db = self.db.clone();
+            let key = key.to_string();
+            let stored = stored.clone();
+            batata_common::blocking::run_blocking(move || Self::write_stored(&db, &key, &stored))
+                .await;
+        }
+        // Only now that durable storage holds the new value may scoped
+        // blocking queries observe this key's new ModifyIndex.
         self.publish_kv_key(&notify_key, modify_index);
     }
 
@@ -702,13 +750,14 @@ impl ConsulKVService {
         }
     }
 
-    /// Get a single key
-    pub fn get(&self, key: &str) -> Option<KVPair> {
-        Self::read_stored(&self.db, key).map(|s| s.pair)
-    }
-
-    /// Get keys with prefix (recursive) — O(k) via sorted iterator
-    pub fn get_prefix(&self, prefix: &str) -> Vec<KVPair> {
+    /// Scan raw KV rows with `prefix` from the attached store or RocksDB.
+    async fn scan_raw(&self, prefix: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if let Some(store) = self.store.as_ref() {
+            return store
+                .scan(CF_CONSUL_KV, prefix.as_bytes())
+                .await
+                .unwrap_or_default();
+        }
         let Some(cf) = self.db.cf_handle(CF_CONSUL_KV) else {
             return Vec::new();
         };
@@ -717,16 +766,37 @@ impl ConsulKVService {
         } else {
             rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward)
         };
-        let iter = self.db.iterator_cf(cf, mode);
+        let mut rows = Vec::new();
+        for item in self.db.iterator_cf(cf, mode).flatten() {
+            if !prefix.is_empty() && !item.0.starts_with(prefix.as_bytes()) {
+                break;
+            }
+            rows.push((item.0.to_vec(), item.1.to_vec()));
+        }
+        rows
+    }
+
+    /// Get a single key
+    pub async fn get(&self, key: &str) -> Option<KVPair> {
+        let bytes = if let Some(store) = self.store.as_ref() {
+            store.get(CF_CONSUL_KV, key.as_bytes()).await.ok()??
+        } else {
+            return Self::read_stored(&self.db, key).map(|s| s.pair);
+        };
+        serde_json::from_slice::<StoredKV>(&bytes)
+            .ok()
+            .map(|s| s.pair)
+    }
+
+    /// Get keys with prefix (recursive) — O(k) via sorted iterator
+    pub async fn get_prefix(&self, prefix: &str) -> Vec<KVPair> {
         let mut results = Vec::new();
-        for item in iter.flatten() {
-            let (key_bytes, value_bytes) = item;
-            let key = match String::from_utf8(key_bytes.to_vec()) {
-                Ok(k) => k,
-                Err(_) => continue,
+        for (key_bytes, value_bytes) in self.scan_raw(prefix).await {
+            let Ok(key) = String::from_utf8(key_bytes) else {
+                continue;
             };
             if !prefix.is_empty() && !key.starts_with(prefix) {
-                break; // Sorted order, no more matches
+                continue;
             }
             if let Ok(stored) = serde_json::from_slice::<StoredKV>(&value_bytes) {
                 results.push(stored.pair);
@@ -736,25 +806,14 @@ impl ConsulKVService {
     }
 
     /// Get keys only (no values) — O(k) via sorted iterator
-    pub fn get_keys(&self, prefix: &str, separator: Option<&str>) -> Vec<String> {
-        let Some(cf) = self.db.cf_handle(CF_CONSUL_KV) else {
-            return Vec::new();
-        };
-        let mode = if prefix.is_empty() {
-            rocksdb::IteratorMode::Start
-        } else {
-            rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward)
-        };
-        let iter = self.db.iterator_cf(cf, mode);
+    pub async fn get_keys(&self, prefix: &str, separator: Option<&str>) -> Vec<String> {
         let mut keys = Vec::new();
-        for item in iter.flatten() {
-            let (key_bytes, _) = item;
-            let key = match String::from_utf8(key_bytes.to_vec()) {
-                Ok(k) => k,
-                Err(_) => continue,
+        for (key_bytes, _) in self.scan_raw(prefix).await {
+            let Ok(key) = String::from_utf8(key_bytes) else {
+                continue;
             };
             if !prefix.is_empty() && !key.starts_with(prefix) {
-                break;
+                continue;
             }
             keys.push(key);
         }
@@ -864,7 +923,7 @@ impl ConsulKVService {
         }
         let encoded = Some(BASE64.encode(value.as_bytes()));
         let stored = self.build_stored_kv(&key, encoded, flags).await;
-        if self.raft_node.is_some() {
+        if self.store.is_none() && self.raft_node.is_some() {
             let json = serde_json::to_string(&stored)
                 .map_err(|e| format!("failed to encode KV '{}': {}", key, e))?;
             let applied = self
@@ -892,7 +951,7 @@ impl ConsulKVService {
         flags: Option<u64>,
     ) -> Result<KVPair, String> {
         let stored = self.build_stored_kv(&key, base64_value, flags).await;
-        if self.raft_node.is_some() {
+        if self.store.is_none() && self.raft_node.is_some() {
             let json = serde_json::to_string(&stored)
                 .map_err(|e| format!("failed to encode KV '{}': {}", key, e))?;
             let applied = self
@@ -929,7 +988,7 @@ impl ConsulKVService {
                     existing.pair.flags = f;
                 }
                 existing.modified_at = current_timestamp();
-                if self.raft_node.is_some() {
+                if self.store.is_none() && self.raft_node.is_some() {
                     let json = serde_json::to_string(&existing)
                         .map_err(|e| format!("failed to encode KV '{}': {}", key, e))?;
                     return self
@@ -939,6 +998,22 @@ impl ConsulKVService {
                             expected_modify_index: cas_index,
                         })
                         .await;
+                }
+                if let Some(store) = self.store.clone() {
+                    let bytes = serde_json::to_vec(&existing)
+                        .map_err(|e| format!("failed to encode KV '{}': {}", key, e))?;
+                    let store_key = key.clone();
+                    let applied = async {
+                        store
+                            .kv_put_conditional(&store_key, Some(cas_index), &bytes, None)
+                            .await
+                    }
+                    .await?;
+                    if applied {
+                        self.publish_kv_key(&key, existing.pair.modify_index);
+                        self.notify.notify_waiters();
+                    }
+                    return Ok(applied);
                 }
                 self.put_stored_async(&key, &existing).await;
                 self.notify.notify_waiters();
@@ -964,10 +1039,14 @@ impl ConsulKVService {
     ) -> Result<bool, String> {
         // Cluster mode enforces lock delay in the leader-side Raft write guard;
         // standalone has no Raft node, so check the shared local map here.
-        if self.raft_node.is_none() && self.lock_delay.is_active(key) {
+        if (self.raft_node.is_none() || self.store.is_some()) && self.lock_delay.is_active(key) {
             return Ok(false);
         }
         let encoded = Some(BASE64.encode(value.as_bytes()));
+        let expected_modify = self
+            .get_stored_async(key)
+            .await
+            .map(|stored| stored.pair.modify_index);
         let mut stored = self.build_stored_kv(key, encoded, flags).await;
         match stored.pair.session.as_deref() {
             Some(holder) if holder == session_id => {}
@@ -978,7 +1057,7 @@ impl ConsulKVService {
         stored.pair.modify_index = self.next_index();
         stored.modified_at = current_timestamp();
 
-        if self.raft_node.is_some() {
+        if self.store.is_none() && self.raft_node.is_some() {
             let json = serde_json::to_string(&stored)
                 .map_err(|e| format!("failed to encode KV '{}': {}", key, e))?;
             return self
@@ -988,6 +1067,28 @@ impl ConsulKVService {
                     stored_kv_json: json,
                 })
                 .await;
+        }
+        if let Some(store) = self.store.clone() {
+            let bytes = serde_json::to_vec(&stored)
+                .map_err(|e| format!("failed to encode KV '{}': {}", key, e))?;
+            let store_key = key.to_string();
+            let store_session = session_id.to_string();
+            let applied = async {
+                store
+                    .kv_put_conditional(
+                        &store_key,
+                        expected_modify,
+                        &bytes,
+                        Some((store_session.as_str(), true)),
+                    )
+                    .await
+            }
+            .await?;
+            if applied {
+                self.publish_kv_key(key, stored.pair.modify_index);
+                self.notify.notify_waiters();
+            }
+            return Ok(applied);
         }
         let mut batch = WriteBatch::default();
         self.batch_put_stored(&mut batch, key, &stored);
@@ -1012,6 +1113,10 @@ impl ConsulKVService {
         session_id: &str,
     ) -> Result<bool, String> {
         let encoded = Some(BASE64.encode(value.as_bytes()));
+        let expected_modify = self
+            .get_stored_async(key)
+            .await
+            .map(|stored| stored.pair.modify_index);
         let mut stored = self.build_stored_kv(key, encoded, flags).await;
         if stored.pair.session.as_deref() != Some(session_id) {
             return Ok(false);
@@ -1020,7 +1125,7 @@ impl ConsulKVService {
         stored.pair.modify_index = self.next_index();
         stored.modified_at = current_timestamp();
 
-        if self.raft_node.is_some() {
+        if self.store.is_none() && self.raft_node.is_some() {
             let json = serde_json::to_string(&stored)
                 .map_err(|e| format!("failed to encode KV '{}': {}", key, e))?;
             return self
@@ -1030,6 +1135,28 @@ impl ConsulKVService {
                     stored_kv_json: json,
                 })
                 .await;
+        }
+        if let Some(store) = self.store.clone() {
+            let bytes = serde_json::to_vec(&stored)
+                .map_err(|e| format!("failed to encode KV '{}': {}", key, e))?;
+            let store_key = key.to_string();
+            let store_session = session_id.to_string();
+            let applied = async {
+                store
+                    .kv_put_conditional(
+                        &store_key,
+                        expected_modify,
+                        &bytes,
+                        Some((store_session.as_str(), false)),
+                    )
+                    .await
+            }
+            .await?;
+            if applied {
+                self.publish_kv_key(key, stored.pair.modify_index);
+                self.notify.notify_waiters();
+            }
+            return Ok(applied);
         }
         let mut batch = WriteBatch::default();
         self.batch_put_stored(&mut batch, key, &stored);
@@ -1056,7 +1183,7 @@ impl ConsulKVService {
             return Err("injected Raft write failure".to_string());
         }
         let stored = self.get_stored_async(key).await;
-        if stored.is_none() && self.raft_node.is_none() {
+        if stored.is_none() && self.store.is_none() && self.raft_node.is_none() {
             return Ok(false);
         }
         let session_index_cleanup = stored
@@ -1064,7 +1191,7 @@ impl ConsulKVService {
             .and_then(|s| s.pair.session.as_ref())
             .map(|sid| format!("kidx:{}:{}", sid, key));
 
-        if self.raft_node.is_some() {
+        if self.store.is_none() && self.raft_node.is_some() {
             let applied = self
                 .replicate(ConsulRaftRequest::KVDelete {
                     key: key.to_string(),
@@ -1075,6 +1202,21 @@ impl ConsulKVService {
                 self.notify.notify_waiters();
             }
             return Ok(applied);
+        }
+        if let Some(store) = self.store.clone() {
+            let mut ops = vec![crate::store::WriteOp::delete(
+                CF_CONSUL_KV,
+                key.as_bytes().to_vec(),
+            )];
+            if let Some(ref idx_key) = session_index_cleanup {
+                ops.push(crate::store::WriteOp::delete(
+                    CF_CONSUL_SESSIONS,
+                    idx_key.as_bytes().to_vec(),
+                ));
+            }
+            async { store.write_batch(ops).await }.await?;
+            self.notify.notify_waiters();
+            return Ok(true);
         }
         let Some(cf) = self.db.cf_handle(CF_CONSUL_KV) else {
             return Ok(false);
@@ -1104,7 +1246,7 @@ impl ConsulKVService {
             return Err("injected Raft write failure".to_string());
         }
 
-        if self.raft_node.is_some() {
+        if self.store.is_none() && self.raft_node.is_some() {
             let applied = self
                 .replicate(ConsulRaftRequest::KVCasDelete {
                     key: key.to_string(),
@@ -1124,6 +1266,20 @@ impl ConsulKVService {
             return Ok(false);
         }
 
+        if let Some(store) = self.store.clone() {
+            let store_key = key.to_string();
+            let store_session = stored.pair.session.clone();
+            let deleted = async {
+                store
+                    .kv_delete_conditional(&store_key, expected_index, store_session.as_deref())
+                    .await
+            }
+            .await?;
+            if deleted {
+                self.notify.notify_waiters();
+            }
+            return Ok(deleted);
+        }
         let Some(cf) = self.db.cf_handle(CF_CONSUL_KV) else {
             return Ok(false);
         };
@@ -1144,7 +1300,7 @@ impl ConsulKVService {
 
     /// Checked `delete_prefix`.
     pub async fn try_delete_prefix(&self, prefix: &str) -> Result<u32, String> {
-        if self.raft_node.is_some() {
+        if self.store.is_none() && self.raft_node.is_some() {
             let applied = self
                 .replicate(ConsulRaftRequest::KVDeletePrefix {
                     prefix: prefix.to_string(),
@@ -1155,6 +1311,14 @@ impl ConsulKVService {
             }
             self.notify.notify_waiters();
             return Ok(1);
+        }
+        if let Some(store) = self.store.clone() {
+            let prefix_owned = prefix.to_string();
+            let count = async { store.kv_delete_prefix(&prefix_owned).await }.await?;
+            if count > 0 {
+                self.notify.notify_waiters();
+            }
+            return Ok(count);
         }
         let Some(cf_kv) = self.db.cf_handle(CF_CONSUL_KV) else {
             return Ok(0);
@@ -1266,12 +1430,13 @@ impl ConsulKVService {
         // Standalone has no pre-commit guard; the shared local delay map is
         // the only place this can be enforced. Cluster mode checks it on the
         // leader before proposing `KVAcquireSession`.
-        if self.raft_node.is_none() && self.lock_delay.is_active(key) {
+        if (self.raft_node.is_none() || self.store.is_some()) && self.lock_delay.is_active(key) {
             return false;
         }
         let Some(mut stored) = self.get_stored_async(key).await else {
             return false;
         };
+        let expected_modify = Some(stored.pair.modify_index);
 
         match stored.pair.session.as_deref() {
             Some(holder) if holder == session_id => {}
@@ -1285,7 +1450,9 @@ impl ConsulKVService {
         stored.pair.modify_index = self.next_index();
         stored.modified_at = current_timestamp();
 
-        if let Some(ref raft) = self.raft_node {
+        if self.store.is_none()
+            && let Some(ref raft) = self.raft_node
+        {
             let json = serde_json::to_string(&stored).unwrap_or_default();
             match raft
                 .write(ConsulRaftRequest::KVAcquireSession {
@@ -1301,6 +1468,36 @@ impl ConsulKVService {
                 }
                 _ => false,
             }
+        } else if let Some(store) = self.store.clone() {
+            let bytes = match serde_json::to_vec(&stored) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    error!("Failed to serialize KV '{}': {}", key, e);
+                    return false;
+                }
+            };
+            let store_key = key.to_string();
+            let store_session = session_id.to_string();
+            let applied = async {
+                store
+                    .kv_put_conditional(
+                        &store_key,
+                        expected_modify,
+                        &bytes,
+                        Some((store_session.as_str(), true)),
+                    )
+                    .await
+            }
+            .await
+            .unwrap_or_else(|e| {
+                error!("Failed to acquire session on '{}': {}", key, e);
+                false
+            });
+            if applied {
+                self.publish_kv_key(key, stored.pair.modify_index);
+                self.notify.notify_waiters();
+            }
+            applied
         } else {
             let mut batch = WriteBatch::default();
             self.batch_put_stored(&mut batch, key, &stored);
@@ -1345,6 +1542,7 @@ impl ConsulKVService {
         let Some(mut stored) = self.get_stored_async(key).await else {
             return false;
         };
+        let expected_modify = Some(stored.pair.modify_index);
 
         if stored.pair.session.as_deref() != Some(session_id) {
             return false;
@@ -1354,7 +1552,9 @@ impl ConsulKVService {
         stored.pair.modify_index = self.next_index();
         stored.modified_at = current_timestamp();
 
-        if let Some(ref raft) = self.raft_node {
+        if self.store.is_none()
+            && let Some(ref raft) = self.raft_node
+        {
             let json = serde_json::to_string(&stored).unwrap_or_default();
             match raft
                 .write(ConsulRaftRequest::KVReleaseSessionKey {
@@ -1377,6 +1577,36 @@ impl ConsulKVService {
                     false
                 }
             }
+        } else if let Some(store) = self.store.clone() {
+            let bytes = match serde_json::to_vec(&stored) {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    error!("Failed to serialize KV '{}': {}", key, e);
+                    return false;
+                }
+            };
+            let store_key = key.to_string();
+            let store_session = session_id.to_string();
+            let applied = async {
+                store
+                    .kv_put_conditional(
+                        &store_key,
+                        expected_modify,
+                        &bytes,
+                        Some((store_session.as_str(), false)),
+                    )
+                    .await
+            }
+            .await
+            .unwrap_or_else(|e| {
+                error!("Failed to release session on '{}': {}", key, e);
+                false
+            });
+            if applied {
+                self.publish_kv_key(key, stored.pair.modify_index);
+                self.notify.notify_waiters();
+            }
+            applied
         } else {
             let mut batch = WriteBatch::default();
             self.batch_put_stored(&mut batch, key, &stored);
@@ -1399,57 +1629,83 @@ impl ConsulKVService {
     /// Release all KV keys held by a session (called on session destroy).
     /// Uses session-to-key index in CF_CONSUL_SESSIONS for O(k) lookup.
     pub async fn release_session(&self, session_id: &str) {
-        let Some(cf_kv) = self.db.cf_handle(CF_CONSUL_KV) else {
-            return;
-        };
-        let Some(cf_sessions) = self.db.cf_handle(CF_CONSUL_SESSIONS) else {
-            return;
-        };
-
         let idx_prefix = format!("kidx:{}:", session_id);
-        let iter = self.db.iterator_cf(
-            cf_sessions,
-            rocksdb::IteratorMode::From(idx_prefix.as_bytes(), rocksdb::Direction::Forward),
-        );
-
-        // Collect updates for both Raft and standalone paths
+        // Collect updates for both Raft, DB-direct and local RocksDB paths.
         let mut updates: Vec<(String, String)> = Vec::new();
         let mut index_keys_to_delete: Vec<String> = Vec::new();
 
-        for item in iter.flatten() {
-            let (idx_key_bytes, _) = item;
-            let idx_key = match String::from_utf8(idx_key_bytes.to_vec()) {
-                Ok(k) => k,
-                Err(_) => continue,
+        if let Some(store) = self.store.as_ref() {
+            let Ok(idx_rows) = store.scan(CF_CONSUL_SESSIONS, idx_prefix.as_bytes()).await else {
+                return;
             };
-            if !idx_key.starts_with(&idx_prefix) {
-                break;
-            }
-
-            // Extract KV key from index key: "kidx:{session_id}:{kv_key}"
-            let kv_key = &idx_key[idx_prefix.len()..];
-
-            // Read and update the KV entry
-            if let Ok(Some(kv_bytes)) = self.db.get_cf(cf_kv, kv_key.as_bytes())
-                && let Ok(mut stored) = serde_json::from_slice::<StoredKV>(&kv_bytes)
-                && stored.pair.session.as_deref() == Some(session_id)
-            {
-                stored.pair.session = None;
-                stored.pair.modify_index = self.next_index();
-                stored.modified_at = current_timestamp();
-                if let Ok(json) = serde_json::to_string(&stored) {
-                    updates.push((kv_key.to_string(), json));
+            for (idx_key_bytes, _) in idx_rows {
+                let Ok(idx_key) = String::from_utf8(idx_key_bytes) else {
+                    continue;
+                };
+                let Some(kv_key) = idx_key.strip_prefix(&idx_prefix) else {
+                    continue;
+                };
+                if let Ok(Some(kv_bytes)) = store.get(CF_CONSUL_KV, kv_key.as_bytes()).await
+                    && let Ok(mut stored) = serde_json::from_slice::<StoredKV>(&kv_bytes)
+                    && stored.pair.session.as_deref() == Some(session_id)
+                {
+                    stored.pair.session = None;
+                    stored.pair.modify_index = self.next_index();
+                    stored.modified_at = current_timestamp();
+                    if let Ok(json) = serde_json::to_string(&stored) {
+                        updates.push((kv_key.to_string(), json));
+                    }
                 }
+                index_keys_to_delete.push(idx_key);
             }
+        } else {
+            let Some(cf_kv) = self.db.cf_handle(CF_CONSUL_KV) else {
+                return;
+            };
+            let Some(cf_sessions) = self.db.cf_handle(CF_CONSUL_SESSIONS) else {
+                return;
+            };
+            let iter = self.db.iterator_cf(
+                cf_sessions,
+                rocksdb::IteratorMode::From(idx_prefix.as_bytes(), rocksdb::Direction::Forward),
+            );
+            for item in iter.flatten() {
+                let (idx_key_bytes, _) = item;
+                let idx_key = match String::from_utf8(idx_key_bytes.to_vec()) {
+                    Ok(k) => k,
+                    Err(_) => continue,
+                };
+                if !idx_key.starts_with(&idx_prefix) {
+                    break;
+                }
 
-            index_keys_to_delete.push(idx_key);
+                // Extract KV key from index key: "kidx:{session_id}:{kv_key}"
+                let kv_key = &idx_key[idx_prefix.len()..];
+
+                // Read and update the KV entry
+                if let Ok(Some(kv_bytes)) = self.db.get_cf(cf_kv, kv_key.as_bytes())
+                    && let Ok(mut stored) = serde_json::from_slice::<StoredKV>(&kv_bytes)
+                    && stored.pair.session.as_deref() == Some(session_id)
+                {
+                    stored.pair.session = None;
+                    stored.pair.modify_index = self.next_index();
+                    stored.modified_at = current_timestamp();
+                    if let Ok(json) = serde_json::to_string(&stored) {
+                        updates.push((kv_key.to_string(), json));
+                    }
+                }
+
+                index_keys_to_delete.push(idx_key);
+            }
         }
 
         if updates.is_empty() && index_keys_to_delete.is_empty() {
             return;
         }
 
-        if let Some(ref raft) = self.raft_node {
+        if self.store.is_none()
+            && let Some(ref raft) = self.raft_node
+        {
             match raft
                 .write(ConsulRaftRequest::KVReleaseSession {
                     session_id: session_id.to_string(),
@@ -1469,16 +1725,43 @@ impl ConsulKVService {
                 }
             }
         } else {
-            let mut batch = WriteBatch::default();
-            for (kv_key, json) in &updates {
-                batch.put_cf(cf_kv, kv_key.as_bytes(), json.as_bytes());
-            }
-            for idx_key in &index_keys_to_delete {
-                batch.delete_cf(cf_sessions, idx_key.as_bytes());
-            }
-            if let Err(e) = self.db.write(batch) {
-                error!("Failed to release session '{}': {}", session_id, e);
-                return;
+            if let Some(store) = self.store.clone() {
+                let mut ops = Vec::with_capacity(updates.len() + index_keys_to_delete.len());
+                for (kv_key, json) in &updates {
+                    ops.push(crate::store::WriteOp::put(
+                        CF_CONSUL_KV,
+                        kv_key.as_bytes().to_vec(),
+                        json.as_bytes().to_vec(),
+                    ));
+                }
+                for idx_key in &index_keys_to_delete {
+                    ops.push(crate::store::WriteOp::delete(
+                        CF_CONSUL_SESSIONS,
+                        idx_key.as_bytes().to_vec(),
+                    ));
+                }
+                if let Err(e) = async { store.write_batch(ops).await }.await {
+                    error!("Failed to release session '{}': {}", session_id, e);
+                    return;
+                }
+            } else {
+                let (Some(cf_kv), Some(cf_sessions)) = (
+                    self.db.cf_handle(CF_CONSUL_KV),
+                    self.db.cf_handle(CF_CONSUL_SESSIONS),
+                ) else {
+                    return;
+                };
+                let mut batch = WriteBatch::default();
+                for (kv_key, json) in &updates {
+                    batch.put_cf(cf_kv, kv_key.as_bytes(), json.as_bytes());
+                }
+                for idx_key in &index_keys_to_delete {
+                    batch.delete_cf(cf_sessions, idx_key.as_bytes());
+                }
+                if let Err(e) = self.db.write(batch) {
+                    error!("Failed to release session '{}': {}", session_id, e);
+                    return;
+                }
             }
             if let Some(provider) = self.index_provider.as_ref() {
                 for (kv_key, json) in &updates {
@@ -1518,8 +1801,8 @@ impl ConsulKVService {
     }
 
     /// Export all KV pairs
-    pub fn export_all(&self) -> Vec<KVPair> {
-        self.get_prefix("")
+    pub async fn export_all(&self) -> Vec<KVPair> {
+        self.get_prefix("").await
     }
 
     /// Maximum number of operations allowed in a single transaction.
@@ -1544,13 +1827,13 @@ impl ConsulKVService {
         // Standalone has no leader-side write guard, so enforce lock delay
         // here for `lock` verbs. Cluster mode enforces the same rule before
         // the entry is proposed.
-        if self.raft_node.is_none()
+        if (self.raft_node.is_none() || self.store.is_some())
             && let Some(key) = self.lock_delay.first_active_txn_key(&ops)
         {
             return txn_write_failure(0, &format!("Lock delay active for key {}", key));
         }
 
-        if self.raft_node.is_some() {
+        if self.store.is_none() && self.raft_node.is_some() {
             let response = match self
                 .replicate_response(ConsulRaftRequest::KVTransaction { ops })
                 .await
@@ -1573,9 +1856,17 @@ impl ConsulKVService {
         }
 
         let index = self.next_index();
-        let result = match apply_kv_transaction_ops(&self.db, &ops, index) {
-            Ok(result) => result,
-            Err(e) => return txn_write_failure(0, &e),
+        let result = if let Some(store) = self.store.clone() {
+            let ops_for_store = ops.clone();
+            match async { store.kv_transaction(&ops_for_store, index).await }.await {
+                Ok(result) => result,
+                Err(e) => return txn_write_failure(0, &e),
+            }
+        } else {
+            match apply_kv_transaction_ops(&self.db, &ops, index) {
+                Ok(result) => result,
+                Err(e) => return txn_write_failure(0, &e),
+            }
         };
         if result.errors.is_none() {
             self.notify.notify_waiters();
@@ -1584,25 +1875,30 @@ impl ConsulKVService {
     }
 }
 
-/// Apply an ordered `/v1/txn` batch against one RocksDB snapshot.
+/// Plan an ordered `/v1/txn` batch against one consistent view.
 ///
 /// This mirrors upstream `Store::TxnRW`: reads and writes observe a single
-/// transaction, every verb is validated against that view, and the RocksDB
-/// write batch is committed only when no verb reported an error.
-pub(crate) fn apply_kv_transaction_ops(
-    db: &DB,
+/// transaction, every verb is validated against that view, and the returned
+/// write operations are committed atomically by the caller only when no verb
+/// reported an error.
+///
+/// Keeping the planner byte-level and read-only lets RocksDB (single
+/// `WriteBatch`) and SQL (single transaction) share identical semantics.
+pub(crate) fn plan_kv_transaction<R: crate::store::ConsulRead + ?Sized>(
+    read: &mut R,
     ops: &[TxnOp],
     index: u64,
-) -> Result<TxnResult, String> {
+) -> Result<(TxnResult, Vec<crate::store::WriteOp>), String> {
     use std::collections::{BTreeSet, HashMap};
 
-    fn load_stored(
-        db: &DB,
-        cf: &rocksdb::ColumnFamily,
+    use crate::store::WriteOp;
+
+    fn load_stored<R: crate::store::ConsulRead + ?Sized>(
+        read: &mut R,
         key: &str,
     ) -> Result<Option<StoredKV>, String> {
-        let bytes = db
-            .get_cf(cf, key.as_bytes())
+        let bytes = read
+            .read(CF_CONSUL_KV, key.as_bytes())
             .map_err(|e| format!("failed to read key '{}': {}", key, e))?;
         match bytes {
             Some(bytes) => serde_json::from_slice(&bytes)
@@ -1612,9 +1908,8 @@ pub(crate) fn apply_kv_transaction_ops(
         }
     }
 
-    fn ensure_loaded(
-        db: &DB,
-        cf: &rocksdb::ColumnFamily,
+    fn ensure_loaded<R: crate::store::ConsulRead + ?Sized>(
+        read: &mut R,
         key: &str,
         original: &mut HashMap<String, Option<StoredKV>>,
         overlay: &mut HashMap<String, Option<StoredKV>>,
@@ -1622,34 +1917,30 @@ pub(crate) fn apply_kv_transaction_ops(
         if original.contains_key(key) {
             return Ok(());
         }
-        let loaded = load_stored(db, cf, key)?;
+        let loaded = load_stored(read, key)?;
         original.insert(key.to_string(), loaded.clone());
         overlay.entry(key.to_string()).or_insert(loaded);
         Ok(())
     }
 
-    fn load_prefix(
-        db: &DB,
-        cf: &rocksdb::ColumnFamily,
+    fn load_prefix<R: crate::store::ConsulRead + ?Sized>(
+        read: &mut R,
         prefix: &str,
         original: &mut HashMap<String, Option<StoredKV>>,
         overlay: &mut HashMap<String, Option<StoredKV>>,
     ) -> Result<Vec<String>, String> {
-        let mode = if prefix.is_empty() {
-            rocksdb::IteratorMode::Start
-        } else {
-            rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward)
-        };
-        for item in db.iterator_cf(cf, mode).flatten() {
-            let (key_bytes, _) = item;
-            let key = match String::from_utf8(key_bytes.to_vec()) {
+        let rows = read
+            .scan_prefix(CF_CONSUL_KV, prefix.as_bytes())
+            .map_err(|e| format!("failed to scan prefix '{}': {}", prefix, e))?;
+        for (key_bytes, _) in rows {
+            let key = match String::from_utf8(key_bytes) {
                 Ok(key) => key,
                 Err(_) => continue,
             };
             if !prefix.is_empty() && !key.starts_with(prefix) {
-                break;
+                continue;
             }
-            ensure_loaded(db, cf, &key, original, overlay)?;
+            ensure_loaded(read, &key, original, overlay)?;
         }
         let mut keys: Vec<String> = overlay
             .keys()
@@ -1731,11 +2022,6 @@ pub(crate) fn apply_kv_transaction_ops(
         });
     }
 
-    let cf_kv = db
-        .cf_handle(CF_CONSUL_KV)
-        .ok_or("KV column family is missing")?;
-    let cf_sessions = db.cf_handle(CF_CONSUL_SESSIONS);
-
     let mut overlay: HashMap<String, Option<StoredKV>> = HashMap::new();
     let mut original: HashMap<String, Option<StoredKV>> = HashMap::new();
     let mut dirty: BTreeSet<String> = BTreeSet::new();
@@ -1800,7 +2086,7 @@ pub(crate) fn apply_kv_transaction_ops(
         let verb = kv.verb.to_ascii_lowercase();
         match verb.as_str() {
             "get" | "get-or-empty" => {
-                if let Err(e) = ensure_loaded(db, cf_kv, &kv.key, &mut original, &mut overlay) {
+                if let Err(e) = ensure_loaded(read, &kv.key, &mut original, &mut overlay) {
                     push_error(&mut errors, op_index, e);
                     continue;
                 }
@@ -1821,7 +2107,7 @@ pub(crate) fn apply_kv_transaction_ops(
                 }
             }
             "get-tree" => {
-                let keys = match load_prefix(db, cf_kv, &kv.key, &mut original, &mut overlay) {
+                let keys = match load_prefix(read, &kv.key, &mut original, &mut overlay) {
                     Ok(keys) => keys,
                     Err(e) => {
                         push_error(&mut errors, op_index, e);
@@ -1845,7 +2131,7 @@ pub(crate) fn apply_kv_transaction_ops(
                         continue;
                     }
                 };
-                if let Err(e) = ensure_loaded(db, cf_kv, &kv.key, &mut original, &mut overlay) {
+                if let Err(e) = ensure_loaded(read, &kv.key, &mut original, &mut overlay) {
                     push_error(&mut errors, op_index, e);
                     continue;
                 }
@@ -1860,7 +2146,7 @@ pub(crate) fn apply_kv_transaction_ops(
             }
             "cas" => {
                 let expected = kv.index.unwrap_or(0);
-                if let Err(e) = ensure_loaded(db, cf_kv, &kv.key, &mut original, &mut overlay) {
+                if let Err(e) = ensure_loaded(read, &kv.key, &mut original, &mut overlay) {
                     push_error(&mut errors, op_index, e);
                     continue;
                 }
@@ -1891,7 +2177,7 @@ pub(crate) fn apply_kv_transaction_ops(
                 dirty.insert(kv.key.clone());
             }
             "delete" => {
-                if let Err(e) = ensure_loaded(db, cf_kv, &kv.key, &mut original, &mut overlay) {
+                if let Err(e) = ensure_loaded(read, &kv.key, &mut original, &mut overlay) {
                     push_error(&mut errors, op_index, e);
                     continue;
                 }
@@ -1902,7 +2188,7 @@ pub(crate) fn apply_kv_transaction_ops(
             }
             "delete-cas" => {
                 let expected = kv.index.unwrap_or(0);
-                if let Err(e) = ensure_loaded(db, cf_kv, &kv.key, &mut original, &mut overlay) {
+                if let Err(e) = ensure_loaded(read, &kv.key, &mut original, &mut overlay) {
                     push_error(&mut errors, op_index, e);
                     continue;
                 }
@@ -1923,7 +2209,7 @@ pub(crate) fn apply_kv_transaction_ops(
                 }
             }
             "delete-tree" => {
-                let keys = match load_prefix(db, cf_kv, &kv.key, &mut original, &mut overlay) {
+                let keys = match load_prefix(read, &kv.key, &mut original, &mut overlay) {
                     Ok(keys) => keys,
                     Err(e) => {
                         push_error(&mut errors, op_index, e);
@@ -1938,7 +2224,7 @@ pub(crate) fn apply_kv_transaction_ops(
                 }
             }
             "check-index" => {
-                if let Err(e) = ensure_loaded(db, cf_kv, &kv.key, &mut original, &mut overlay) {
+                if let Err(e) = ensure_loaded(read, &kv.key, &mut original, &mut overlay) {
                     push_error(&mut errors, op_index, e);
                     continue;
                 }
@@ -1966,7 +2252,7 @@ pub(crate) fn apply_kv_transaction_ops(
                 }
             }
             "check-not-exists" => {
-                if let Err(e) = ensure_loaded(db, cf_kv, &kv.key, &mut original, &mut overlay) {
+                if let Err(e) = ensure_loaded(read, &kv.key, &mut original, &mut overlay) {
                     push_error(&mut errors, op_index, e);
                     continue;
                 }
@@ -1979,7 +2265,7 @@ pub(crate) fn apply_kv_transaction_ops(
                 }
             }
             "check-session" => {
-                if let Err(e) = ensure_loaded(db, cf_kv, &kv.key, &mut original, &mut overlay) {
+                if let Err(e) = ensure_loaded(read, &kv.key, &mut original, &mut overlay) {
                     push_error(&mut errors, op_index, e);
                     continue;
                 }
@@ -2013,14 +2299,7 @@ pub(crate) fn apply_kv_transaction_ops(
                     push_error(&mut errors, op_index, "missing session");
                     continue;
                 };
-                let cf_sessions = match cf_sessions {
-                    Some(cf) => cf,
-                    None => {
-                        push_error(&mut errors, op_index, "Session column family is missing");
-                        continue;
-                    }
-                };
-                let exists = match db.get_cf(cf_sessions, session.as_bytes()) {
+                let exists = match read.read(CF_CONSUL_SESSIONS, session.as_bytes()) {
                     Ok(value) => value.is_some(),
                     Err(e) => {
                         push_error(
@@ -2046,7 +2325,7 @@ pub(crate) fn apply_kv_transaction_ops(
                         continue;
                     }
                 };
-                if let Err(e) = ensure_loaded(db, cf_kv, &kv.key, &mut original, &mut overlay) {
+                if let Err(e) = ensure_loaded(read, &kv.key, &mut original, &mut overlay) {
                     push_error(&mut errors, op_index, e);
                     continue;
                 }
@@ -2112,7 +2391,7 @@ pub(crate) fn apply_kv_transaction_ops(
                         continue;
                     }
                 };
-                if let Err(e) = ensure_loaded(db, cf_kv, &kv.key, &mut original, &mut overlay) {
+                if let Err(e) = ensure_loaded(read, &kv.key, &mut original, &mut overlay) {
                     push_error(&mut errors, op_index, e);
                     continue;
                 }
@@ -2150,13 +2429,16 @@ pub(crate) fn apply_kv_transaction_ops(
     }
 
     if !errors.is_empty() {
-        return Ok(TxnResult {
-            results: None,
-            errors: Some(errors),
-        });
+        return Ok((
+            TxnResult {
+                results: None,
+                errors: Some(errors),
+            },
+            Vec::new(),
+        ));
     }
 
-    let mut batch = WriteBatch::default();
+    let mut writes: Vec<WriteOp> = Vec::new();
     let mut session_index_puts: BTreeSet<String> = BTreeSet::new();
     let mut session_index_deletes: BTreeSet<String> = BTreeSet::new();
 
@@ -2172,9 +2454,9 @@ pub(crate) fn apply_kv_transaction_ops(
             Some(stored) => {
                 let bytes = serde_json::to_vec(stored)
                     .map_err(|e| format!("failed to encode key '{}': {}", key, e))?;
-                batch.put_cf(cf_kv, key.as_bytes(), &bytes);
+                writes.push(WriteOp::put(CF_CONSUL_KV, key.as_bytes().to_vec(), bytes));
             }
-            None => batch.delete_cf(cf_kv, key.as_bytes()),
+            None => writes.push(WriteOp::delete(CF_CONSUL_KV, key.as_bytes().to_vec())),
         }
 
         let after_session = after
@@ -2190,26 +2472,45 @@ pub(crate) fn apply_kv_transaction_ops(
         }
     }
 
-    if let Some(cf_sessions) = cf_sessions {
-        for index_key in session_index_deletes {
-            batch.delete_cf(cf_sessions, index_key.as_bytes());
-        }
-        for index_key in session_index_puts {
-            batch.put_cf(cf_sessions, index_key.as_bytes(), b"");
-        }
+    for index_key in session_index_deletes {
+        writes.push(WriteOp::delete(CF_CONSUL_SESSIONS, index_key.into_bytes()));
+    }
+    for index_key in session_index_puts {
+        writes.push(WriteOp::put(
+            CF_CONSUL_SESSIONS,
+            index_key.into_bytes(),
+            Vec::new(),
+        ));
     }
 
-    db.write(batch)
-        .map_err(|e| format!("KV transaction commit failed: {}", e))?;
-
-    Ok(TxnResult {
-        results: if results.is_empty() {
-            None
-        } else {
-            Some(results)
+    Ok((
+        TxnResult {
+            results: if results.is_empty() {
+                None
+            } else {
+                Some(results)
+            },
+            errors: None,
         },
-        errors: None,
-    })
+        writes,
+    ))
+}
+
+/// Apply an ordered `/v1/txn` batch directly to a RocksDB handle.
+///
+/// Thin wrapper over [`plan_kv_transaction`] used by the cluster Raft state
+/// machine (which already serializes applies) and by legacy callers.
+pub(crate) fn apply_kv_transaction_ops(
+    db: &DB,
+    ops: &[TxnOp],
+    index: u64,
+) -> Result<TxnResult, String> {
+    let mut reader = crate::store::rocks::RocksReader::new(db);
+    let (result, writes) = plan_kv_transaction(&mut reader, ops, index)?;
+    if result.errors.is_none() {
+        crate::store::rocks::apply_ops_to_db(db, writes)?;
+    }
+    Ok(result)
 }
 
 impl Default for ConsulKVService {
@@ -2309,7 +2610,9 @@ pub async fn get_kv(
     // per entry (`FilterDirEnt`), emitting X-Consul-Results-Filtered-By-ACLs
     // only when rows were actually removed for a non-anonymous token.
     if !keys_only && !recurse {
-        let authz = acl_service.authorize_request(&req, ResourceType::Key, &key, false);
+        let authz = acl_service
+            .authorize_request(&req, ResourceType::Key, &key, false)
+            .await;
         if !authz.allowed {
             crate::api_metrics::incr_endpoint("kv_get", "error");
             return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
@@ -2322,7 +2625,7 @@ pub async fn get_kv(
     // ReadIndex barrier there. Do not re-check here or issue a second barrier.
 
     // For list-style reads, resolve once and filter each entry by key:read.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
     if (keys_only || recurse) && list_filter.invalid_token() {
         return HttpResponse::Forbidden()
             .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
@@ -2351,8 +2654,10 @@ pub async fn get_kv(
     // Handle keys-only request — support both ?separator and ?seperator (Consul legacy)
     if keys_only {
         let sep = query.separator.as_deref().or(query.seperator.as_deref());
-        let mut keys = kv_service.get_keys(&key, sep);
-        list_filter.retain_vec(&mut keys, ResourceType::Key, |k| k.as_str());
+        let mut keys = kv_service.get_keys(&key, sep).await;
+        list_filter
+            .retain_vec(&mut keys, ResourceType::Key, |k| k.as_str())
+            .await;
         let meta = list_filter.finish(meta);
         let body = serde_json::to_vec(&keys).unwrap_or_default();
         let len = body.len();
@@ -2364,8 +2669,10 @@ pub async fn get_kv(
 
     // Handle recursive get
     if recurse {
-        let mut pairs = kv_service.get_prefix(&key);
-        list_filter.retain_vec(&mut pairs, ResourceType::Key, |p| p.key.as_str());
+        let mut pairs = kv_service.get_prefix(&key).await;
+        list_filter
+            .retain_vec(&mut pairs, ResourceType::Key, |p| p.key.as_str())
+            .await;
         let meta = list_filter.finish(meta);
         let body = serde_json::to_vec(&pairs).unwrap_or_default();
         let len = body.len();
@@ -2376,7 +2683,7 @@ pub async fn get_kv(
     }
 
     // Single key get
-    match kv_service.get(&key) {
+    match kv_service.get(&key).await {
         Some(pair) => {
             if raw {
                 // Return raw value with security headers (XSS prevention)
@@ -2428,7 +2735,9 @@ pub async fn put_kv(
     }
 
     // Check ACL authorization for key write
-    let authz = acl_service.authorize_request(&req, ResourceType::Key, &key, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Key, &key, true)
+        .await;
     if !authz.allowed {
         crate::api_metrics::incr_endpoint("kv_put", "error");
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
@@ -2491,7 +2800,9 @@ pub async fn delete_kv(
     let key = req.match_info().get("key").unwrap_or("").to_string();
 
     // Check ACL authorization for key write
-    let authz = acl_service.authorize_request(&req, ResourceType::Key, &key, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Key, &key, true)
+        .await;
     if !authz.allowed {
         crate::api_metrics::incr_endpoint("kv_delete", "error");
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
@@ -2547,7 +2858,9 @@ pub async fn txn(
     body: web::Json<Vec<TxnOp>>,
 ) -> HttpResponse {
     // Check ACL authorization for key write (transactions need write access)
-    let authz = acl_service.authorize_request(&req, ResourceType::Key, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Key, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -2763,13 +3076,15 @@ pub async fn export_kv(
     req: HttpRequest,
 ) -> HttpResponse {
     // Check ACL authorization for read access to all keys
-    let authz = acl_service.authorize_request(&req, ResourceType::Key, "*", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Key, "*", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
 
     // Collect all KV pairs
-    let pairs = kv_service.export_all();
+    let pairs = kv_service.export_all().await;
     let count = pairs.len();
 
     // Return as JSON with metadata
@@ -2798,7 +3113,9 @@ pub async fn import_kv(
     body: web::Json<Vec<KVPair>>,
 ) -> HttpResponse {
     // Check ACL authorization for write access to all keys
-    let authz = acl_service.authorize_request(&req, ResourceType::Key, "*", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Key, "*", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -2919,7 +3236,10 @@ mod tests {
 
         let db = super::open_persistent_consul_db(&data_dir).expect("reopen");
         let kv = super::ConsulKVService::with_rocks(db);
-        let pair = kv.get("persist/key").expect("key must survive reopen");
+        let pair = kv
+            .get("persist/key")
+            .await
+            .expect("key must survive reopen");
         assert_eq!(
             base64::engine::general_purpose::STANDARD
                 .decode(pair.value.expect("value"))
@@ -3047,7 +3367,7 @@ mod tests {
             .put("config/database".to_string(), "mysql://localhost", None)
             .await;
 
-        let result = service.get("config/database");
+        let result = service.get("config/database").await;
         assert!(result.is_some());
         assert_eq!(
             result.unwrap().decoded_value(),
@@ -3069,7 +3389,7 @@ mod tests {
             .put("config/cache/host".to_string(), "redis", None)
             .await;
 
-        let results = service.get_prefix("config/db/");
+        let results = service.get_prefix("config/db/").await;
         assert_eq!(results.len(), 2);
 
         // Verify actual key-value content
@@ -3098,11 +3418,11 @@ mod tests {
             .put("config/cache/host".to_string(), "redis", None)
             .await;
 
-        let keys = service.get_keys("config/", None);
+        let keys = service.get_keys("config/", None).await;
         assert_eq!(keys.len(), 3);
 
         // With separator
-        let folders = service.get_keys("config/", Some("/"));
+        let folders = service.get_keys("config/", Some("/")).await;
         assert_eq!(folders.len(), 2); // config/db/ and config/cache/
     }
 
@@ -3114,7 +3434,7 @@ mod tests {
         assert!(service.cas("key1".to_string(), "value1", 0, None).await);
 
         // Get the modify index
-        let pair = service.get("key1").unwrap();
+        let pair = service.get("key1").await.unwrap();
         let modify_index = pair.modify_index;
 
         // CAS with correct index should succeed
@@ -3133,7 +3453,7 @@ mod tests {
 
         // Value should be value2
         assert_eq!(
-            service.get("key1").unwrap().decoded_value(),
+            service.get("key1").await.unwrap().decoded_value(),
             Some("value2".to_string())
         );
     }
@@ -3148,13 +3468,13 @@ mod tests {
 
         // Delete single key
         assert!(service.delete("key1").await);
-        assert!(service.get("key1").is_none());
+        assert!(service.get("key1").await.is_none());
 
         // Delete prefix
         let count = service.delete_prefix("prefix/").await;
         assert_eq!(count, 2);
-        assert!(service.get("prefix/key2").is_none());
-        assert!(service.get("prefix/key3").is_none());
+        assert!(service.get("prefix/key2").await.is_none());
+        assert!(service.get("prefix/key3").await.is_none());
     }
 
     #[tokio::test]
@@ -3202,11 +3522,11 @@ mod tests {
         assert_eq!(result.results.as_ref().unwrap().len(), 3);
 
         // Verify the keys exist and have correct values
-        let kv1 = service.get("txn/key1").unwrap();
+        let kv1 = service.get("txn/key1").await.unwrap();
         assert_eq!(kv1.decoded_value(), Some("value1".to_string()));
         assert_eq!(kv1.key, "txn/key1");
 
-        let kv2 = service.get("txn/key2").unwrap();
+        let kv2 = service.get("txn/key2").await.unwrap();
         assert_eq!(kv2.decoded_value(), Some("value2".to_string()));
         assert_eq!(kv2.key, "txn/key2");
 
@@ -3218,10 +3538,10 @@ mod tests {
         assert_eq!(kv.decoded_value(), Some("value1".to_string()));
     }
 
-    #[test]
-    fn test_kv_get_nonexistent() {
+    #[tokio::test]
+    async fn test_kv_get_nonexistent() {
         let service = ConsulKVService::new();
-        assert!(service.get("nonexistent/key").is_none());
+        assert!(service.get("nonexistent/key").await.is_none());
     }
 
     #[tokio::test]
@@ -3258,9 +3578,9 @@ mod tests {
 
         // cas=0 creates if key doesn't exist
         assert!(service.cas("cas0_key".to_string(), "value", 0, None).await);
-        assert!(service.get("cas0_key").is_some());
+        assert!(service.get("cas0_key").await.is_some());
         assert_eq!(
-            service.get("cas0_key").unwrap().decoded_value(),
+            service.get("cas0_key").await.unwrap().decoded_value(),
             Some("value".to_string())
         );
     }
@@ -3309,11 +3629,11 @@ mod tests {
         service.put("web/api".to_string(), "v1", None).await;
 
         // Without separator: all keys
-        let all = service.get_keys("web/", None);
+        let all = service.get_keys("web/", None).await;
         assert_eq!(all.len(), 4);
 
         // With separator "/": folder-level grouping
-        let folders = service.get_keys("web/", Some("/"));
+        let folders = service.get_keys("web/", Some("/")).await;
         assert!(folders.contains(&"web/config/".to_string()));
         assert!(folders.contains(&"web/static/".to_string()));
         assert!(folders.contains(&"web/api".to_string()));
@@ -3335,13 +3655,13 @@ mod tests {
         service
             .put("service.name-v2_config".to_string(), "val", None)
             .await;
-        assert!(service.get("service.name-v2_config").is_some());
+        assert!(service.get("service.name-v2_config").await.is_some());
 
         // Keys with unicode
         service
             .put("config/日本語".to_string(), "unicode-value", None)
             .await;
-        assert!(service.get("config/日本語").is_some());
+        assert!(service.get("config/日本語").await.is_some());
     }
 
     #[tokio::test]
@@ -3423,7 +3743,7 @@ mod tests {
         assert!(result.errors.is_none());
 
         // Verify the value was actually updated
-        let updated = service.get("txn/checked").unwrap();
+        let updated = service.get("txn/checked").await.unwrap();
         assert_eq!(updated.decoded_value(), Some("updated".to_string()));
 
         // Transaction with wrong check-index should fail
@@ -3521,9 +3841,9 @@ mod tests {
         let result = service.transaction(ops).await;
         assert!(result.errors.is_none());
 
-        assert!(service.get("tree/a").is_none());
-        assert!(service.get("tree/b").is_none());
-        assert!(service.get("other/c").is_some()); // untouched
+        assert!(service.get("tree/a").await.is_none());
+        assert!(service.get("tree/b").await.is_none());
+        assert!(service.get("other/c").await.is_some()); // untouched
     }
 
     #[tokio::test]
@@ -3593,9 +3913,16 @@ mod tests {
         service.release_session("session-abc").await;
 
         // Sessions should be cleared
-        assert!(service.get("locked/key1").unwrap().session.is_none());
-        assert!(service.get("locked/key2").unwrap().session.is_none());
-        assert!(service.get("unlocked/key3").unwrap().session.is_none());
+        assert!(service.get("locked/key1").await.unwrap().session.is_none());
+        assert!(service.get("locked/key2").await.unwrap().session.is_none());
+        assert!(
+            service
+                .get("unlocked/key3")
+                .await
+                .unwrap()
+                .session
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -3609,11 +3936,12 @@ mod tests {
                 .await;
         }
 
-        assert_eq!(service.get_prefix("key/").len(), 100);
+        assert_eq!(service.get_prefix("key/").await.len(), 100);
 
         // Each key should have a unique modify_index
         let mut indices: Vec<u64> = service
             .get_prefix("key/")
+            .await
             .iter()
             .map(|p| p.modify_index)
             .collect();
@@ -3645,7 +3973,7 @@ mod tests {
 
         // Value should remain unchanged
         assert_eq!(
-            service.get("cas_key").unwrap().decoded_value(),
+            service.get("cas_key").await.unwrap().decoded_value(),
             Some("original".to_string())
         );
     }
@@ -3659,7 +3987,7 @@ mod tests {
 
         // Acquire session
         assert!(service.acquire_session("lock/key", "session-1").await);
-        let pair = service.get("lock/key").unwrap();
+        let pair = service.get("lock/key").await.unwrap();
         assert_eq!(pair.session, Some("session-1".to_string()));
         assert_eq!(pair.lock_index, 1);
 
@@ -3671,7 +3999,7 @@ mod tests {
 
         // Release
         assert!(service.release_session_key("lock/key", "session-1").await);
-        let pair = service.get("lock/key").unwrap();
+        let pair = service.get("lock/key").await.unwrap();
         assert!(pair.session.is_none());
 
         // Now session-2 can acquire
@@ -3686,7 +4014,7 @@ mod tests {
         service.put("b".to_string(), "2", None).await;
         service.put("c".to_string(), "3", None).await;
 
-        let all = service.export_all();
+        let all = service.export_all().await;
         assert_eq!(all.len(), 3);
     }
 
@@ -3767,10 +4095,10 @@ mod tests {
 
         assert!(result.errors.is_some());
         assert!(result.results.is_none());
-        assert!(service.get("txn/a").is_none());
-        assert!(service.get("txn/b").is_none());
+        assert!(service.get("txn/a").await.is_none());
+        assert!(service.get("txn/b").await.is_none());
         assert_eq!(
-            service.get("txn/seed").unwrap().decoded_value(),
+            service.get("txn/seed").await.unwrap().decoded_value(),
             Some("original".to_string())
         );
     }
@@ -3841,7 +4169,7 @@ mod tests {
             )])
             .await;
         assert!(locked.errors.is_none());
-        let pair = service.get("txn/lock").expect("locked key");
+        let pair = service.get("txn/lock").await.expect("locked key");
         assert_eq!(pair.session.as_deref(), Some("txn-session"));
         assert_eq!(pair.lock_index, 1);
         assert!(
@@ -3876,6 +4204,7 @@ mod tests {
         assert!(
             service
                 .get("txn/lock")
+                .await
                 .expect("unlocked key")
                 .session
                 .is_none()
@@ -3918,6 +4247,6 @@ mod tests {
                 .iter()
                 .any(|error| error.what.contains("Lock delay active"))
         );
-        assert!(service.get("txn/delayed").unwrap().session.is_none());
+        assert!(service.get("txn/delayed").await.unwrap().session.is_none());
     }
 }

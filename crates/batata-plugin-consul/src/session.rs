@@ -67,6 +67,9 @@ pub struct ConsulSessionService {
     /// Shared table index provider (standalone mode only), so session destroy
     /// allocates an upstream-equivalent KVS index for released/deleted keys.
     index_provider: Option<ConsulIndexProvider>,
+    /// Optional external store for standalone `ExternalDb` mode; `None` keeps
+    /// the direct RocksDB write path.
+    store: Option<Arc<dyn crate::store::ConsulStore>>,
 }
 
 impl ConsulSessionService {
@@ -84,6 +87,7 @@ impl ConsulSessionService {
             raft_node: None,
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
             index_provider: None,
+            store: None,
         }
     }
 
@@ -163,6 +167,7 @@ impl ConsulSessionService {
             raft_node: None,
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
             index_provider: None,
+            store: None,
         }
     }
 
@@ -184,6 +189,28 @@ impl ConsulSessionService {
             raft_node: None,
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
             index_provider: None,
+            store: None,
+        }
+    }
+
+    /// Create a standalone session service backed by a mirror RocksDB plus
+    /// an external [`ConsulStore`] for durable writes (`ExternalDb` mode).
+    ///
+    /// Skips the local startup cleanup because expired-session removal must go
+    /// through the store; lazy cleanup in `get_session`/`list_sessions` and the
+    /// TTL sweeper handle it once requests arrive.
+    pub fn with_store(db: Arc<DB>, store: Arc<dyn crate::store::ConsulStore>) -> Self {
+        let node_name = hostname::get()
+            .map(|h| h.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "batata-node".to_string());
+        Self {
+            db,
+            node_name,
+            _temp_dir: None,
+            raft_node: None,
+            lock_delay: crate::lock_delay::ConsulLockDelay::default(),
+            index_provider: None,
+            store: Some(store),
         }
     }
 
@@ -223,6 +250,7 @@ impl ConsulSessionService {
             raft_node: Some(raft_node),
             lock_delay: crate::lock_delay::ConsulLockDelay::default(),
             index_provider: None,
+            store: None,
         }
     }
 
@@ -232,28 +260,91 @@ impl ConsulSessionService {
         self
     }
 
+    /// Attach an external [`ConsulStore`] to an existing (possibly Raft-backed)
+    /// service. When present, the store is the single source of truth and takes
+    /// priority over the Raft/RocksDB path for all session mutations and reads.
+    pub fn attach_store(mut self, store: Arc<dyn crate::store::ConsulStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
     // ========================================================================
     // Internal helpers
     // ========================================================================
 
-    /// Read a stored session from RocksDB
-    fn get_stored(&self, session_id: &str) -> Option<StoredSession> {
-        let cf = self.db.cf_handle(CF_CONSUL_SESSIONS)?;
-        let bytes = self.db.get_cf(cf, session_id.as_bytes()).ok()??;
+    /// Read a stored session from the attached store or RocksDB.
+    async fn get_stored(&self, session_id: &str) -> Option<StoredSession> {
+        let bytes = if let Some(store) = self.store.as_ref() {
+            store
+                .get(CF_CONSUL_SESSIONS, session_id.as_bytes())
+                .await
+                .ok()??
+        } else {
+            let cf = self.db.cf_handle(CF_CONSUL_SESSIONS)?;
+            self.db.get_cf(cf, session_id.as_bytes()).ok()??
+        };
         serde_json::from_slice(&bytes).ok()
     }
 
-    /// Write a stored session to RocksDB
-    fn put_stored(&self, session_id: &str, stored: &StoredSession) {
-        if let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS) {
-            match serde_json::to_vec(stored) {
-                Ok(bytes) => {
-                    if let Err(e) = self.db.put_cf(cf, session_id.as_bytes(), &bytes) {
-                        error!("Failed to write session '{}': {}", session_id, e);
-                    }
-                }
-                Err(e) => error!("Failed to serialize session '{}': {}", session_id, e),
+    /// Scan all rows in `CF_CONSUL_SESSIONS` from the attached store or RocksDB.
+    async fn scan_session_rows(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if let Some(store) = self.store.as_ref() {
+            return store
+                .scan(CF_CONSUL_SESSIONS, b"")
+                .await
+                .unwrap_or_default();
+        }
+        let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS) else {
+            return Vec::new();
+        };
+        self.db
+            .iterator_cf(cf, rocksdb::IteratorMode::Start)
+            .flatten()
+            .map(|(k, v)| (k.to_vec(), v.to_vec()))
+            .collect()
+    }
+
+    /// Write a stored session to durable storage.
+    async fn put_stored(&self, session_id: &str, stored: &StoredSession) {
+        let bytes = match serde_json::to_vec(stored) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                error!("Failed to serialize session '{}': {}", session_id, e);
+                return;
             }
+        };
+        if let Some(store) = self.store.as_ref() {
+            if let Err(e) = store
+                .put(CF_CONSUL_SESSIONS, session_id.as_bytes(), &bytes)
+                .await
+            {
+                error!("Failed to write session '{}': {}", session_id, e);
+            }
+            return;
+        }
+        if let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS)
+            && let Err(e) = self.db.put_cf(cf, session_id.as_bytes(), &bytes)
+        {
+            error!("Failed to write session '{}': {}", session_id, e);
+        }
+    }
+
+    /// Delete a session row through the external store when present, else
+    /// directly from RocksDB.
+    async fn delete_session_row(&self, session_id: &str) {
+        if let Some(store) = self.store.as_ref() {
+            if let Err(e) = store
+                .delete(CF_CONSUL_SESSIONS, session_id.as_bytes())
+                .await
+            {
+                error!("Failed to delete session '{}': {}", session_id, e);
+            }
+            return;
+        }
+        if let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS)
+            && let Err(e) = self.db.delete_cf(cf, session_id.as_bytes())
+        {
+            error!("Failed to delete session '{}': {}", session_id, e);
         }
     }
 
@@ -317,7 +408,11 @@ impl ConsulSessionService {
             last_renewed_unix: now,
         };
 
-        if let Some(ref raft) = self.raft_node {
+        // DB-backed sessions bypass Raft even in cluster mode so the shared
+        // external database is the single source of truth across all nodes.
+        if self.store.is_none()
+            && let Some(ref raft) = self.raft_node
+        {
             let stored_json = serde_json::to_string(&stored).unwrap_or_default();
             match raft
                 .write(ConsulRaftRequest::SessionCreate {
@@ -335,7 +430,7 @@ impl ConsulSessionService {
                 _ => {}
             }
         } else {
-            self.put_stored(&session_id, &stored);
+            self.put_stored(&session_id, &stored).await;
         }
 
         session
@@ -343,7 +438,9 @@ impl ConsulSessionService {
 
     /// Destroy a session
     pub async fn destroy_session(&self, session_id: &str) -> bool {
-        if let Some(ref raft) = self.raft_node {
+        if self.store.is_none()
+            && let Some(ref raft) = self.raft_node
+        {
             match raft
                 .write(ConsulRaftRequest::SessionDestroy {
                     session_id: session_id.to_string(),
@@ -359,7 +456,7 @@ impl ConsulSessionService {
         } else {
             // Preserve the standalone API contract: destroying an unknown
             // session is false. Raft uses upstream's idempotent success.
-            let Some(stored) = self.get_stored(session_id) else {
+            let Some(stored) = self.get_stored(session_id).await else {
                 return false;
             };
             // Standalone uses the same FSM helper as Raft apply so `release`
@@ -369,18 +466,38 @@ impl ConsulSessionService {
             // using a unix timestamp here would put released keys' ModifyIndex
             // in a different numeric domain from X-Consul-Index and break
             // blocking queries / CAS on those keys.
-            let delay_info = crate::raft::plugin_handler::session_delay_info(&self.db, session_id);
+            let delay_info = match self.store.as_ref() {
+                Some(store) => {
+                    crate::raft::plugin_handler::session_delay_info_store(
+                        store.as_ref(),
+                        session_id,
+                    )
+                    .await
+                }
+                None => crate::raft::plugin_handler::session_delay_info(&self.db, session_id),
+            };
             let delete_index = self
                 .index_provider
                 .as_ref()
                 .map(|p| p.increment(ConsulTable::KVS))
                 .unwrap_or_else(current_unix_secs);
-            let success = crate::raft::plugin_handler::apply_session_destroy(
-                &self.db,
-                session_id,
-                delete_index,
-            )
-            .success;
+            let success = if let Some(store) = self.store.clone() {
+                let id = session_id.to_string();
+                match async { store.session_destroy(&id, delete_index).await }.await {
+                    Ok(response) => response.success,
+                    Err(e) => {
+                        error!("Failed to destroy session '{}': {}", session_id, e);
+                        false
+                    }
+                }
+            } else {
+                crate::raft::plugin_handler::apply_session_destroy(
+                    &self.db,
+                    session_id,
+                    delete_index,
+                )
+                .success
+            };
             if success {
                 if let Some(provider) = &self.index_provider {
                     for key in &delay_info.keys {
@@ -400,21 +517,13 @@ impl ConsulSessionService {
     }
 
     /// Get session info (with lazy expiration)
-    pub fn get_session(&self, session_id: &str) -> Option<Session> {
-        let stored = self.get_stored(session_id)?;
+    pub async fn get_session(&self, session_id: &str) -> Option<Session> {
+        let stored = self.get_stored(session_id).await?;
 
         if stored.is_expired() {
             // Lazy expire: delete the expired session directly from local DB
             // In Raft mode, the leader's cleanup task will handle proper replication
-            if let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS)
-                && let Err(e) = self.db.delete_cf(cf, session_id.as_bytes())
-            {
-                tracing::error!(
-                    "Failed to delete expired session '{}' from RocksDB: {}",
-                    session_id,
-                    e
-                );
-            }
+            self.delete_session_row(session_id).await;
             return None;
         }
 
@@ -423,7 +532,7 @@ impl ConsulSessionService {
 
     /// Renew a session (reset last_renewed_unix)
     pub async fn renew_session(&self, session_id: &str) -> Option<Session> {
-        let mut stored = self.get_stored(session_id)?;
+        let mut stored = self.get_stored(session_id).await?;
 
         if stored.is_expired() {
             self.destroy_session(session_id).await;
@@ -432,7 +541,9 @@ impl ConsulSessionService {
 
         stored.last_renewed_unix = current_unix_secs();
 
-        if let Some(ref raft) = self.raft_node {
+        if self.store.is_none()
+            && let Some(ref raft) = self.raft_node
+        {
             let stored_json = serde_json::to_string(&stored).unwrap_or_default();
             match raft
                 .write(ConsulRaftRequest::SessionRenew {
@@ -451,7 +562,7 @@ impl ConsulSessionService {
                 _ => {}
             }
         } else {
-            self.put_stored(session_id, &stored);
+            self.put_stored(session_id, &stored).await;
         }
 
         Some(stored.session)
@@ -466,8 +577,8 @@ impl ConsulSessionService {
     /// the caller since this service doesn't hold a KV reference.
     ///
     /// Returns the list of destroyed session IDs (so the caller can release KV locks).
-    pub fn invalidate_sessions_for_check(&self, check_id: &str) -> Vec<Session> {
-        let sessions = self.list_sessions();
+    pub async fn invalidate_sessions_for_check(&self, check_id: &str) -> Vec<Session> {
+        let sessions = self.list_sessions().await;
         let mut invalidated = Vec::new();
 
         for session in sessions {
@@ -487,9 +598,7 @@ impl ConsulSessionService {
                 );
 
                 // Delete the session from storage
-                if let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS) {
-                    let _ = self.db.delete_cf(cf, session.id.as_bytes());
-                }
+                self.delete_session_row(&session.id).await;
 
                 invalidated.push(session);
             }
@@ -502,8 +611,9 @@ impl ConsulSessionService {
     /// scan used by the leader-only `invalidate_sessions_for_check_via_raft`
     /// path so both identification and destruction are replicated through
     /// Raft in a single logical step.
-    pub fn find_sessions_for_check(&self, check_id: &str) -> Vec<Session> {
+    pub async fn find_sessions_for_check(&self, check_id: &str) -> Vec<Session> {
         self.list_sessions()
+            .await
             .into_iter()
             .filter(|session| {
                 session
@@ -545,7 +655,7 @@ impl ConsulSessionService {
         // may or may not be the Raft leader. The downstream destroy_session()
         // and KV release/delete operations are Raft-replicated, so they will
         // be forwarded to the leader automatically.
-        let linked = self.find_sessions_for_check(check_id);
+        let linked = self.find_sessions_for_check(check_id).await;
         if linked.is_empty() {
             return Vec::new();
         }
@@ -567,27 +677,18 @@ impl ConsulSessionService {
     }
 
     /// List all active sessions (skips kidx: index entries and expired sessions)
-    pub fn list_sessions(&self) -> Vec<Session> {
-        let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS) else {
-            return Vec::new();
-        };
-
-        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+    pub async fn list_sessions(&self) -> Vec<Session> {
+        let rows = self.scan_session_rows().await;
         let mut sessions = Vec::new();
         let mut expired_keys = Vec::new();
 
-        for item in iter.flatten() {
-            let (key_bytes, value_bytes) = item;
-            let key = match String::from_utf8(key_bytes.to_vec()) {
-                Ok(k) => k,
-                Err(_) => continue,
+        for (key_bytes, value_bytes) in rows {
+            let Ok(key) = String::from_utf8(key_bytes) else {
+                continue;
             };
-
-            // Skip session-to-key index entries
             if key.starts_with("kidx:") {
                 continue;
             }
-
             if let Ok(stored) = serde_json::from_slice::<StoredSession>(&value_bytes) {
                 if stored.is_expired() {
                     expired_keys.push(key);
@@ -597,14 +698,25 @@ impl ConsulSessionService {
             }
         }
 
-        // Clean up expired sessions
         if !expired_keys.is_empty() {
-            let mut batch = WriteBatch::default();
-            for key in &expired_keys {
-                batch.delete_cf(cf, key.as_bytes());
-            }
-            if let Err(e) = self.db.write(batch) {
-                tracing::error!("Failed to clean up expired sessions from RocksDB: {}", e);
+            let ops: Vec<_> = expired_keys
+                .iter()
+                .map(|key| {
+                    crate::store::WriteOp::delete(CF_CONSUL_SESSIONS, key.as_bytes().to_vec())
+                })
+                .collect();
+            if let Some(store) = self.store.as_ref() {
+                if let Err(e) = store.write_batch(ops).await {
+                    tracing::error!("Failed to clean up expired sessions from store: {}", e);
+                }
+            } else if let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS) {
+                let mut batch = WriteBatch::default();
+                for key in &expired_keys {
+                    batch.delete_cf(cf, key.as_bytes());
+                }
+                if let Err(e) = self.db.write(batch) {
+                    error!("Failed to clean up expired sessions: {}", e);
+                }
             }
         }
 
@@ -612,8 +724,9 @@ impl ConsulSessionService {
     }
 
     /// List sessions for a specific node
-    pub fn list_node_sessions(&self, node: &str) -> Vec<Session> {
+    pub async fn list_node_sessions(&self, node: &str) -> Vec<Session> {
         self.list_sessions()
+            .await
             .into_iter()
             .filter(|s| s.node == node)
             .collect()
@@ -647,7 +760,7 @@ impl ConsulSessionService {
         if !self.is_leader() {
             return 0;
         }
-        let expired = self.scan_expired_session_ids();
+        let expired = self.scan_expired_session_ids().await;
         if expired.is_empty() {
             return 0;
         }
@@ -672,56 +785,50 @@ impl ConsulSessionService {
     /// divergent state across nodes. Kept only for standalone/no-Raft
     /// deployments and as an emergency recovery tool. Cluster deployments
     /// must use `cleanup_expired_via_raft` instead.
-    pub fn cleanup_expired(&self) {
-        let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS) else {
-            return;
-        };
-
-        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
-        let mut batch = WriteBatch::default();
-        let mut count = 0u64;
-
-        for item in iter.flatten() {
-            let (key_bytes, value_bytes) = item;
-            let key = match String::from_utf8(key_bytes.to_vec()) {
-                Ok(k) => k,
-                Err(_) => continue,
+    pub async fn cleanup_expired(&self) {
+        let rows = self.scan_session_rows().await;
+        let mut expired_keys = Vec::new();
+        for (key_bytes, value_bytes) in rows {
+            let Ok(key) = String::from_utf8(key_bytes) else {
+                continue;
             };
-
-            // Skip session-to-key index entries
             if key.starts_with("kidx:") {
                 continue;
             }
-
             if let Ok(stored) = serde_json::from_slice::<StoredSession>(&value_bytes)
                 && stored.is_expired()
             {
-                batch.delete_cf(cf, key.as_bytes());
-                count += 1;
+                expired_keys.push(key);
             }
         }
-
-        if count > 0
-            && let Err(e) = self.db.write(batch)
-        {
-            error!("Failed to cleanup expired sessions: {}", e);
+        if expired_keys.is_empty() {
+            return;
+        }
+        let ops: Vec<_> = expired_keys
+            .iter()
+            .map(|key| crate::store::WriteOp::delete(CF_CONSUL_SESSIONS, key.as_bytes().to_vec()))
+            .collect();
+        if let Some(store) = self.store.as_ref() {
+            if let Err(e) = store.write_batch(ops).await {
+                error!("Failed to cleanup expired sessions: {}", e);
+            }
+        } else if let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS) {
+            let mut batch = WriteBatch::default();
+            for key in &expired_keys {
+                batch.delete_cf(cf, key.as_bytes());
+            }
+            if let Err(e) = self.db.write(batch) {
+                error!("Failed to cleanup expired sessions: {}", e);
+            }
         }
     }
 
     /// Scan and return IDs of expired sessions (read-only, for leader-only Raft cleanup)
-    pub fn scan_expired_session_ids(&self) -> Vec<String> {
-        let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS) else {
-            return Vec::new();
-        };
-
-        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+    pub async fn scan_expired_session_ids(&self) -> Vec<String> {
         let mut expired = Vec::new();
-
-        for item in iter.flatten() {
-            let (key_bytes, value_bytes) = item;
-            let key = match String::from_utf8(key_bytes.to_vec()) {
-                Ok(k) => k,
-                Err(_) => continue,
+        for (key_bytes, value_bytes) in self.scan_session_rows().await {
+            let Ok(key) = String::from_utf8(key_bytes) else {
+                continue;
             };
             if key.starts_with("kidx:") {
                 continue;
@@ -732,7 +839,6 @@ impl ConsulSessionService {
                 expired.push(key);
             }
         }
-
         expired
     }
 }
@@ -799,7 +905,9 @@ pub async fn create_session(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Check ACL authorization for session write
-    let authz = acl_service.authorize_request(&req, ResourceType::Session, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Session, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -826,7 +934,9 @@ pub async fn destroy_session(
     let session_id = path.into_inner();
 
     // Check ACL authorization for session write
-    let authz = acl_service.authorize_request(&req, ResourceType::Session, &session_id, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Session, &session_id, true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -860,13 +970,15 @@ pub async fn get_session_info(
     let session_id = path.into_inner();
 
     // Check ACL authorization for session read
-    let authz = acl_service.authorize_request(&req, ResourceType::Session, &session_id, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Session, &session_id, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
 
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Sessions));
-    match session_service.get_session(&session_id) {
+    match session_service.get_session(&session_id).await {
         Some(session) => consul_ok(&meta).json(vec![session]),
         None => consul_ok(&meta).json(Vec::<Session>::new()),
     }
@@ -881,17 +993,19 @@ pub async fn list_sessions(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Upstream filters sessions per entry by SessionRead(node).
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
     if list_filter.invalid_token() {
         return HttpResponse::Forbidden()
             .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
     }
 
     // Clean up expired sessions first
-    session_service.cleanup_expired();
+    session_service.cleanup_expired().await;
 
-    let mut sessions = session_service.list_sessions();
-    list_filter.retain_vec(&mut sessions, ResourceType::Session, |s| s.node.as_str());
+    let mut sessions = session_service.list_sessions().await;
+    list_filter
+        .retain_vec(&mut sessions, ResourceType::Session, |s| s.node.as_str())
+        .await;
     let meta = list_filter.finish(ConsulResponseMeta::new(
         index_provider.current_index(ConsulTable::Sessions),
     ));
@@ -910,14 +1024,16 @@ pub async fn list_node_sessions(
     let node = path.into_inner();
 
     // Upstream filters sessions per entry by SessionRead(node).
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
     if list_filter.invalid_token() {
         return HttpResponse::Forbidden()
             .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
     }
 
-    let mut sessions = session_service.list_node_sessions(&node);
-    list_filter.retain_vec(&mut sessions, ResourceType::Session, |s| s.node.as_str());
+    let mut sessions = session_service.list_node_sessions(&node).await;
+    list_filter
+        .retain_vec(&mut sessions, ResourceType::Session, |s| s.node.as_str())
+        .await;
     let meta = list_filter.finish(ConsulResponseMeta::new(
         index_provider.current_index(ConsulTable::Sessions),
     ));
@@ -936,7 +1052,9 @@ pub async fn renew_session(
     let session_id = path.into_inner();
 
     // Check ACL authorization for session write
-    let authz = acl_service.authorize_request(&req, ResourceType::Session, &session_id, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Session, &session_id, true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -959,8 +1077,8 @@ mod tests {
     use crate::kv::{ConsulKVService, open_temp_consul_db};
     use crate::lock_delay::ConsulLockDelay;
 
-    #[test]
-    fn test_parse_duration() {
+    #[tokio::test]
+    async fn test_parse_duration() {
         assert_eq!(parse_duration("15s"), Some(15));
         assert_eq!(parse_duration("1m"), Some(60));
         assert_eq!(parse_duration("1h"), Some(3600));
@@ -986,7 +1104,7 @@ mod tests {
         assert!(!session.node.is_empty());
 
         // Get session
-        let retrieved = service.get_session(&session.id);
+        let retrieved = service.get_session(&session.id).await;
         assert!(retrieved.is_some());
         let retrieved = retrieved.unwrap();
         assert_eq!(retrieved.id, session.id);
@@ -1005,7 +1123,7 @@ mod tests {
         assert!(destroyed);
 
         // Should not exist anymore
-        let gone = service.get_session(&session.id);
+        let gone = service.get_session(&session.id).await;
         assert!(gone.is_none());
     }
 
@@ -1015,10 +1133,10 @@ mod tests {
         assert!(!service.destroy_session("nonexistent-id").await);
     }
 
-    #[test]
-    fn test_get_nonexistent_session() {
+    #[tokio::test]
+    async fn test_get_nonexistent_session() {
         let service = ConsulSessionService::new();
-        assert!(service.get_session("nonexistent-id").is_none());
+        assert!(service.get_session("nonexistent-id").await.is_none());
     }
 
     #[tokio::test]
@@ -1032,7 +1150,7 @@ mod tests {
         let service = ConsulSessionService::new();
 
         // Initially empty
-        assert!(service.list_sessions().is_empty());
+        assert!(service.list_sessions().await.is_empty());
 
         let req1 = SessionCreateRequest {
             name: Some("session-1".to_string()),
@@ -1047,7 +1165,7 @@ mod tests {
         let s1 = service.create_session(req1).await;
         let s2 = service.create_session(req2).await;
 
-        let sessions = service.list_sessions();
+        let sessions = service.list_sessions().await;
         assert_eq!(sessions.len(), 2);
         let names: Vec<&str> = sessions.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"session-1"));
@@ -1069,13 +1187,13 @@ mod tests {
         };
         service.create_session(req).await;
 
-        let node_sessions = service.list_node_sessions(node_name);
+        let node_sessions = service.list_node_sessions(node_name).await;
         assert_eq!(node_sessions.len(), 1);
         assert_eq!(node_sessions[0].name, "node-session");
         assert_eq!(node_sessions[0].node, *node_name);
         assert_eq!(node_sessions[0].ttl, "60s");
 
-        let other = service.list_node_sessions("other-node");
+        let other = service.list_node_sessions("other-node").await;
         assert!(other.is_empty());
     }
 
@@ -1123,8 +1241,8 @@ mod tests {
 
         assert!(sessions.destroy_session(&session.id).await);
 
-        assert!(kv.get("locked/key").is_none());
-        assert!(sessions.get_session(&session.id).is_none());
+        assert!(kv.get("locked/key").await.is_none());
+        assert!(sessions.get_session(&session.id).await.is_none());
     }
 
     #[tokio::test]
@@ -1140,10 +1258,10 @@ mod tests {
 
         assert!(sessions.destroy_session(&session.id).await);
 
-        let stored = kv.get("locked/key").expect("released key survives");
+        let stored = kv.get("locked/key").await.expect("released key survives");
         assert!(stored.session.is_none());
         assert_eq!(stored.decoded_value(), Some("value".to_string()));
-        assert!(sessions.get_session(&session.id).is_none());
+        assert!(sessions.get_session(&session.id).await.is_none());
     }
 
     #[tokio::test]
@@ -1236,10 +1354,10 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        assert_eq!(service.list_sessions().len(), 1);
+        assert_eq!(service.list_sessions().await.len(), 1);
 
         service.destroy_session(&session.id).await;
-        assert_eq!(service.list_sessions().len(), 0);
+        assert_eq!(service.list_sessions().await.len(), 0);
     }
 
     #[tokio::test]
@@ -1262,15 +1380,15 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        assert_eq!(service.list_sessions().len(), 2);
+        assert_eq!(service.list_sessions().await.len(), 2);
 
         // Invalidate sessions linked to serfHealth
-        let invalidated = service.invalidate_sessions_for_check("serfHealth");
+        let invalidated = service.invalidate_sessions_for_check("serfHealth").await;
         assert_eq!(invalidated.len(), 1);
         assert_eq!(invalidated[0].id, s1.id);
 
         // Only session-2 survives (linked to custom-check, not serfHealth)
-        let remaining = service.list_sessions();
+        let remaining = service.list_sessions().await;
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].name, "session-2");
     }
@@ -1303,14 +1421,14 @@ mod tests {
                 ..Default::default()
             })
             .await;
-        assert_eq!(service.list_sessions().len(), 2);
+        assert_eq!(service.list_sessions().await.len(), 2);
 
         // Only web-1 fails
-        let invalidated = service.invalidate_sessions_for_check("service:web-1");
+        let invalidated = service.invalidate_sessions_for_check("service:web-1").await;
         assert_eq!(invalidated.len(), 1);
         assert_eq!(invalidated[0].name, "web-session");
 
-        let remaining = service.list_sessions();
+        let remaining = service.list_sessions().await;
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].name, "db-session");
     }
@@ -1327,9 +1445,11 @@ mod tests {
             })
             .await;
 
-        let invalidated = service.invalidate_sessions_for_check("nonexistent-check");
+        let invalidated = service
+            .invalidate_sessions_for_check("nonexistent-check")
+            .await;
         assert!(invalidated.is_empty());
-        assert_eq!(service.list_sessions().len(), 1);
+        assert_eq!(service.list_sessions().await.len(), 1);
     }
 
     #[tokio::test]

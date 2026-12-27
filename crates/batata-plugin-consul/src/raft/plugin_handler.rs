@@ -25,6 +25,7 @@ use crate::constants::{
     CF_CONSUL_QUERIES, CF_CONSUL_SESSIONS, CONSUL_COLUMN_FAMILIES, ROCKS_KEY_CA_KEY,
 };
 use crate::index_provider::{ConsulTable, ConsulTableIndex};
+use crate::store::DB_BACKED_COLUMN_FAMILIES;
 
 /// Plugin identifier used in `PluginWrite { plugin_id, .. }`.
 pub const CONSUL_PLUGIN_ID: &str = "consul";
@@ -86,20 +87,39 @@ pub struct ConsulRaftPluginHandler {
     /// lets plugin construction install the hook after the handler is
     /// already embedded in the core Raft state machine.
     apply_hook: SharedConsulApplyHook,
+    /// When true, KV/Session/ACL/Indexes live in the shared external database
+    /// and must not be created, applied, or restored by the Raft state machine.
+    db_backed_cfs: bool,
 }
 
 impl ConsulRaftPluginHandler {
-    /// The `new` associated function.
+    /// The `new` associated function (all Consul CFs in RocksDB/Raft).
     pub fn new(table_index: ConsulTableIndex) -> Self {
+        Self::with_db_backed_cfs(table_index, false)
+    }
+
+    /// Build a handler for either the RocksDB-only or hybrid `ExternalDb`
+    /// cluster layout. With `db_backed_cfs = true`, catalog/health/service
+    /// state stays in Raft+RocksDB while KV/Session/ACL/Indexes are DB-owned.
+    pub fn with_db_backed_cfs(table_index: ConsulTableIndex, db_backed_cfs: bool) -> Self {
         Self {
             table_index,
             apply_hook: new_shared_hook(),
+            db_backed_cfs,
         }
     }
 
     /// The `new_arc` associated function.
     pub fn new_arc(table_index: ConsulTableIndex) -> Arc<Self> {
         Arc::new(Self::new(table_index))
+    }
+
+    /// Arc constructor for the hybrid `ExternalDb` cluster layout.
+    pub fn new_arc_with_db_backed_cfs(
+        table_index: ConsulTableIndex,
+        db_backed_cfs: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self::with_db_backed_cfs(table_index, db_backed_cfs))
     }
 
     /// Get a shared handle to the apply hook slot so callers can install
@@ -117,18 +137,16 @@ impl RaftPluginHandler for ConsulRaftPluginHandler {
     fn column_families(&self) -> Vec<String> {
         CONSUL_COLUMN_FAMILIES
             .iter()
+            .filter(|name| !self.db_backed_cfs || !DB_BACKED_COLUMN_FAMILIES.contains(name))
             .map(|name| name.to_string())
             .collect()
     }
 
-    /// Every Consul CF goes into the snapshot, health checks included.
+    /// Every Raft-owned Consul CF goes into the snapshot, health checks included.
     ///
-    /// Leaving a CF out is only safe while the log still holds the entries that
-    /// produced it, and the log is purged precisely once a snapshot exists. A
-    /// follower that falls behind then recovers from the snapshot alone and
-    /// would lose that CF's contents outright, so the default (all owned CFs)
-    /// is also the correct answer here — it is spelled out only to record that
-    /// health checks were considered rather than inherited by accident.
+    /// DB-backed CFs are excluded in `ExternalDb` mode: RocksDB is not their
+    /// source of truth, so restoring them from a Raft snapshot would resurrect
+    /// stale KV/session/ACL/index rows over the shared database.
     fn snapshot_column_families(&self) -> Vec<String> {
         self.column_families()
     }
@@ -141,6 +159,12 @@ impl RaftPluginHandler for ConsulRaftPluginHandler {
                 return RaftResponse::failure(format!("deserialize error: {}", e));
             }
         };
+        if self.db_backed_cfs && request.is_db_backed() {
+            return RaftResponse::failure(format!(
+                "Consul {} state is DB-backed; Raft apply must not write RocksDB",
+                op_type
+            ));
+        }
 
         // Snapshot request metadata the hook needs BEFORE the request is
         // moved into `apply_consul_request`. Variants that don't carry
@@ -1144,6 +1168,53 @@ pub(crate) fn session_delay_info(db: &DB, session_id: &str) -> SessionDelayInfo 
     }
 }
 
+/// [`session_delay_info`] for a [`ConsulStore`]-backed session table.
+///
+/// Used by the leader-side lock-delay guard and standalone session destroy
+/// when `consul_sessions` lives in the external database rather than RocksDB.
+pub(crate) async fn session_delay_info_store(
+    store: &dyn crate::store::ConsulStore,
+    session_id: &str,
+) -> SessionDelayInfo {
+    let Ok(Some(bytes)) = store.get(CF_CONSUL_SESSIONS, session_id.as_bytes()).await else {
+        return SessionDelayInfo::default();
+    };
+    let Ok(stored) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return SessionDelayInfo::default();
+    };
+    let lock_delay_nanos = stored
+        .get("session")
+        .and_then(|session| {
+            session
+                .get("LockDelay")
+                .or_else(|| session.get("lock_delay"))
+        })
+        .and_then(|delay| delay.as_u64())
+        .unwrap_or_default();
+
+    let prefix = format!("kidx:{}:", session_id);
+    let Ok(rows) = store.scan(CF_CONSUL_SESSIONS, prefix.as_bytes()).await else {
+        return SessionDelayInfo {
+            keys: Vec::new(),
+            lock_delay_nanos,
+        };
+    };
+    let keys = rows
+        .into_iter()
+        .filter_map(|(key, _)| {
+            let suffix = key.strip_prefix(prefix.as_bytes())?;
+            String::from_utf8(suffix.to_vec())
+                .ok()
+                .filter(|key| !key.is_empty())
+        })
+        .collect();
+
+    SessionDelayInfo {
+        keys,
+        lock_delay_nanos,
+    }
+}
+
 /// Destroy a session and apply its `Behavior` to every key it holds.
 ///
 /// Upstream `Store::deleteSessionTxn` looks up the session, walks the KV
@@ -1157,20 +1228,66 @@ pub(crate) fn apply_session_destroy(
     session_id: &str,
     log_index: u64,
 ) -> ConsulRaftResponse {
-    let cf_sessions = cf_sessions(db);
-    let cf_kv = cf_kv(db);
-
-    let stored_bytes = match db.get_cf(cf_sessions, session_id.as_bytes()) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return ConsulRaftResponse::success(),
+    let mut reader = crate::store::rocks::RocksReader::new(db);
+    let plan = plan_session_destroy(&mut reader, session_id, log_index);
+    if !plan.response.success || plan.ops.is_empty() {
+        return plan.response;
+    }
+    match crate::store::rocks::apply_ops_to_db(db, plan.ops) {
+        Ok(()) => {
+            debug!("Consul session destroy");
+            ConsulRaftResponse::success()
+        }
         Err(e) => {
-            return ConsulRaftResponse::failure(format!("Session destroy read failed: {}", e));
+            error!("Consul session destroy failed: {}", e);
+            ConsulRaftResponse::failure(format!("session destroy failed: {}", e))
+        }
+    }
+}
+
+/// Result of planning a session-destroy cascade without touching storage.
+#[derive(Debug)]
+pub(crate) struct SessionDestroyPlan {
+    /// Whether the cascade is valid and may be committed.
+    pub response: ConsulRaftResponse,
+    /// Atomic writes to commit when `response.success` is true.
+    pub ops: Vec<crate::store::WriteOp>,
+}
+
+/// Plan a session destroy against a read-only view.
+///
+/// Upstream `Store::deleteSessionTxn` looks up the session, walks the KV
+/// session index, and either clears `Session` (`release`) or deletes the key
+/// (`delete`) in the same state-store transaction as the session removal.
+/// Planning it separately keeps the exact cascade shared between the cluster
+/// Raft FSM (RocksDB) and the standalone SQL backend.
+pub(crate) fn plan_session_destroy<R: crate::store::ConsulRead + ?Sized>(
+    read: &mut R,
+    session_id: &str,
+    log_index: u64,
+) -> SessionDestroyPlan {
+    use crate::store::WriteOp;
+
+    let failure = |message: String| SessionDestroyPlan {
+        response: ConsulRaftResponse::failure(message),
+        ops: Vec::new(),
+    };
+    let success = || SessionDestroyPlan {
+        response: ConsulRaftResponse::success(),
+        ops: Vec::new(),
+    };
+
+    let stored_bytes = match read.read(CF_CONSUL_SESSIONS, session_id.as_bytes()) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return success(),
+        Err(e) => {
+            return failure(format!("Session destroy read failed: {}", e));
         }
     };
     let stored: serde_json::Value = match serde_json::from_slice(&stored_bytes) {
         Ok(value) => value,
         Err(e) => {
-            return ConsulRaftResponse::failure(format!(
+            return failure(format!(
                 "Session destroy failed: corrupt stored session '{}': {}",
                 session_id, e
             ));
@@ -1188,36 +1305,40 @@ pub(crate) fn apply_session_destroy(
         raw_behavior
     };
     if behavior != "release" && behavior != "delete" {
-        return ConsulRaftResponse::failure(format!(
+        return failure(format!(
             "Session destroy failed: unknown behavior '{}'",
             behavior
         ));
     }
 
     let idx_prefix = format!("kidx:{}:", session_id);
+    let idx_rows = match read.scan_prefix(CF_CONSUL_SESSIONS, idx_prefix.as_bytes()) {
+        Ok(rows) => rows,
+        Err(e) => {
+            return failure(format!("Session destroy failed to scan index: {}", e));
+        }
+    };
     let mut indexed_keys = Vec::new();
-    let iter = db.iterator_cf(
-        cf_sessions,
-        rocksdb::IteratorMode::From(idx_prefix.as_bytes(), rocksdb::Direction::Forward),
-    );
-    for item in iter.flatten() {
-        let (idx_key_bytes, _) = item;
+    for (idx_key_bytes, _) in idx_rows {
         let idx_key = String::from_utf8_lossy(&idx_key_bytes).into_owned();
         if !idx_key.starts_with(&idx_prefix) {
-            break;
+            continue;
         }
         let kv_key = idx_key[idx_prefix.len()..].to_string();
         indexed_keys.push((idx_key, kv_key));
     }
 
-    let mut batch = WriteBatch::default();
-    batch.delete_cf(cf_sessions, session_id.as_bytes());
+    let mut ops = Vec::new();
+    ops.push(WriteOp::delete(
+        CF_CONSUL_SESSIONS,
+        session_id.as_bytes().to_vec(),
+    ));
 
     for (idx_key, kv_key) in indexed_keys {
-        let kv_bytes = match db.get_cf(cf_kv, kv_key.as_bytes()) {
+        let kv_bytes = match read.read(CF_CONSUL_KV, kv_key.as_bytes()) {
             Ok(bytes) => bytes,
             Err(e) => {
-                return ConsulRaftResponse::failure(format!(
+                return failure(format!(
                     "Session destroy failed to read '{}': {}",
                     kv_key, e
                 ));
@@ -1228,7 +1349,7 @@ pub(crate) fn apply_session_destroy(
             let mut stored_kv: serde_json::Value = match serde_json::from_slice(&bytes) {
                 Ok(value) => value,
                 Err(e) => {
-                    return ConsulRaftResponse::failure(format!(
+                    return failure(format!(
                         "Session destroy failed: corrupt KV '{}': {}",
                         kv_key, e
                     ));
@@ -1242,13 +1363,13 @@ pub(crate) fn apply_session_destroy(
 
             if holder == session_id {
                 if behavior == "delete" {
-                    batch.delete_cf(cf_kv, kv_key.as_bytes());
+                    ops.push(WriteOp::delete(CF_CONSUL_KV, kv_key.as_bytes().to_vec()));
                 } else {
                     let Some(pair) = stored_kv
                         .get_mut("pair")
                         .and_then(|pair| pair.as_object_mut())
                     else {
-                        return ConsulRaftResponse::failure(format!(
+                        return failure(format!(
                             "Session destroy failed: corrupt KV pair '{}'",
                             kv_key
                         ));
@@ -1257,24 +1378,31 @@ pub(crate) fn apply_session_destroy(
                     let updated = match serde_json::to_string(&stored_kv) {
                         Ok(json) => json,
                         Err(e) => {
-                            return ConsulRaftResponse::failure(format!(
+                            return failure(format!(
                                 "Session destroy failed to encode '{}': {}",
                                 kv_key, e
                             ));
                         }
                     };
-                    let rewritten = rewrite_kv_indexes(db, &kv_key, &updated, log_index);
-                    batch.put_cf(cf_kv, kv_key.as_bytes(), rewritten.as_bytes());
+                    let rewritten = rewrite_kv_indexes_with(read, &kv_key, &updated, log_index);
+                    ops.push(WriteOp::put(
+                        CF_CONSUL_KV,
+                        kv_key.as_bytes().to_vec(),
+                        rewritten.into_bytes(),
+                    ));
                 }
             }
         }
 
         // Drop the index entry even when the KV entry was already gone or
         // re-acquired by another session; it no longer describes this holder.
-        batch.delete_cf(cf_sessions, idx_key.as_bytes());
+        ops.push(WriteOp::delete(CF_CONSUL_SESSIONS, idx_key.into_bytes()));
     }
 
-    write_batch(db, batch, "session destroy")
+    SessionDestroyPlan {
+        response: ConsulRaftResponse::success(),
+        ops,
+    }
 }
 
 fn apply_session_renew(
@@ -1309,6 +1437,17 @@ fn apply_session_cleanup_expired(
 
 /// Rewrite CreateIndex/ModifyIndex on a StoredKV JSON entry.
 fn rewrite_kv_indexes(db: &DB, key: &str, stored_kv_json: &str, log_index: u64) -> String {
+    let mut reader = crate::store::rocks::RocksReader::new(db);
+    rewrite_kv_indexes_with(&mut reader, key, stored_kv_json, log_index)
+}
+
+/// Rewrite CreateIndex/ModifyIndex against an arbitrary read view.
+fn rewrite_kv_indexes_with<R: crate::store::ConsulRead + ?Sized>(
+    read: &mut R,
+    key: &str,
+    stored_kv_json: &str,
+    log_index: u64,
+) -> String {
     let mut val: serde_json::Value = match serde_json::from_str(stored_kv_json) {
         Ok(v) => v,
         Err(_) => return stored_kv_json.to_string(),
@@ -1317,7 +1456,7 @@ fn rewrite_kv_indexes(db: &DB, key: &str, stored_kv_json: &str, log_index: u64) 
     if let Some(pair) = val.get_mut("pair") {
         pair["ModifyIndex"] = serde_json::json!(log_index);
 
-        let existing_create_index = get_existing_create_index(db, key);
+        let existing_create_index = get_existing_create_index(read, key);
         if let Some(ci) = existing_create_index {
             pair["CreateIndex"] = serde_json::json!(ci);
         } else {
@@ -1389,9 +1528,11 @@ fn rewrite_acquire_indexes(
         .map_err(|e| format!("Failed to encode acquired KV for '{}': {}", key, e))
 }
 
-fn get_existing_create_index(db: &DB, key: &str) -> Option<u64> {
-    let cf = cf_kv(db);
-    let bytes = db.get_cf(cf, key.as_bytes()).ok()??;
+fn get_existing_create_index<R: crate::store::ConsulRead + ?Sized>(
+    read: &mut R,
+    key: &str,
+) -> Option<u64> {
+    let bytes = read.read(CF_CONSUL_KV, key.as_bytes()).ok()??;
     let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     val.get("pair")?.get("CreateIndex")?.as_u64()
 }
@@ -2536,5 +2677,47 @@ mod tests {
         });
         assert!(round_trip.success);
         assert_eq!(round_trip.data, Some(payload.clone()));
+    }
+
+    #[test]
+    fn hybrid_db_backed_handler_excludes_db_cfs_from_snapshots() {
+        let handler = ConsulRaftPluginHandler::with_db_backed_cfs(ConsulTableIndex::new(), true);
+        let cfs = handler.column_families();
+        assert_eq!(handler.snapshot_column_families(), cfs);
+        for cf in DB_BACKED_COLUMN_FAMILIES {
+            assert!(
+                !cfs.contains(&cf.to_string()),
+                "DB-backed CF {cf} must not be restored by Raft snapshots"
+            );
+        }
+        assert!(cfs.contains(&CF_CONSUL_CATALOG.to_string()));
+        assert!(cfs.contains(&CF_CONSUL_HEALTH_CHECKS.to_string()));
+
+        let all = ConsulRaftPluginHandler::new(ConsulTableIndex::new()).column_families();
+        assert_eq!(all.len(), CONSUL_COLUMN_FAMILIES.len());
+    }
+
+    #[test]
+    fn hybrid_db_backed_handler_rejects_db_cf_apply_and_keeps_raft_apply() {
+        let (db, _dir) = open_temp_consul_db();
+        let handler = ConsulRaftPluginHandler::with_db_backed_cfs(ConsulTableIndex::new(), true);
+
+        let kv_request = ConsulRaftRequest::KVPut {
+            key: "db-owned/key".to_string(),
+            stored_kv_json: "{}".to_string(),
+            session_index_key: None,
+        };
+        let payload = serde_json::to_vec(&kv_request).unwrap();
+        let resp = handler.apply(&db, "KVPut", &payload, 1);
+        assert!(!resp.success, "DB-backed KVPut must never apply to RocksDB");
+        let cf = db.cf_handle(CF_CONSUL_KV).unwrap();
+        assert!(db.get_cf(cf, b"db-owned/key").unwrap().is_none());
+
+        let catalog_request = ConsulRaftRequest::CatalogDeregister {
+            key: "default/svc/svc-1".to_string(),
+        };
+        let payload = serde_json::to_vec(&catalog_request).unwrap();
+        let resp = handler.apply(&db, "CatalogDeregister", &payload, 2);
+        assert!(resp.success, "catalog/health state stays Raft-replicated");
     }
 }

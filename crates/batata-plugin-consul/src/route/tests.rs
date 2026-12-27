@@ -3954,8 +3954,8 @@ async fn test_http_oidc_callback_applies_binding_rules() {
     let state = "p3a-callback-state";
     clear_oidc_exchange_mock(state);
 
-    let service = AclService::new();
-    let management_secret = bootstrap_secret(&service);
+    let service = AclService::new().await;
+    let management_secret = bootstrap_secret(&service).await;
     let app = create_test_app_with_acl(service).await;
 
     let req = test::TestRequest::put()
@@ -4505,8 +4505,8 @@ async fn test_http_acl_login_applies_role_binding_rule() {
 /// all five binding types surface on the minted token.
 #[actix_web::test]
 async fn test_http_acl_login_applies_all_binding_types_when_enabled() {
-    let service = AclService::new();
-    let management_secret = bootstrap_secret(&service);
+    let service = AclService::new().await;
+    let management_secret = bootstrap_secret(&service).await;
     let app = create_test_app_with_acl(service).await;
 
     let req = test::TestRequest::put()
@@ -4668,9 +4668,10 @@ async fn test_http_acl_login_nonexistent_auth_method() {
     assert_eq!(resp.status(), 404);
 }
 
-fn bootstrap_secret(service: &AclService) -> String {
+async fn bootstrap_secret(service: &AclService) -> String {
     service
         .find_bootstrap_token()
+        .await
         .and_then(|token| token.secret_id)
         .expect("bootstrap token should exist")
 }
@@ -4679,8 +4680,8 @@ fn bootstrap_secret(service: &AclService) -> String {
 /// sees only those keys, and the response carries the upstream filtered header.
 #[actix_web::test]
 async fn test_http_kv_recurse_acl_data_filtering() {
-    let service = AclService::new();
-    let mgmt = bootstrap_secret(&service);
+    let service = AclService::new().await;
+    let mgmt = bootstrap_secret(&service).await;
     let policy = service
         .create_policy(
             "kv-web-read",
@@ -4770,8 +4771,8 @@ async fn read_only_acl_token(service: &AclService) -> AclToken {
 /// ACL control-plane reads require `acl:read`; the bootstrap token has it.
 #[actix_web::test]
 async fn test_http_acl_admin_guard_requires_acl_read() {
-    let service = AclService::new();
-    let management_secret = bootstrap_secret(&service);
+    let service = AclService::new().await;
+    let management_secret = bootstrap_secret(&service).await;
     let app = create_test_app_with_acl(service).await;
 
     let req = test::TestRequest::get()
@@ -4795,8 +4796,8 @@ async fn test_http_acl_admin_guard_requires_acl_read() {
 /// SecretID is hidden from `acl:read`-only callers and shown to `acl:write`.
 #[actix_web::test]
 async fn test_http_acl_token_secret_redaction() {
-    let service = AclService::new();
-    let management_secret = bootstrap_secret(&service);
+    let service = AclService::new().await;
+    let management_secret = bootstrap_secret(&service).await;
     let reader = read_only_acl_token(&service).await;
     let reader_secret = reader.secret_id.clone().expect("reader secret");
     let reader_accessor = reader.accessor_id.clone();
@@ -4836,8 +4837,8 @@ async fn test_http_acl_token_secret_redaction() {
 /// OIDC client secrets are redacted on auth-method reads without `acl:write`.
 #[actix_web::test]
 async fn test_http_acl_auth_method_secret_redaction() {
-    let service = AclService::new();
-    let management_secret = bootstrap_secret(&service);
+    let service = AclService::new().await;
+    let management_secret = bootstrap_secret(&service).await;
     let reader_secret = read_only_acl_token(&service)
         .await
         .secret_id
@@ -4888,11 +4889,12 @@ async fn test_http_acl_auth_method_secret_redaction() {
 /// An expired token is rejected on every ACL authorization path.
 #[actix_web::test]
 async fn test_http_expired_acl_token_is_denied() {
-    let service = AclService::new();
+    let service = AclService::new().await;
     let expired_secret = "expired-acl-token";
     let now = batata_common::datetime::Utc::now();
     let management_policy = service
         .get_policy("global-management")
+        .await
         .expect("bootstrap management policy");
     let expired = AclToken {
         accessor_id: uuid::Uuid::new_v4().to_string(),
@@ -4907,7 +4909,7 @@ async fn test_http_expired_acl_token_is_denied() {
         modify_time: now.to_rfc3339(),
         ..Default::default()
     };
-    service.store().put_token(expired_secret, &expired);
+    service.store().put_token(expired_secret, &expired).await;
     let app = create_test_app_with_acl(service).await;
 
     let req = test::TestRequest::get()
@@ -4921,8 +4923,8 @@ async fn test_http_expired_acl_token_is_denied() {
 /// Login with ACLs enabled verifies the bearer JWT before minting a token.
 #[actix_web::test]
 async fn test_http_acl_login_validates_bearer_when_acl_enabled() {
-    let service = AclService::new();
-    let management_secret = bootstrap_secret(&service);
+    let service = AclService::new().await;
+    let management_secret = bootstrap_secret(&service).await;
     let app = create_test_app_with_acl(service).await;
 
     let req = test::TestRequest::put()

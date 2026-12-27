@@ -1235,12 +1235,14 @@ pub async fn get_service_health(
     }
 
     // Check ACL authorization for service read
-    let authz = acl_service.authorize_request(
-        &req,
-        ResourceType::Service,
-        &service_name,
-        false, // read access only
-    );
+    let authz = acl_service
+        .authorize_request(
+            &req,
+            ResourceType::Service,
+            &service_name,
+            false, // read access only
+        )
+        .await;
     if !authz.allowed {
         crate::api_metrics::incr_endpoint("health_service", "error");
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
@@ -1303,9 +1305,11 @@ pub async fn get_service_health(
 
     // Upstream `filterCheckServiceNodes` drops instances on nodes the token
     // cannot read (node:read), after the service-level gate has passed.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
     let mut results = results;
-    list_filter.retain_vec(&mut results, ResourceType::Node, |r| r.node.node.as_str());
+    list_filter
+        .retain_vec(&mut results, ResourceType::Node, |r| r.node.node.as_str())
+        .await;
 
     let dc = dc_config.resolve_dc(&query.dc);
     let meta = list_filter.finish(ConsulResponseMeta::new(
@@ -1548,12 +1552,14 @@ pub async fn get_service_checks(
     let namespace = crate::namespace::DEFAULT_NAMESPACE; // health checks don't have namespace context yet
 
     // Check ACL authorization for service read
-    let authz = acl_service.authorize_request(
-        &req,
-        ResourceType::Service,
-        &service_name,
-        false, // read access only
-    );
+    let authz = acl_service
+        .authorize_request(
+            &req,
+            ResourceType::Service,
+            &service_name,
+            false, // read access only
+        )
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1590,8 +1596,8 @@ pub async fn get_service_checks(
     }
 
     // ACL filtering (node:read + service:read) before bexpr filtering.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
-    apply_health_check_acl_filter(&mut all_checks, &mut list_filter);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
+    apply_health_check_acl_filter(&mut all_checks, &mut list_filter).await;
 
     // Apply filter expression if provided
     if let Some(ref filter) = query.filter {
@@ -1625,7 +1631,7 @@ pub async fn get_checks_by_state(
 
     // Upstream filters the state-wide check list per entry by node:read AND
     // service:read; a supplied invalid/expired token still fails closed.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
     if list_filter.invalid_token() {
         return HttpResponse::Forbidden()
             .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
@@ -1654,7 +1660,7 @@ pub async fn get_checks_by_state(
     let mut checks = checks;
 
     // ACL filtering before bexpr filtering.
-    apply_health_check_acl_filter(&mut checks, &mut list_filter);
+    apply_health_check_acl_filter(&mut checks, &mut list_filter).await;
 
     // Apply filter expression if provided
     if let Some(ref filter) = query.filter {
@@ -1687,7 +1693,9 @@ pub async fn get_node_checks(
     let node = path.into_inner();
 
     // Check ACL authorization for node read
-    let authz = acl_service.authorize_request(&req, ResourceType::Node, &node, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Node, &node, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1704,8 +1712,8 @@ pub async fn get_node_checks(
         .collect();
 
     // Upstream `filterHealthChecks` also requires service:read per check.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
-    apply_health_check_acl_filter(&mut checks, &mut list_filter);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
+    apply_health_check_acl_filter(&mut checks, &mut list_filter).await;
 
     // Apply filter expression if provided
     if let Some(ref filter) = query.filter {
@@ -1737,12 +1745,14 @@ pub async fn register_check(
 
     // Check ACL authorization for service write (check registration requires service write)
     let service_id = registration.service_id.as_deref().unwrap_or("");
-    let authz = acl_service.authorize_request(
-        &req,
-        ResourceType::Service,
-        service_id,
-        true, // write access required
-    );
+    let authz = acl_service
+        .authorize_request(
+            &req,
+            ResourceType::Service,
+            service_id,
+            true, // write access required
+        )
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1764,12 +1774,14 @@ pub async fn deregister_check(
     let check_id = path.into_inner();
 
     // Check ACL authorization for service write
-    let authz = acl_service.authorize_request(
-        &req,
-        ResourceType::Service,
-        &check_id,
-        true, // write access required
-    );
+    let authz = acl_service
+        .authorize_request(
+            &req,
+            ResourceType::Service,
+            &check_id,
+            true, // write access required
+        )
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1793,7 +1805,9 @@ pub async fn pass_check(
     let output = query.note.clone();
 
     // Check ACL authorization for service write
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &check_id, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &check_id, true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1820,7 +1834,9 @@ pub async fn warn_check(
     let output = query.note.clone();
 
     // Check ACL authorization for service write
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &check_id, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &check_id, true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1847,7 +1863,9 @@ pub async fn fail_check(
     let output = query.note.clone();
 
     // Check ACL authorization for service write
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &check_id, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &check_id, true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1874,7 +1892,9 @@ pub async fn update_check(
     let update = body.into_inner();
 
     // Check ACL authorization for service write
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &check_id, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &check_id, true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1902,7 +1922,7 @@ pub async fn list_agent_checks(
     // Upstream `filterHealthChecks` keeps a check only with node:read AND
     // service:read, and emits the filtered header when rows are removed for a
     // non-anonymous token.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
     if list_filter.invalid_token() {
         return HttpResponse::Forbidden()
             .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
@@ -1918,14 +1938,19 @@ pub async fn list_agent_checks(
 
     // ACL filtering before bexpr filtering.
     if list_filter.active() {
-        let before = checks_map.len();
-        checks_map.retain(|_, c| {
-            list_filter.allows(ResourceType::Node, &c.node)
-                && list_filter.allows(ResourceType::Service, &c.service_name)
-        });
-        if checks_map.len() < before {
-            list_filter.mark_removed();
+        let mut kept = std::collections::HashMap::with_capacity(checks_map.len());
+        for (key, c) in checks_map {
+            let allowed = list_filter.allows(ResourceType::Node, &c.node).await
+                && list_filter
+                    .allows(ResourceType::Service, &c.service_name)
+                    .await;
+            if allowed {
+                kept.insert(key, c);
+            } else {
+                list_filter.mark_removed();
+            }
         }
+        checks_map = kept;
     }
 
     // Apply bexpr filter expression if present (?filter=)
@@ -1968,7 +1993,9 @@ pub async fn get_connect_health(
     let passing_only = query.passing.unwrap_or(false);
     let namespace = dc_config.resolve_ns(&query.ns);
 
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &service_name, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &service_name, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -2059,7 +2086,9 @@ pub async fn get_ingress_health(
     let passing_only = query.passing.unwrap_or(false);
     let namespace = dc_config.resolve_ns(&query.ns);
 
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &service_name, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &service_name, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -2247,17 +2276,21 @@ fn parse_duration(s: &str) -> Option<u64> {
 /// Apply upstream-compatible per-entry ACL filtering to a health-check list:
 /// a check is kept only with `node:read` AND `service:read`. Records whether
 /// any rows were removed so the filtered-results header can be emitted.
-fn apply_health_check_acl_filter(checks: &mut Vec<HealthCheck>, f: &mut ListAclFilter) {
+async fn apply_health_check_acl_filter(checks: &mut Vec<HealthCheck>, f: &mut ListAclFilter<'_>) {
     if !f.active() {
         return;
     }
-    let before = checks.len();
-    checks.retain(|c| {
-        f.allows(ResourceType::Node, &c.node) && f.allows(ResourceType::Service, &c.service_name)
-    });
-    if checks.len() < before {
-        f.mark_removed();
+    let mut kept = Vec::with_capacity(checks.len());
+    for c in checks.drain(..) {
+        let allowed = f.allows(ResourceType::Node, &c.node).await
+            && f.allows(ResourceType::Service, &c.service_name).await;
+        if allowed {
+            kept.push(c);
+        } else {
+            f.mark_removed();
+        }
     }
+    *checks = kept;
 }
 
 fn apply_health_check_filter(

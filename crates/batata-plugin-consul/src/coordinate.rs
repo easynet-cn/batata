@@ -682,7 +682,9 @@ pub async fn get_coordinate_nodes(
     query: web::Query<CoordinateQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Node, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Node, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -701,7 +703,9 @@ pub async fn get_coordinate_node(
     _query: web::Query<CoordinateQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Node, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Node, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -725,7 +729,9 @@ pub async fn update_coordinate(
     coord_service: web::Data<ConsulCoordinateService>,
     body: web::Json<CoordinateUpdateRequest>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Node, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Node, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -772,7 +778,9 @@ pub async fn get_coordinate_nodes_persistent(
     query: web::Query<CoordinateQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Node, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Node, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -791,7 +799,9 @@ pub async fn get_coordinate_node_persistent(
     _query: web::Query<CoordinateQueryParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Node, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Node, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -815,7 +825,9 @@ pub async fn update_coordinate_persistent(
     coord_service: web::Data<ConsulCoordinateServicePersistent>,
     body: web::Json<CoordinateUpdateRequest>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Node, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Node, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }

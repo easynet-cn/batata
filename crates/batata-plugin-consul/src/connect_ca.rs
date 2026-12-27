@@ -1897,7 +1897,9 @@ pub async fn get_ca_roots(
     index_provider: web::Data<ConsulIndexProvider>,
     query: web::Query<CARootQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1943,7 +1945,9 @@ pub async fn get_ca_configuration(
     ca_service: web::Data<ConsulConnectCAService>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1960,7 +1964,9 @@ pub async fn set_ca_configuration(
     index_provider: web::Data<ConsulIndexProvider>,
     body: web::Json<CAConfig>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1986,7 +1992,9 @@ pub async fn get_leaf_cert(
 ) -> HttpResponse {
     let service = path.into_inner();
     // Leaf certificates contain private key material, so require service:write.
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &service, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &service, true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2025,7 +2033,9 @@ pub async fn get_service_identity(
     let namespace = dc_config.resolve_ns(&query.ns);
 
     // ACL: service identity contains private key material — require service:read.
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &service_id, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &service_id, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2059,7 +2069,9 @@ pub async fn list_intentions(
     index_provider: web::Data<ConsulIndexProvider>,
     _query: web::Query<IntentionQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2076,7 +2088,9 @@ pub async fn create_intention(
     index_provider: web::Data<ConsulIndexProvider>,
     body: web::Json<IntentionRequest>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2099,7 +2113,9 @@ pub async fn get_intention(
     index_provider: web::Data<ConsulIndexProvider>,
     path: web::Path<String>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2124,7 +2140,9 @@ pub async fn update_intention(
     path: web::Path<String>,
     body: web::Json<IntentionRequest>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2152,7 +2170,9 @@ pub async fn delete_intention(
     index_provider: web::Data<ConsulIndexProvider>,
     path: web::Path<String>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2174,7 +2194,9 @@ pub async fn check_intention(
     index_provider: web::Data<ConsulIndexProvider>,
     query: web::Query<IntentionQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2209,7 +2231,9 @@ pub async fn match_intentions(
     index_provider: web::Data<ConsulIndexProvider>,
     query: web::Query<IntentionMatchQuery>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2229,7 +2253,9 @@ pub async fn connect_authorize(
     index_provider: web::Data<ConsulIndexProvider>,
     body: web::Json<AgentAuthorizeRequest>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2249,7 +2275,9 @@ pub async fn get_intention_exact(
     index_provider: web::Data<ConsulIndexProvider>,
     query: web::Query<IntentionExactQuery>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2274,7 +2302,9 @@ pub async fn upsert_intention_exact(
     index_provider: web::Data<ConsulIndexProvider>,
     body: web::Json<IntentionRequest>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2292,7 +2322,9 @@ pub async fn delete_intention_exact(
     index_provider: web::Data<ConsulIndexProvider>,
     query: web::Query<IntentionExactQuery>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2319,7 +2351,9 @@ pub async fn get_ca_roots_persistent(
     index_provider: web::Data<ConsulIndexProvider>,
     query: web::Query<CARootQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2364,7 +2398,9 @@ pub async fn get_ca_configuration_persistent(
     ca_service: web::Data<ConsulConnectCAService>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2381,7 +2417,9 @@ pub async fn set_ca_configuration_persistent(
     index_provider: web::Data<ConsulIndexProvider>,
     body: web::Json<CAConfig>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Operator, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Operator, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2407,7 +2445,9 @@ pub async fn get_leaf_cert_persistent(
 ) -> HttpResponse {
     let service = path.into_inner();
     // Leaf certificates contain private key material, so require service:write.
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &service, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &service, true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2435,7 +2475,9 @@ pub async fn list_intentions_persistent(
     index_provider: web::Data<ConsulIndexProvider>,
     _query: web::Query<IntentionQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2452,7 +2494,9 @@ pub async fn create_intention_persistent(
     index_provider: web::Data<ConsulIndexProvider>,
     body: web::Json<IntentionRequest>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2475,7 +2519,9 @@ pub async fn get_intention_persistent(
     index_provider: web::Data<ConsulIndexProvider>,
     path: web::Path<String>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2500,7 +2546,9 @@ pub async fn update_intention_persistent(
     path: web::Path<String>,
     body: web::Json<IntentionRequest>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2528,7 +2576,9 @@ pub async fn delete_intention_persistent(
     index_provider: web::Data<ConsulIndexProvider>,
     path: web::Path<String>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2550,7 +2600,9 @@ pub async fn check_intention_persistent(
     index_provider: web::Data<ConsulIndexProvider>,
     query: web::Query<IntentionQueryParams>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2574,7 +2626,9 @@ pub async fn match_intentions_persistent(
     index_provider: web::Data<ConsulIndexProvider>,
     query: web::Query<IntentionMatchQuery>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2594,7 +2648,9 @@ pub async fn connect_authorize_persistent(
     index_provider: web::Data<ConsulIndexProvider>,
     body: web::Json<AgentAuthorizeRequest>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2614,7 +2670,9 @@ pub async fn get_intention_exact_persistent(
     index_provider: web::Data<ConsulIndexProvider>,
     query: web::Query<IntentionExactQuery>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2639,7 +2697,9 @@ pub async fn upsert_intention_exact_persistent(
     index_provider: web::Data<ConsulIndexProvider>,
     body: web::Json<IntentionRequest>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -2657,7 +2717,9 @@ pub async fn delete_intention_exact_persistent(
     index_provider: web::Data<ConsulIndexProvider>,
     query: web::Query<IntentionExactQuery>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }

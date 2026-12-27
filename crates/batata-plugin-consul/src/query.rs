@@ -343,7 +343,9 @@ pub async fn create_query(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Check ACL authorization for query write
-    let authz = acl_service.authorize_request(&req, ResourceType::Query, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Query, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -365,21 +367,28 @@ pub async fn list_queries(
     // Upstream `filterPreparedQueries`: management tokens see everything;
     // otherwise named queries are kept only with query:read and unnamed ones
     // are dropped, and captured tokens are redacted.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
     if list_filter.invalid_token() {
         return HttpResponse::Forbidden()
             .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
     }
-    let management = list_filter.allows_at(ResourceType::Acl, "", AccessLevel::Write);
+    let management = list_filter
+        .allows_at(ResourceType::Acl, "", AccessLevel::Write)
+        .await;
     let mut queries = query_service.list_queries();
     if !management {
-        let before = queries.len();
-        queries.retain(|q| !q.name.is_empty() && list_filter.allows(ResourceType::Query, &q.name));
-        if queries.len() < before {
-            // Mark as removed via a synthetic retain on a non-empty probe;
-            // retain_vec is not shape-compatible here, so track directly.
-            list_filter.mark_removed();
+        let mut kept = Vec::with_capacity(queries.len());
+        for q in queries {
+            let allowed =
+                !q.name.is_empty() && list_filter.allows(ResourceType::Query, &q.name).await;
+            if allowed {
+                kept.push(q);
+            } else {
+                // retain_vec is not shape-compatible here, so track directly.
+                list_filter.mark_removed();
+            }
         }
+        queries = kept;
         for q in &mut queries {
             if q.token.is_some() {
                 q.token = None;
@@ -405,7 +414,9 @@ pub async fn get_query(
     let id = path.into_inner();
 
     // Check ACL authorization for query read
-    let authz = acl_service.authorize_request(&req, ResourceType::Query, &id, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Query, &id, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -432,7 +443,9 @@ pub async fn update_query(
     let id = path.into_inner();
 
     // Check ACL authorization for query write
-    let authz = acl_service.authorize_request(&req, ResourceType::Query, &id, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Query, &id, true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -458,7 +471,9 @@ pub async fn delete_query(
     let id = path.into_inner();
 
     // Check ACL authorization for query write
-    let authz = acl_service.authorize_request(&req, ResourceType::Query, &id, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Query, &id, true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -489,7 +504,9 @@ pub async fn execute_query(
     let dc = dc_config.resolve_dc(&query_params.dc);
 
     // Check ACL authorization for query read
-    let authz = acl_service.authorize_request(&req, ResourceType::Query, &id, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Query, &id, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -705,7 +722,9 @@ pub async fn explain_query(
     let id = path.into_inner();
 
     // Check ACL authorization for query read
-    let authz = acl_service.authorize_request(&req, ResourceType::Query, &id, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Query, &id, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }

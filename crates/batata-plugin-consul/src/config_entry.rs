@@ -897,7 +897,9 @@ pub async fn list_config_entries(
     _query: web::Query<ConfigEntryListParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -924,7 +926,9 @@ pub async fn get_config_entry(
     _query: web::Query<ConfigEntryListParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -949,7 +953,9 @@ pub async fn apply_config_entry(
     index_provider: web::Data<ConsulIndexProvider>,
     body: web::Bytes,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
@@ -1013,7 +1019,9 @@ pub async fn delete_config_entry(
     query: web::Query<ConfigEntryDeleteParams>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }

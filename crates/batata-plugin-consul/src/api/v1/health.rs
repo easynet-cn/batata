@@ -184,12 +184,14 @@ async fn health_stream_service(
     let service_name = path.into_inner();
 
     // ACL check: service read access
-    let authz = acl_service.authorize_request(
-        &req,
-        crate::acl::ResourceType::Service,
-        &service_name,
-        false,
-    );
+    let authz = acl_service
+        .authorize_request(
+            &req,
+            crate::acl::ResourceType::Service,
+            &service_name,
+            false,
+        )
+        .await;
     if !authz.allowed {
         crate::api_metrics::incr_endpoint("health_stream_service", "error");
         return HttpResponse::Forbidden().json(serde_json::json!({
@@ -235,7 +237,9 @@ async fn health_stream_all(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // ACL check: service list access (empty name = wildcard read)
-    let authz = acl_service.authorize_request(&req, crate::acl::ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, crate::acl::ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         crate::api_metrics::incr_endpoint("health_stream_all", "error");
         return HttpResponse::Forbidden().json(serde_json::json!({

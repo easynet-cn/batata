@@ -1701,7 +1701,7 @@ pub async fn list_services(
     // Upstream filters the service list per entry (`filterServices`): a token
     // with read on a subset of services sees only that subset. A supplied but
     // invalid/expired token still fails closed.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
     if list_filter.invalid_token() {
         crate::api_metrics::incr_endpoint("catalog_list_services", "error");
         return HttpResponse::Forbidden()
@@ -1719,7 +1719,9 @@ pub async fn list_services(
     // scope; no per-handler ReadIndex barrier is needed here.
 
     let mut services = catalog.get_services(&namespace);
-    list_filter.retain_map(&mut services, ResourceType::Service);
+    list_filter
+        .retain_map(&mut services, ResourceType::Service)
+        .await;
     let meta = list_filter.finish(ConsulResponseMeta::new(
         index_provider.current_index(ConsulTable::Catalog),
     ));
@@ -1755,7 +1757,9 @@ pub async fn get_service(
     }
 
     // Check ACL authorization for service read
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &service_name, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &service_name, false)
+        .await;
     if !authz.allowed {
         crate::api_metrics::incr_endpoint("catalog_get_service", "error");
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
@@ -1796,8 +1800,10 @@ pub async fn get_service(
 
     // Upstream `filterServiceNodes` drops instances on nodes the token cannot
     // read (`node:read`) after the service-level gate has passed.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
-    list_filter.retain_vec(&mut services, ResourceType::Node, |svc| svc.node.as_str());
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
+    list_filter
+        .retain_vec(&mut services, ResourceType::Node, |svc| svc.node.as_str())
+        .await;
 
     // Override datacenter with resolved DC from query params
     for svc in &mut services {
@@ -1887,7 +1893,7 @@ pub async fn list_nodes(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Upstream filters the node list per entry (`filterNodes`) by node:read.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
     if list_filter.invalid_token() {
         return HttpResponse::Forbidden()
             .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
@@ -1914,7 +1920,9 @@ pub async fn list_nodes(
         });
     }
 
-    list_filter.retain_vec(&mut nodes, ResourceType::Node, |n| n.node.as_str());
+    list_filter
+        .retain_vec(&mut nodes, ResourceType::Node, |n| n.node.as_str())
+        .await;
     let meta = list_filter.finish(ConsulResponseMeta::new(
         index_provider.current_index(ConsulTable::Catalog),
     ));
@@ -1938,7 +1946,9 @@ pub async fn get_node(
     let namespace = dc_config.resolve_ns(&query.ns);
 
     // Check ACL authorization for node read
-    let authz = acl_service.authorize_request(&req, ResourceType::Node, &node_name, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Node, &node_name, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1947,14 +1957,16 @@ pub async fn get_node(
     maybe_block(&index_provider, query.index, query.wait.as_deref()).await;
 
     // Upstream `filterNodeServices` drops services the token cannot read.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
     let mut node_services = catalog.get_node(&namespace, &node_name);
     let mut removed = false;
     if let Some(ref mut ns) = node_services {
         let before = ns.services.len();
-        list_filter.retain_map_by(&mut ns.services, ResourceType::Service, |_, svc| {
-            svc.service.clone()
-        });
+        list_filter
+            .retain_map_by(&mut ns.services, ResourceType::Service, |_, svc| {
+                svc.service.clone()
+            })
+            .await;
         removed = ns.services.len() < before;
     }
     if removed {
@@ -1995,7 +2007,9 @@ pub async fn register(
         .as_ref()
         .map(|s| s.service.as_str())
         .unwrap_or("");
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, service_name, true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, service_name, true)
+        .await;
     if !authz.allowed {
         crate::api_metrics::incr_endpoint("catalog_register", "error");
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
@@ -2066,7 +2080,9 @@ pub async fn deregister(
     } else {
         ResourceType::Node
     };
-    let authz = acl_service.authorize_request(&req, resource_type, resource, true);
+    let authz = acl_service
+        .authorize_request(&req, resource_type, resource, true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -2163,7 +2179,9 @@ pub async fn ui_services(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Check ACL authorization for service read
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -2190,7 +2208,9 @@ pub async fn get_connect_service(
     let namespace = dc_config.resolve_ns(&query.ns);
     let dc = dc_config.resolve_dc(&query.dc);
 
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &service_name, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &service_name, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -2224,7 +2244,9 @@ pub async fn get_node_services(
     let namespace = dc_config.resolve_ns(&query.ns);
     let dc = dc_config.resolve_dc(&query.dc);
 
-    let authz = acl_service.authorize_request(&req, ResourceType::Node, &node_name, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Node, &node_name, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -2265,7 +2287,9 @@ pub async fn get_gateway_services(
 ) -> HttpResponse {
     let gateway_name = path.into_inner();
 
-    let authz = acl_service.authorize_request(&req, ResourceType::Service, &gateway_name, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Service, &gateway_name, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }

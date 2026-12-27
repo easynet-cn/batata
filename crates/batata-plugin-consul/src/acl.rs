@@ -6,7 +6,6 @@ use batata_common::datetime::DateTimeExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::Mutex;
 use std::sync::RwLock;
 
 use actix_web::{HttpRequest, HttpResponse, web};
@@ -518,7 +517,7 @@ impl<'a> ListAclFilter<'a> {
     /// token is supplied the anonymous token is used, mirroring upstream's
     /// `ResolveToken("")`. An explicitly supplied but unknown/expired token is
     /// flagged invalid so callers can fail closed with 403.
-    pub fn new(acl: &'a AclService, req: &HttpRequest) -> Self {
+    pub async fn new(acl: &'a AclService, req: &HttpRequest) -> Self {
         if !acl.is_enabled() {
             return Self {
                 acl,
@@ -532,8 +531,8 @@ impl<'a> ListAclFilter<'a> {
         let supplied = AclService::extract_token(req)
             .or_else(|| acl.agent_token("default").filter(|t| !t.is_empty()));
         let token = match &supplied {
-            Some(secret) => acl.get_token(secret),
-            None => acl.get_token(ANONYMOUS_SECRET),
+            Some(secret) => acl.get_token(secret).await,
+            None => acl.get_token(ANONYMOUS_SECRET).await,
         };
         let invalid = supplied.is_some() && token.is_none();
         let anonymous = token
@@ -565,14 +564,14 @@ impl<'a> ListAclFilter<'a> {
     }
 
     /// Check `Read` access for a single result element.
-    pub fn allows(&self, resource: ResourceType, name: &str) -> bool {
-        self.allows_at(resource, name, AccessLevel::Read)
+    pub async fn allows(&self, resource: ResourceType, name: &str) -> bool {
+        self.allows_at(resource, name, AccessLevel::Read).await
     }
 
     /// Check an explicit access level for a single result element. Used by
     /// endpoints whose filter semantics differ from plain read (e.g. upstream
     /// prepared-query filtering checks `acl:write` for management tokens).
-    pub fn allows_at(&self, resource: ResourceType, name: &str, access: AccessLevel) -> bool {
+    pub async fn allows_at(&self, resource: ResourceType, name: &str, access: AccessLevel) -> bool {
         if !self.enabled {
             return true;
         }
@@ -580,6 +579,7 @@ impl<'a> ListAclFilter<'a> {
             Some(token) => {
                 self.acl
                     .authorize_with_level(token, resource, name, access)
+                    .await
                     .allowed
             }
             None => false,
@@ -588,18 +588,22 @@ impl<'a> ListAclFilter<'a> {
 
     /// Retain vector elements the token may read, tracking whether any were
     /// dropped so the response header can be set.
-    pub fn retain_vec<T, F>(&mut self, items: &mut Vec<T>, resource: ResourceType, name: F)
+    pub async fn retain_vec<T, F>(&mut self, items: &mut Vec<T>, resource: ResourceType, name: F)
     where
         F: Fn(&T) -> &str,
     {
         if !self.enabled {
             return;
         }
-        let before = items.len();
-        items.retain(|item| self.allows(resource.clone(), name(item)));
-        if items.len() < before {
-            self.removed = true;
+        let mut kept = Vec::with_capacity(items.len());
+        for item in items.drain(..) {
+            if self.allows(resource.clone(), name(&item)).await {
+                kept.push(item);
+            } else {
+                self.removed = true;
+            }
         }
+        *items = kept;
     }
 
     /// Record that at least one element was removed by a caller-driven filter
@@ -609,14 +613,15 @@ impl<'a> ListAclFilter<'a> {
     }
 
     /// Retain hash-map entries the token may read (map key = resource name).
-    pub fn retain_map<V>(&mut self, items: &mut HashMap<String, V>, resource: ResourceType) {
-        self.retain_map_by(items, resource, |name, _| name.to_string());
+    pub async fn retain_map<V>(&mut self, items: &mut HashMap<String, V>, resource: ResourceType) {
+        self.retain_map_by(items, resource, |name, _| name.to_string())
+            .await;
     }
 
     /// Retain hash-map entries by a resource name derived from key/value.
     /// Used when the map key is not the ACL resource name (e.g. agent services
     /// are keyed by service ID but authorized by service name).
-    pub fn retain_map_by<V, F>(
+    pub async fn retain_map_by<V, F>(
         &mut self,
         items: &mut HashMap<String, V>,
         resource: ResourceType,
@@ -627,11 +632,15 @@ impl<'a> ListAclFilter<'a> {
         if !self.enabled {
             return;
         }
-        let before = items.len();
-        items.retain(|k, v| self.allows(resource.clone(), &name(k, v)));
-        if items.len() < before {
-            self.removed = true;
+        let mut kept = HashMap::with_capacity(items.len());
+        for (k, v) in items.drain() {
+            if self.allows(resource.clone(), &name(&k, &v)).await {
+                kept.insert(k, v);
+            } else {
+                self.removed = true;
+            }
         }
+        *items = kept;
     }
 
     /// Apply upstream filtered-results header semantics to response metadata.
@@ -665,34 +674,38 @@ pub struct AclService {
     /// helpers) share the same values as the authorization path.
     agent_tokens: Arc<RwLock<HashMap<String, String>>>,
     /// Serializes first-bootstrap creation across request handlers.
-    bootstrap_lock: Arc<Mutex<()>>,
+    bootstrap_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Default for AclService {
     fn default() -> Self {
-        Self::new()
+        Self::empty_memory()
     }
 }
 
 impl AclService {
-    /// The `new` associated function.
-    pub fn new() -> Self {
-        let store = AclStore::memory();
-        let svc = Self {
+    /// Build an enabled memory-backed service without bootstrapping.
+    fn empty_memory() -> Self {
+        Self {
             enabled: true,
             default_policy: RulePolicy::Deny,
-            store,
+            store: AclStore::memory(),
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
-            bootstrap_lock: Arc::new(Mutex::new(())),
-        };
-        svc.init_bootstrap(None);
+            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// The `new` associated function.
+    pub async fn new() -> Self {
+        let svc = Self::empty_memory();
+        svc.init_bootstrap(None).await;
         svc
     }
 
     /// Create an enabled ACL service with a pre-configured initial management token.
     /// Similar to Consul's `acl.tokens.initial_management` config.
-    pub fn with_initial_management_token(token: String) -> Self {
+    pub async fn with_initial_management_token(token: String) -> Self {
         let store = AclStore::memory();
         let svc = Self {
             enabled: true,
@@ -700,9 +713,9 @@ impl AclService {
             store,
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
-            bootstrap_lock: Arc::new(Mutex::new(())),
+            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
-        svc.init_bootstrap(Some(token));
+        svc.init_bootstrap(Some(token)).await;
         svc
     }
 
@@ -714,7 +727,7 @@ impl AclService {
             store: AclStore::memory(),
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
-            bootstrap_lock: Arc::new(Mutex::new(())),
+            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -728,7 +741,7 @@ impl AclService {
     ///
     /// Upstream only creates the management token on the first
     /// `PUT /v1/acl/bootstrap` unless `initial_management` is configured.
-    pub fn unbootstrapped() -> Self {
+    pub async fn unbootstrapped() -> Self {
         let store = AclStore::memory();
         let svc = Self {
             enabled: true,
@@ -736,25 +749,39 @@ impl AclService {
             store,
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
-            bootstrap_lock: Arc::new(Mutex::new(())),
+            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
-        svc.ensure_anonymous_token();
+        svc.ensure_anonymous_token().await;
         svc
     }
 
     /// Create an enabled ACL service with RocksDB as single source of truth.
     ///
     /// If the bootstrap token is not already in RocksDB, it is created and persisted.
-    pub fn with_rocks(db: Arc<DB>) -> Self {
-        Self::with_rocks_and_token(db, None)
+    pub async fn with_rocks(db: Arc<DB>) -> Self {
+        Self::with_rocks_and_token(db, None).await
     }
 
     /// The `with_rocks_and_token` associated function.
-    pub fn with_rocks_and_token(db: Arc<DB>, initial_management_token: Option<String>) -> Self {
-        let store = AclStore::persistent(db);
+    pub async fn with_rocks_and_token(
+        db: Arc<DB>,
+        initial_management_token: Option<String>,
+    ) -> Self {
+        Self::from_store(AclStore::persistent(db), initial_management_token).await
+    }
 
-        // Check if bootstrap token already exists in RocksDB
-        let loaded_bootstrap = store.has_token_by_accessor(BOOTSTRAP_ACCESSOR_ID);
+    /// Create an enabled ACL service backed by an external [`ConsulStore`]
+    /// (`ExternalDb` standalone mode).
+    pub async fn with_store_and_token(
+        store: Arc<dyn crate::store::ConsulStore>,
+        initial_management_token: Option<String>,
+    ) -> Self {
+        Self::from_store(AclStore::persistent_store(store), initial_management_token).await
+    }
+
+    async fn from_store(store: AclStore, initial_management_token: Option<String>) -> Self {
+        // Check if bootstrap token already exists in persistent storage
+        let loaded_bootstrap = store.has_token_by_accessor(BOOTSTRAP_ACCESSOR_ID).await;
 
         let svc = Self {
             enabled: true,
@@ -762,17 +789,17 @@ impl AclService {
             store,
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
-            bootstrap_lock: Arc::new(Mutex::new(())),
+            bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
 
-        svc.ensure_anonymous_token();
+        svc.ensure_anonymous_token().await;
         // Only create the management token eagerly when an operator supplied
         // `initial_management`; otherwise the first bootstrap request mints it.
         if !loaded_bootstrap && let Some(token) = initial_management_token {
-            svc.init_bootstrap(Some(token));
+            svc.init_bootstrap(Some(token)).await;
         }
 
-        let counts = svc.store_counts();
+        let counts = svc.store_counts().await;
         info!(
             "ACL store initialized (RocksDB): {} tokens, {} policies, {} roles, {} auth methods, {} binding rules",
             counts.0, counts.1, counts.2, counts.3, counts.4
@@ -782,31 +809,31 @@ impl AclService {
     }
 
     /// Create an enabled ACL service with Raft-replicated storage (cluster mode).
-    pub fn with_raft(db: Arc<DB>, raft_node: Arc<ConsulRaftWriter>) -> Self {
-        let mut svc = Self::with_rocks(db);
+    pub async fn with_raft(db: Arc<DB>, raft_node: Arc<ConsulRaftWriter>) -> Self {
+        let mut svc = Self::with_rocks(db).await;
         svc.raft_node = Some(raft_node);
         svc
     }
 
     /// The `with_raft_and_token` associated function.
-    pub fn with_raft_and_token(
+    pub async fn with_raft_and_token(
         db: Arc<DB>,
         raft_node: Arc<ConsulRaftWriter>,
         initial_management_token: Option<String>,
     ) -> Self {
-        let mut svc = Self::with_rocks_and_token(db, initial_management_token);
+        let mut svc = Self::with_rocks_and_token(db, initial_management_token).await;
         svc.raft_node = Some(raft_node);
         svc
     }
 
     /// Count entities in the store (for logging at startup).
-    fn store_counts(&self) -> (usize, usize, usize, usize, usize) {
+    async fn store_counts(&self) -> (usize, usize, usize, usize, usize) {
         (
-            self.store.list_tokens().len(),
-            self.store.list_policies().len(),
-            self.store.list_roles().len(),
-            self.store.list_auth_methods().len(),
-            self.store.list_binding_rules().len(),
+            self.store.list_tokens().await.len(),
+            self.store.list_policies().await.len(),
+            self.store.list_roles().await.len(),
+            self.store.list_auth_methods().await.len(),
+            self.store.list_binding_rules().await.len(),
         )
     }
 
@@ -843,8 +870,12 @@ impl AclService {
 
     /// Ensure Consul's anonymous token exists. It carries no policies, so
     /// unauthenticated requests still fall through to `default_policy`.
-    pub fn ensure_anonymous_token(&self) {
-        if self.store.has_token_by_accessor(ANONYMOUS_ACCESSOR_ID) {
+    pub async fn ensure_anonymous_token(&self) {
+        if self
+            .store
+            .has_token_by_accessor(ANONYMOUS_ACCESSOR_ID)
+            .await
+        {
             return;
         }
         let now = batata_common::datetime::Utc::now().to_rfc3339();
@@ -863,28 +894,25 @@ impl AclService {
             create_time: now.clone(),
             modify_time: now,
         };
-        self.store.put_token(ANONYMOUS_SECRET, &token);
+        self.store.put_token(ANONYMOUS_SECRET, &token).await;
     }
 
     /// Create the initial management token, or return the persisted one.
     /// Serialized so concurrent bootstrap requests cannot mint two tokens.
     pub async fn ensure_bootstrap(&self) -> Option<AclToken> {
-        if let Some(token) = self.find_bootstrap_token() {
+        if let Some(token) = self.find_bootstrap_token().await {
             return Some(token);
         }
         if !self.enabled {
             return None;
         }
         let created = {
-            let _guard = self
-                .bootstrap_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(token) = self.find_bootstrap_token() {
+            let _guard = self.bootstrap_lock.lock().await;
+            if let Some(token) = self.find_bootstrap_token().await {
                 return Some(token);
             }
-            self.init_bootstrap(None);
-            self.find_bootstrap_token()
+            self.init_bootstrap(None).await;
+            self.find_bootstrap_token().await
         };
         if let Some(token) = &created {
             self.replicate_bootstrap(token).await;
@@ -898,7 +926,7 @@ impl AclService {
         let Some(raft) = &self.raft_node else {
             return;
         };
-        if let Some(policy) = self.get_policy("global-management") {
+        if let Some(policy) = self.get_policy("global-management").await {
             let policy_json = serde_json::to_string(&policy).unwrap_or_default();
             if let Err(e) = raft
                 .write(ConsulRaftRequest::ACLPolicySet {
@@ -922,8 +950,8 @@ impl AclService {
         }
     }
 
-    fn init_bootstrap(&self, initial_management_token: Option<String>) {
-        self.ensure_anonymous_token();
+    async fn init_bootstrap(&self, initial_management_token: Option<String>) {
+        self.ensure_anonymous_token().await;
         // Create global-management policy
         let mgmt_policy = AclPolicy {
             id: "00000000-0000-0000-0000-000000000001".to_string(),
@@ -950,7 +978,7 @@ peering = "write"
             create_time: batata_common::datetime::Utc::now().to_rfc3339(),
             modify_time: batata_common::datetime::Utc::now().to_rfc3339(),
         };
-        self.store.put_policy(&mgmt_policy);
+        self.store.put_policy(&mgmt_policy).await;
 
         // Use configured initial management token or generate a random UUID
         let bootstrap_secret =
@@ -979,17 +1007,23 @@ peering = "write"
             create_time: batata_common::datetime::Utc::now().to_rfc3339(),
             modify_time: batata_common::datetime::Utc::now().to_rfc3339(),
         };
-        self.store.put_token(&bootstrap_secret, &bootstrap_token);
+        self.store
+            .put_token(&bootstrap_secret, &bootstrap_token)
+            .await;
     }
 
     /// Find the bootstrap token by its well-known accessor ID (O(1) via index).
-    pub fn find_bootstrap_token(&self) -> Option<AclToken> {
-        self.store.get_token_by_accessor(BOOTSTRAP_ACCESSOR_ID)
+    pub async fn find_bootstrap_token(&self) -> Option<AclToken> {
+        self.store
+            .get_token_by_accessor(BOOTSTRAP_ACCESSOR_ID)
+            .await
     }
 
     /// Check if the bootstrap token has already been created (O(1) via index).
-    pub fn is_bootstrapped(&self) -> bool {
-        self.store.has_token_by_accessor(BOOTSTRAP_ACCESSOR_ID)
+    pub async fn is_bootstrapped(&self) -> bool {
+        self.store
+            .has_token_by_accessor(BOOTSTRAP_ACCESSOR_ID)
+            .await
     }
 
     /// Check if ACL is enabled
@@ -1038,14 +1072,14 @@ peering = "write"
 
     /// Validate and get token. Expired tokens are treated as absent so every
     /// authorization path fails closed (upstream `acl_endpoint.go:494,726`).
-    pub fn get_token(&self, secret_id: &str) -> Option<AclToken> {
+    pub async fn get_token(&self, secret_id: &str) -> Option<AclToken> {
         // Check hot-path cache first
         if let Some(token) = TOKEN_CACHE.get(secret_id) {
             return (!Self::is_token_expired(&token)).then_some(token);
         }
 
         // Read from store (Memory DashMap or RocksDB)
-        let token = self.store.get_token(secret_id)?;
+        let token = self.store.get_token(secret_id).await?;
         if Self::is_token_expired(&token) {
             return None;
         }
@@ -1094,25 +1128,25 @@ peering = "write"
         let accessor_id = uuid::Uuid::new_v4().to_string();
         let secret_id = uuid::Uuid::new_v4().to_string();
 
-        let policy_links: Vec<PolicyLink> = policies
-            .iter()
-            .filter_map(|p| {
-                self.store.get_policy(p).map(|policy| PolicyLink {
+        let mut policy_links = Vec::new();
+        for p in &policies {
+            if let Some(policy) = self.store.get_policy(p).await {
+                policy_links.push(PolicyLink {
                     id: policy.id.clone(),
                     name: policy.name.clone(),
-                })
-            })
-            .collect();
+                });
+            }
+        }
 
-        let role_links: Vec<RoleLink> = roles
-            .iter()
-            .filter_map(|r| {
-                self.store.get_role(r).map(|role| RoleLink {
+        let mut role_links = Vec::new();
+        for r in &roles {
+            if let Some(role) = self.store.get_role(r).await {
+                role_links.push(RoleLink {
                     id: role.id.clone(),
                     name: role.name.clone(),
-                })
-            })
-            .collect();
+                });
+            }
+        }
 
         // Parse expiration TTL (Go duration format: "1h", "30m", "24h", etc.)
         let (expiration_time, expiration_ttl_nanos) =
@@ -1147,7 +1181,7 @@ peering = "write"
             modify_time: now_str,
         };
 
-        self.store.put_token(&secret_id, &token);
+        self.store.put_token(&secret_id, &token).await;
         if let Some(ref raft) = self.raft_node {
             let token_json = serde_json::to_string(&token).unwrap_or_default();
             match raft
@@ -1173,7 +1207,8 @@ peering = "write"
     pub async fn delete_token(&self, accessor_id: &str) -> bool {
         let removed = self
             .store
-            .retain_tokens(|_, token| token.accessor_id != accessor_id);
+            .retain_tokens(|_, token| token.accessor_id != accessor_id)
+            .await;
         if removed.is_empty() {
             return false;
         }
@@ -1205,8 +1240,8 @@ peering = "write"
     ///
     /// Redaction is an HTTP response concern: the handler hides `SecretID` from
     /// callers without `acl:write`, matching upstream `aclfilter.filterTokens`.
-    pub fn list_tokens(&self) -> Vec<AclToken> {
-        self.store.list_tokens()
+    pub async fn list_tokens(&self) -> Vec<AclToken> {
+        self.store.list_tokens().await
     }
 
     /// Create a new ACL policy.
@@ -1224,7 +1259,7 @@ peering = "write"
         self.validate_rules(rules)?;
 
         // Consul enforces unique policy names
-        if self.store.policy_name_exists(name) {
+        if self.store.policy_name_exists(name).await {
             return Err(format!(
                 "Invalid Policy: A Policy with Name \"{}\" already exists",
                 name
@@ -1244,7 +1279,7 @@ peering = "write"
             modify_time: now,
         };
 
-        self.store.put_policy(&policy);
+        self.store.put_policy(&policy).await;
         if let Some(ref raft) = self.raft_node {
             let policy_json = serde_json::to_string(&policy).unwrap_or_default();
             match raft
@@ -1268,7 +1303,7 @@ peering = "write"
 
     /// Delete a policy by ID
     pub async fn delete_policy(&self, id: &str) -> bool {
-        if let Some(policy) = self.store.remove_policy(id) {
+        if let Some(policy) = self.store.remove_policy(id).await {
             // Invalidate caches
             POLICY_CACHE.invalidate(id);
             POLICY_CACHE.invalidate(&policy.name);
@@ -1295,11 +1330,11 @@ peering = "write"
     }
 
     /// Get a policy by ID or name (cached for hot-path authorization)
-    pub fn get_policy(&self, id_or_name: &str) -> Option<AclPolicy> {
+    pub async fn get_policy(&self, id_or_name: &str) -> Option<AclPolicy> {
         if let Some(cached) = POLICY_CACHE.get(id_or_name) {
             return Some(cached);
         }
-        let policy = self.store.get_policy(id_or_name)?;
+        let policy = self.store.get_policy(id_or_name).await?;
         POLICY_CACHE.insert(id_or_name.to_string(), policy.clone());
         // Also cache by the other key (if looked up by name, cache by id too)
         if id_or_name != policy.id {
@@ -1312,8 +1347,8 @@ peering = "write"
     }
 
     /// List all policies
-    pub fn list_policies(&self) -> Vec<AclPolicy> {
-        self.store.list_policies()
+    pub async fn list_policies(&self) -> Vec<AclPolicy> {
+        self.store.list_policies().await
     }
 
     /// Create a new role
@@ -1328,15 +1363,15 @@ peering = "write"
         let now = batata_common::datetime::Utc::now().to_rfc3339();
         let role_id = uuid::Uuid::new_v4().to_string();
 
-        let policy_links: Vec<PolicyLink> = policies
-            .iter()
-            .filter_map(|p| {
-                self.store.get_policy(p).map(|policy| PolicyLink {
+        let mut policy_links = Vec::new();
+        for p in &policies {
+            if let Some(policy) = self.store.get_policy(p).await {
+                policy_links.push(PolicyLink {
                     id: policy.id.clone(),
                     name: policy.name.clone(),
-                })
-            })
-            .collect();
+                });
+            }
+        }
 
         let role = AclRole {
             id: role_id,
@@ -1349,7 +1384,7 @@ peering = "write"
             modify_time: now,
         };
 
-        self.store.put_role(&role);
+        self.store.put_role(&role).await;
         if let Some(ref raft) = self.raft_node {
             let role_json = serde_json::to_string(&role).unwrap_or_default();
             match raft
@@ -1372,8 +1407,8 @@ peering = "write"
     }
 
     /// Get a role by ID or name
-    pub fn get_role(&self, id_or_name: &str) -> Option<AclRole> {
-        self.store.get_role(id_or_name)
+    pub async fn get_role(&self, id_or_name: &str) -> Option<AclRole> {
+        self.store.get_role(id_or_name).await
     }
 
     /// Update a role
@@ -1386,14 +1421,14 @@ peering = "write"
         service_identities: Option<Vec<ServiceIdentity>>,
         node_identities: Option<Vec<NodeIdentity>>,
     ) -> Option<AclRole> {
-        let mut role = self.get_role(id)?;
+        let mut role = self.get_role(id).await?;
         let now = batata_common::datetime::Utc::now().to_rfc3339();
 
         // Remove old name mapping if name is changing
         if let Some(new_name) = name
             && new_name != role.name
         {
-            self.store.remove_role_name_index(&role.name);
+            self.store.remove_role_name_index(&role.name).await;
             role.name = new_name.to_string();
         }
 
@@ -1402,15 +1437,15 @@ peering = "write"
         }
 
         if let Some(policy_names) = policies {
-            let policy_links: Vec<PolicyLink> = policy_names
-                .iter()
-                .filter_map(|p| {
-                    self.store.get_policy(p).map(|policy| PolicyLink {
+            let mut policy_links = Vec::new();
+            for p in &policy_names {
+                if let Some(policy) = self.store.get_policy(p).await {
+                    policy_links.push(PolicyLink {
                         id: policy.id.clone(),
                         name: policy.name.clone(),
-                    })
-                })
-                .collect();
+                    });
+                }
+            }
             role.policies = policy_links;
         }
 
@@ -1424,7 +1459,7 @@ peering = "write"
 
         role.modify_time = now;
 
-        self.store.put_role(&role);
+        self.store.put_role(&role).await;
         if let Some(ref raft) = self.raft_node {
             let role_json = serde_json::to_string(&role).unwrap_or_default();
             match raft
@@ -1448,7 +1483,7 @@ peering = "write"
 
     /// Delete a role
     pub async fn delete_role(&self, id: &str) -> bool {
-        if self.store.remove_role(id).is_some() {
+        if self.store.remove_role(id).await.is_some() {
             if let Some(ref raft) = self.raft_node {
                 match raft
                     .write(ConsulRaftRequest::ACLRoleDelete { id: id.to_string() })
@@ -1470,8 +1505,8 @@ peering = "write"
     }
 
     /// List all roles
-    pub fn list_roles(&self) -> Vec<AclRole> {
-        self.store.list_roles()
+    pub async fn list_roles(&self) -> Vec<AclRole> {
+        self.store.list_roles().await
     }
 
     /// Create a new auth method
@@ -1504,7 +1539,7 @@ peering = "write"
             namespace: None,
         };
 
-        self.store.put_auth_method(&method);
+        self.store.put_auth_method(&method).await;
         if let Some(ref raft) = self.raft_node {
             let method_json = serde_json::to_string(&method).unwrap_or_default();
             match raft
@@ -1527,8 +1562,8 @@ peering = "write"
     }
 
     /// Get an auth method by name
-    pub fn get_auth_method(&self, name: &str) -> Option<AuthMethod> {
-        self.store.get_auth_method(name)
+    pub async fn get_auth_method(&self, name: &str) -> Option<AuthMethod> {
+        self.store.get_auth_method(name).await
     }
 
     /// Update an auth method
@@ -1546,7 +1581,7 @@ peering = "write"
         use std::sync::atomic::{AtomicU64, Ordering};
         static AUTH_METHOD_INDEX: AtomicU64 = AtomicU64::new(1);
 
-        let mut method = self.store.get_auth_method(name)?;
+        let mut method = self.store.get_auth_method(name).await?;
         let index = AUTH_METHOD_INDEX.fetch_add(1, Ordering::SeqCst);
 
         if let Some(t) = method_type {
@@ -1569,7 +1604,7 @@ peering = "write"
         }
         method.modify_index = index;
 
-        self.store.put_auth_method(&method);
+        self.store.put_auth_method(&method).await;
         if let Some(ref raft) = self.raft_node {
             let method_json = serde_json::to_string(&method).unwrap_or_default();
             match raft
@@ -1593,7 +1628,7 @@ peering = "write"
 
     /// Delete an auth method
     pub async fn delete_auth_method(&self, name: &str) -> bool {
-        let removed = self.store.remove_auth_method(name);
+        let removed = self.store.remove_auth_method(name).await;
         if removed && let Some(ref raft) = self.raft_node {
             match raft
                 .write(ConsulRaftRequest::ACLAuthMethodDelete {
@@ -1614,8 +1649,8 @@ peering = "write"
     }
 
     /// List all auth methods
-    pub fn list_auth_methods(&self) -> Vec<AuthMethod> {
-        self.store.list_auth_methods()
+    pub async fn list_auth_methods(&self) -> Vec<AuthMethod> {
+        self.store.list_auth_methods().await
     }
 
     /// Read a double-quoted value at `i`, advancing past the closing quote.
@@ -1836,7 +1871,7 @@ peering = "write"
     }
 
     /// Check authorization for a resource (read or write).
-    pub fn authorize(
+    pub async fn authorize(
         &self,
         token: &AclToken,
         resource_type: ResourceType,
@@ -1849,6 +1884,7 @@ peering = "write"
             AccessLevel::Read
         };
         self.authorize_with_level(token, resource_type, resource_name, access)
+            .await
     }
 
     /// Merge all linked policies for one rule key, then select exact over
@@ -1877,7 +1913,7 @@ peering = "write"
     }
 
     /// Check authorization for a resource at a specific access level.
-    pub fn authorize_with_level(
+    pub async fn authorize_with_level(
         &self,
         token: &AclToken,
         resource_type: ResourceType,
@@ -1895,13 +1931,15 @@ peering = "write"
         let mut all_rules = ParsedRules::default();
 
         for policy_link in &token.policies {
-            self.append_policy_rules(&policy_link.id, &mut all_rules);
+            self.append_policy_rules(&policy_link.id, &mut all_rules)
+                .await;
         }
 
         for role_link in &token.roles {
-            if let Some(role) = self.get_role(&role_link.id) {
+            if let Some(role) = self.get_role(&role_link.id).await {
                 for policy_link in &role.policies {
-                    self.append_policy_rules(&policy_link.id, &mut all_rules);
+                    self.append_policy_rules(&policy_link.id, &mut all_rules)
+                        .await;
                 }
                 Self::append_identity_rules(
                     &mut all_rules,
@@ -1966,8 +2004,8 @@ peering = "write"
     }
 
     /// Append parsed rules of a policy (by id or name) into the accumulated rules.
-    fn append_policy_rules(&self, policy_id: &str, all_rules: &mut ParsedRules) {
-        if let Some(policy) = self.get_policy(policy_id) {
+    async fn append_policy_rules(&self, policy_id: &str, all_rules: &mut ParsedRules) {
+        if let Some(policy) = self.get_policy(policy_id).await {
             let parsed = if let Some(cached) = PARSED_RULES_CACHE.get(&policy.id) {
                 cached
             } else {
@@ -2031,7 +2069,7 @@ peering = "write"
     }
 
     /// Authorize from request
-    pub fn authorize_request(
+    pub async fn authorize_request(
         &self,
         req: &HttpRequest,
         resource_type: ResourceType,
@@ -2042,12 +2080,13 @@ peering = "write"
             return AuthzResult::allowed();
         }
 
-        let token = match self.resolve_request_token(req) {
+        let token = match self.resolve_request_token(req).await {
             Some(t) => t,
             None => return AuthzResult::denied("ACL token required, not found, or expired"),
         };
 
         self.authorize(&token, resource_type, resource_name, write)
+            .await
     }
 
     /// Return true when a token has passed its `expiration_time`.
@@ -2070,7 +2109,7 @@ peering = "write"
     /// Resolve the token carried by a request, honouring the configured
     /// `default` agent token fallback. Returns `None` for a missing, unknown,
     /// or expired token.
-    pub fn resolve_request_token(&self, req: &HttpRequest) -> Option<AclToken> {
+    pub async fn resolve_request_token(&self, req: &HttpRequest) -> Option<AclToken> {
         let secret_id = match Self::extract_token(req) {
             Some(t) => t,
             None => match self.agent_token("default") {
@@ -2078,7 +2117,7 @@ peering = "write"
                 _ => return None,
             },
         };
-        let token = self.get_token(&secret_id)?;
+        let token = self.get_token(&secret_id).await?;
         if Self::is_token_expired(&token) {
             return None;
         }
@@ -2092,22 +2131,22 @@ peering = "write"
     /// When ACL is disabled every check is allowed, preserving the default
     /// compatibility posture (upstream returns `aclDisabled`, but batata's
     /// SDK matrix runs ACL off and depends on these routes being reachable).
-    pub fn authorize_acl_admin(&self, req: &HttpRequest, write: bool) -> AuthzResult {
+    pub async fn authorize_acl_admin(&self, req: &HttpRequest, write: bool) -> AuthzResult {
         if !self.enabled {
             return AuthzResult::allowed();
         }
-        let token = match self.resolve_request_token(req) {
+        let token = match self.resolve_request_token(req).await {
             Some(t) => t,
             None => return AuthzResult::denied("ACL token required, not found, or expired"),
         };
-        self.authorize(&token, ResourceType::Acl, "", write)
+        self.authorize(&token, ResourceType::Acl, "", write).await
     }
 
     /// Check whether the caller may see secret fields (`SecretID`,
     /// `OIDCClientSecret`). Upstream redacts these unless the caller holds
     /// `acl:write`.
-    pub fn can_reveal_acl_secrets(&self, req: &HttpRequest) -> bool {
-        self.authorize_acl_admin(req, true).allowed
+    pub async fn can_reveal_acl_secrets(&self, req: &HttpRequest) -> bool {
+        self.authorize_acl_admin(req, true).await.allowed
     }
 }
 
@@ -2315,8 +2354,8 @@ pub async fn list_tokens(
     acl_service: web::Data<AclService>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let reveal = acl_service.can_reveal_acl_secrets(&req);
-    let mut tokens = acl_service.list_tokens();
+    let reveal = acl_service.can_reveal_acl_secrets(&req).await;
+    let mut tokens = acl_service.list_tokens().await;
     for token in &mut tokens {
         redact_token_secret(token, reveal);
     }
@@ -2344,32 +2383,31 @@ pub async fn get_token(
     let token = acl_service
         .store()
         .find_token_by_accessor(&accessor_id)
+        .await
         .map(|(_, t)| t);
 
     match token {
         Some(mut t) => {
-            let reveal = acl_service.can_reveal_acl_secrets(&req);
+            let reveal = acl_service.can_reveal_acl_secrets(&req).await;
             redact_token_secret(&mut t, reveal);
             let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
             if expanded {
                 // Resolve policies and roles for expanded response
-                let expanded_policies: Vec<AclPolicy> = t
-                    .policies
-                    .iter()
-                    .filter_map(|pl| {
-                        let key = if !pl.id.is_empty() { &pl.id } else { &pl.name };
-                        acl_service.get_policy(key)
-                    })
-                    .collect();
+                let mut expanded_policies = Vec::new();
+                for pl in &t.policies {
+                    let key = if !pl.id.is_empty() { &pl.id } else { &pl.name };
+                    if let Some(policy) = acl_service.get_policy(key).await {
+                        expanded_policies.push(policy);
+                    }
+                }
 
-                let expanded_roles: Vec<AclRole> = t
-                    .roles
-                    .iter()
-                    .filter_map(|rl| {
-                        let key = if !rl.id.is_empty() { &rl.id } else { &rl.name };
-                        acl_service.get_role(key)
-                    })
-                    .collect();
+                let mut expanded_roles = Vec::new();
+                for rl in &t.roles {
+                    let key = if !rl.id.is_empty() { &rl.id } else { &rl.name };
+                    if let Some(role) = acl_service.get_role(key).await {
+                        expanded_roles.push(role);
+                    }
+                }
 
                 let response = AclTokenExpanded {
                     expanded_policies,
@@ -2498,8 +2536,8 @@ pub async fn get_token_self(
     };
 
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
-    let reveal = acl_service.can_reveal_acl_secrets(&req);
-    match acl_service.get_token(&secret_id) {
+    let reveal = acl_service.can_reveal_acl_secrets(&req).await;
+    match acl_service.get_token(&secret_id).await {
         Some(mut token) => {
             redact_token_secret(&mut token, reveal);
             consul_ok(&meta).json(token)
@@ -2522,6 +2560,7 @@ pub async fn clone_token(
     let source_token = acl_service
         .store()
         .find_token_by_accessor(&accessor_id)
+        .await
         .map(|(_, t)| t);
 
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
@@ -2550,7 +2589,7 @@ pub async fn acl_bootstrap(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Check if already bootstrapped - return 403 error like Consul does
-    if acl_service.is_bootstrapped() {
+    if acl_service.is_bootstrapped().await {
         return HttpResponse::Forbidden().json(AclError::new(
             "ACL bootstrap no longer allowed (reset index: 0)",
         ));
@@ -2595,7 +2634,7 @@ pub async fn acl_login(
     dc_config: web::Data<ConsulDatacenterConfig>,
 ) -> HttpResponse {
     // Check if auth method exists
-    let auth_method = match acl_service.get_auth_method(&body.auth_method) {
+    let auth_method = match acl_service.get_auth_method(&body.auth_method).await {
         Some(m) => m,
         None => {
             return HttpResponse::NotFound()
@@ -2646,17 +2685,19 @@ pub async fn acl_login(
             &claims,
             &dc_config.datacenter,
         )
+        .await
     } else {
         let mut policies = Vec::new();
         let mut roles = Vec::new();
         let binding_rules = acl_service
             .list_binding_rules()
+            .await
             .into_iter()
             .filter(|r| r.auth_method == body.auth_method);
         for br in binding_rules {
             match br.bind_type.as_str() {
                 "policy" => {
-                    if let Some(policy) = acl_service.get_policy(&br.bind_name) {
+                    if let Some(policy) = acl_service.get_policy(&br.bind_name).await {
                         policies.push(if !policy.id.is_empty() {
                             policy.id
                         } else {
@@ -2665,7 +2706,7 @@ pub async fn acl_login(
                     }
                 }
                 "role" => {
-                    if let Some(role) = acl_service.get_role(&br.bind_name) {
+                    if let Some(role) = acl_service.get_role(&br.bind_name).await {
                         roles.push(if !role.id.is_empty() {
                             role.id
                         } else {
@@ -2676,7 +2717,7 @@ pub async fn acl_login(
                 "service" => {
                     // Legacy compatibility: resolve a service identity to a
                     // policy with the same name when one exists.
-                    if let Some(policy) = acl_service.get_policy(&br.bind_name) {
+                    if let Some(policy) = acl_service.get_policy(&br.bind_name).await {
                         policies.push(if !policy.id.is_empty() {
                             policy.id
                         } else {
@@ -2742,7 +2783,7 @@ pub async fn acl_logout(
     };
 
     // Don't allow logging out the bootstrap token
-    if let Some(token) = acl_service.get_token(&secret_id)
+    if let Some(token) = acl_service.get_token(&secret_id).await
         && token.accessor_id == BOOTSTRAP_ACCESSOR_ID
     {
         return HttpResponse::Forbidden().consul_error("Cannot logout bootstrap token");
@@ -2751,7 +2792,7 @@ pub async fn acl_logout(
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
 
     // Find and delete the token
-    if let Some(token) = acl_service.get_token(&secret_id)
+    if let Some(token) = acl_service.get_token(&secret_id).await
         && acl_service.delete_token(&token.accessor_id).await
     {
         consul_ok(&meta).json(true)
@@ -2812,7 +2853,7 @@ pub async fn list_policies(
     acl_service: web::Data<AclService>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let policies = acl_service.list_policies();
+    let policies = acl_service.list_policies().await;
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
     consul_ok(&meta).json(policies)
 }
@@ -2826,7 +2867,7 @@ pub async fn get_policy(
     let id = path.into_inner();
 
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
-    match acl_service.get_policy(&id) {
+    match acl_service.get_policy(&id).await {
         Some(policy) => consul_ok(&meta).json(policy),
         None => HttpResponse::NotFound().consul_error("Policy not found"),
     }
@@ -2915,7 +2956,7 @@ pub async fn list_roles(
     acl_service: web::Data<AclService>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let roles = acl_service.list_roles();
+    let roles = acl_service.list_roles().await;
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
     consul_ok(&meta).json(roles)
 }
@@ -2967,7 +3008,7 @@ pub async fn get_role(
     let id = path.into_inner();
 
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
-    match acl_service.get_role(&id) {
+    match acl_service.get_role(&id).await {
         Some(role) => consul_ok(&meta).json(role),
         None => HttpResponse::NotFound().consul_error("Role not found"),
     }
@@ -3054,8 +3095,8 @@ pub async fn list_auth_methods(
     acl_service: web::Data<AclService>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let reveal = acl_service.can_reveal_acl_secrets(&req);
-    let mut methods = acl_service.list_auth_methods();
+    let reveal = acl_service.can_reveal_acl_secrets(&req).await;
+    let mut methods = acl_service.list_auth_methods().await;
     for method in &mut methods {
         redact_auth_method_secret(method, reveal);
     }
@@ -3097,8 +3138,8 @@ pub async fn get_auth_method(
     let name = path.into_inner();
 
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
-    let reveal = acl_service.can_reveal_acl_secrets(&req);
-    match acl_service.get_auth_method(&name) {
+    let reveal = acl_service.can_reveal_acl_secrets(&req).await;
+    match acl_service.get_auth_method(&name).await {
         Some(mut method) => {
             redact_auth_method_secret(&mut method, reveal);
             consul_ok(&meta).json(method)
@@ -3493,7 +3534,7 @@ impl AclService {
         update: TokenUpdateRequest,
     ) -> Option<AclToken> {
         let now = batata_common::datetime::Utc::now().to_rfc3339();
-        let (secret_key, mut token) = self.store.find_token_by_accessor(accessor_id)?;
+        let (secret_key, mut token) = self.store.find_token_by_accessor(accessor_id).await?;
 
         if let Some(desc) = update.description {
             token.description = desc;
@@ -3509,7 +3550,7 @@ impl AclService {
         }
         token.modify_time = now;
 
-        self.store.put_token(&secret_key, &token);
+        self.store.put_token(&secret_key, &token).await;
         TOKEN_CACHE.invalidate(&secret_key);
 
         if let Some(ref raft) = self.raft_node {
@@ -3544,6 +3585,7 @@ impl AclService {
         let mut policy = self
             .store
             .get_policy(id)
+            .await
             .ok_or_else(|| format!("Policy not found: {}", id))?;
 
         let old_name = policy.name.clone();
@@ -3557,10 +3599,10 @@ impl AclService {
 
         // Update name mapping if name changed
         if old_name != policy.name {
-            self.store.remove_policy_name_index(&old_name);
+            self.store.remove_policy_name_index(&old_name).await;
             POLICY_CACHE.invalidate(&old_name);
         }
-        self.store.put_policy(&policy);
+        self.store.put_policy(&policy).await;
         // Invalidate caches for this policy
         POLICY_CACHE.invalidate(&policy.id);
         POLICY_CACHE.invalidate(&policy.name);
@@ -3600,7 +3642,7 @@ impl AclService {
             create_index: 1,
             modify_index: 1,
         };
-        self.store.put_binding_rule(&rule);
+        self.store.put_binding_rule(&rule).await;
 
         if let Some(ref raft) = self.raft_node {
             let rule_json = serde_json::to_string(&rule).unwrap_or_default();
@@ -3624,8 +3666,8 @@ impl AclService {
     }
 
     /// Get a binding rule by ID
-    pub fn get_binding_rule(&self, id: &str) -> Option<BindingRule> {
-        self.store.get_binding_rule(id)
+    pub async fn get_binding_rule(&self, id: &str) -> Option<BindingRule> {
+        self.store.get_binding_rule(id).await
     }
 
     /// Update a binding rule
@@ -3634,7 +3676,7 @@ impl AclService {
         id: &str,
         req: BindingRuleRequest,
     ) -> Option<BindingRule> {
-        let mut rule = self.store.get_binding_rule(id)?;
+        let mut rule = self.store.get_binding_rule(id).await?;
         if let Some(desc) = req.description {
             rule.description = desc;
         }
@@ -3644,7 +3686,7 @@ impl AclService {
         rule.bind_name = req.bind_name;
         rule.bind_vars = req.bind_vars;
         rule.modify_index += 1;
-        self.store.put_binding_rule(&rule);
+        self.store.put_binding_rule(&rule).await;
 
         if let Some(ref raft) = self.raft_node {
             let rule_json = serde_json::to_string(&rule).unwrap_or_default();
@@ -3669,7 +3711,7 @@ impl AclService {
 
     /// Delete a binding rule
     pub async fn delete_binding_rule(&self, id: &str) -> bool {
-        let removed = self.store.remove_binding_rule(id);
+        let removed = self.store.remove_binding_rule(id).await;
         if removed && let Some(ref raft) = self.raft_node {
             match raft
                 .write(ConsulRaftRequest::ACLBindingRuleDelete { id: id.to_string() })
@@ -3688,8 +3730,8 @@ impl AclService {
     }
 
     /// List binding rules
-    pub fn list_binding_rules(&self) -> Vec<BindingRule> {
-        self.store.list_binding_rules()
+    pub async fn list_binding_rules(&self) -> Vec<BindingRule> {
+        self.store.list_binding_rules().await
     }
 }
 
@@ -3739,7 +3781,7 @@ pub async fn get_policy_by_name(
 ) -> HttpResponse {
     let name = path.into_inner();
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
-    match acl_service.get_policy(&name) {
+    match acl_service.get_policy(&name).await {
         Some(policy) => consul_ok(&meta).json(policy),
         None => HttpResponse::NotFound().consul_error("Policy not found"),
     }
@@ -3753,7 +3795,7 @@ pub async fn get_role_by_name(
 ) -> HttpResponse {
     let name = path.into_inner();
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
-    match acl_service.get_role(&name) {
+    match acl_service.get_role(&name).await {
         Some(role) => consul_ok(&meta).json(role),
         None => HttpResponse::NotFound().consul_error("Role not found"),
     }
@@ -3787,7 +3829,7 @@ pub async fn list_binding_rules(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
-    consul_ok(&meta).json(acl_service.list_binding_rules())
+    consul_ok(&meta).json(acl_service.list_binding_rules().await)
 }
 
 /// Validate a binding rule at the API boundary, mirroring upstream
@@ -3866,7 +3908,7 @@ pub async fn get_binding_rule(
 ) -> HttpResponse {
     let id = path.into_inner();
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
-    match acl_service.get_binding_rule(&id) {
+    match acl_service.get_binding_rule(&id).await {
         Some(rule) => consul_ok(&meta).json(rule),
         None => HttpResponse::NotFound().consul_error("Binding rule not found"),
     }
@@ -4055,38 +4097,38 @@ pub async fn acl_authorize(
             .json(AclError::new("Too many authorization checks (max 64)"));
     }
 
-    let responses: Vec<AclAuthorizationResponse> = checks
-        .into_iter()
-        .map(|check| {
-            let resource_type = match check.resource.as_str() {
-                "service" => ResourceType::Service,
-                "node" | "agent" => ResourceType::Agent,
-                "key" => ResourceType::Key,
-                "operator" => ResourceType::Operator,
-                "session" => ResourceType::Session,
-                "query" => ResourceType::Query,
-                _ => ResourceType::Agent,
-            };
-            let read_only = check.access == "read";
-            let authz = acl_service.authorize_request(
+    let mut responses = Vec::with_capacity(checks.len());
+    for check in checks {
+        let resource_type = match check.resource.as_str() {
+            "service" => ResourceType::Service,
+            "node" | "agent" => ResourceType::Agent,
+            "key" => ResourceType::Key,
+            "operator" => ResourceType::Operator,
+            "session" => ResourceType::Session,
+            "query" => ResourceType::Query,
+            _ => ResourceType::Agent,
+        };
+        let read_only = check.access == "read";
+        let authz = acl_service
+            .authorize_request(
                 &req,
                 resource_type,
                 check.segment.as_deref().unwrap_or(""),
                 !read_only,
-            );
+            )
+            .await;
 
-            AclAuthorizationResponse {
-                allow: authz.allowed,
-                resource: check.resource,
-                access: check.access,
-                error: if authz.allowed {
-                    String::new()
-                } else {
-                    authz.reason
-                },
-            }
-        })
-        .collect();
+        responses.push(AclAuthorizationResponse {
+            allow: authz.allowed,
+            resource: check.resource,
+            access: check.access,
+            error: if authz.allowed {
+                String::new()
+            } else {
+                authz.reason
+            },
+        });
+    }
 
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
     consul_ok(&meta).json(responses)
@@ -4155,7 +4197,7 @@ pub async fn oidc_auth_url(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Look up the auth method.
-    let auth_method = match acl_service.get_auth_method(&body.auth_method) {
+    let auth_method = match acl_service.get_auth_method(&body.auth_method).await {
         Some(m) => m,
         None => {
             return HttpResponse::NotFound()
@@ -4237,7 +4279,7 @@ pub async fn oidc_callback(
     }
 
     // Look up the auth method.
-    let auth_method = match acl_service.get_auth_method(&body.auth_method) {
+    let auth_method = match acl_service.get_auth_method(&body.auth_method).await {
         Some(m) => m,
         None => {
             return HttpResponse::NotFound()
@@ -4294,7 +4336,8 @@ pub async fn oidc_callback(
         &auth_method,
         &oidc_claims.claims,
         &dc_config.datacenter,
-    );
+    )
+    .await;
 
     // Compute the token expiry time.
     let expiration_ttl = auth_method.max_token_ttl.as_deref();
@@ -4326,7 +4369,7 @@ pub async fn oidc_callback(
 /// `value.*` / `list.*` selectable fields, `BindName` is interpolated with
 /// projected claim variables (lowercased HIL), and service/node identities
 /// and templated policies are attached to the minted token.
-fn apply_oidc_binding_rules(
+async fn apply_oidc_binding_rules(
     acl_service: &AclService,
     auth_method: &AuthMethod,
     claims: &HashMap<String, serde_json::Value>,
@@ -4338,6 +4381,7 @@ fn apply_oidc_binding_rules(
 
     let rules = acl_service
         .list_binding_rules()
+        .await
         .into_iter()
         .filter(|rule| rule.auth_method == auth_method.name);
 
@@ -4367,7 +4411,7 @@ fn apply_oidc_binding_rules(
 
         match rule.bind_type.as_str() {
             "policy" => {
-                if let Some(policy) = acl_service.get_policy(&bind_name) {
+                if let Some(policy) = acl_service.get_policy(&bind_name).await {
                     bindings.policies.push(if policy.id.is_empty() {
                         policy.name
                     } else {
@@ -4376,7 +4420,7 @@ fn apply_oidc_binding_rules(
                 }
             }
             "role" => {
-                if let Some(role) = acl_service.get_role(&bind_name) {
+                if let Some(role) = acl_service.get_role(&bind_name).await {
                     bindings.roles.push(if role.id.is_empty() {
                         role.name
                     } else {
@@ -4502,9 +4546,9 @@ fn is_valid_identity_name(name: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_acl_service_creation() {
-        let service = AclService::new();
+    #[tokio::test]
+    async fn test_acl_service_creation() {
+        let service = AclService::new().await;
         assert!(service.is_enabled());
     }
 
@@ -4514,10 +4558,10 @@ mod tests {
         assert!(!service.is_enabled());
     }
 
-    #[test]
-    fn test_bootstrap_token() {
-        let service = AclService::new();
-        let token = service.find_bootstrap_token();
+    #[tokio::test]
+    async fn test_bootstrap_token() {
+        let service = AclService::new().await;
+        let token = service.find_bootstrap_token().await;
         assert!(token.is_some());
         let token = token.unwrap();
         assert_eq!(token.description, "Bootstrap Token (Management)");
@@ -4528,19 +4572,19 @@ mod tests {
         assert!(uuid::Uuid::parse_str(&secret_id).is_ok());
     }
 
-    #[test]
-    fn test_global_management_policy() {
-        let service = AclService::new();
-        let policy = service.get_policy("global-management");
+    #[tokio::test]
+    async fn test_global_management_policy() {
+        let service = AclService::new().await;
+        let policy = service.get_policy("global-management").await;
         assert!(policy.is_some());
         let policy = policy.unwrap();
         assert_eq!(policy.name, "global-management");
         assert!(policy.rules.contains("service_prefix"));
     }
 
-    #[test]
-    fn test_parse_rules() {
-        let service = AclService::new();
+    #[tokio::test]
+    async fn test_parse_rules() {
+        let service = AclService::new().await;
         let rules = r#"
             service_prefix "" { policy = "read" }
             service_prefix "web-" { policy = "write" }
@@ -4563,22 +4607,26 @@ mod tests {
         assert!(!RulePolicy::Deny.allows_write());
     }
 
-    #[test]
-    fn test_authorize_with_bootstrap_token() {
-        let service = AclService::new();
-        let token = service.find_bootstrap_token().unwrap();
+    #[tokio::test]
+    async fn test_authorize_with_bootstrap_token() {
+        let service = AclService::new().await;
+        let token = service.find_bootstrap_token().await.unwrap();
 
         // Bootstrap token should have full access
-        let result = service.authorize(&token, ResourceType::Service, "any-service", true);
+        let result = service
+            .authorize(&token, ResourceType::Service, "any-service", true)
+            .await;
         assert!(result.allowed);
 
-        let result = service.authorize(&token, ResourceType::Key, "any/key", true);
+        let result = service
+            .authorize(&token, ResourceType::Key, "any/key", true)
+            .await;
         assert!(result.allowed);
     }
 
     #[tokio::test]
     async fn test_create_token() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let token = service
             .create_token(
                 "Test token",
@@ -4602,7 +4650,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_policy() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let policy = service
             .create_policy(
                 "test-policy",
@@ -4622,15 +4670,15 @@ mod tests {
         assert!(!policy.modify_time.is_empty());
 
         // Verify we can retrieve it
-        let retrieved = service.get_policy("test-policy");
+        let retrieved = service.get_policy("test-policy").await;
         assert!(retrieved.is_some());
         let retrieved = retrieved.unwrap();
         assert_eq!(retrieved.name, "test-policy");
         assert_eq!(retrieved.description, "A test policy");
     }
 
-    #[test]
-    fn test_authz_result() {
+    #[tokio::test]
+    async fn test_authz_result() {
         let allowed = AuthzResult::allowed();
         assert!(allowed.allowed);
         assert!(allowed.reason.is_empty());
@@ -4642,7 +4690,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_delete_token() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let token = service
             .create_token(
                 "to-delete",
@@ -4656,17 +4704,17 @@ mod tests {
         // Deleting again should return false
         assert!(!service.delete_token(&token.accessor_id).await);
         // Verify token is no longer retrievable by looking up in list
-        let tokens = service.list_tokens();
+        let tokens = service.list_tokens().await;
         assert!(
             !tokens.iter().any(|t| t.accessor_id == token.accessor_id),
             "Deleted token should not appear in list"
         );
     }
 
-    #[test]
-    fn test_list_tokens_keeps_secret_for_http_redaction() {
-        let service = AclService::new();
-        let tokens = service.list_tokens();
+    #[tokio::test]
+    async fn test_list_tokens_keeps_secret_for_http_redaction() {
+        let service = AclService::new().await;
+        let tokens = service.list_tokens().await;
         assert!(
             !tokens.is_empty(),
             "Should have at least the bootstrap token"
@@ -4681,7 +4729,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_and_delete_policy() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let policy = service
             .create_policy(
                 "acl-test-del-policy",
@@ -4692,24 +4740,24 @@ mod tests {
             .await
             .unwrap();
 
-        let fetched = service.get_policy(&policy.id);
+        let fetched = service.get_policy(&policy.id).await;
         assert!(fetched.is_some());
         assert_eq!(fetched.unwrap().description, "For deletion test");
         assert!(service.delete_policy(&policy.id).await);
-        assert!(service.get_policy(&policy.id).is_none());
+        assert!(service.get_policy(&policy.id).await.is_none());
         // Also verify get by name returns None after deletion
-        assert!(service.get_policy("acl-test-del-policy").is_none());
+        assert!(service.get_policy("acl-test-del-policy").await.is_none());
     }
 
     #[tokio::test]
     async fn test_delete_nonexistent_policy() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         assert!(!service.delete_policy("nonexistent-policy-id").await);
     }
 
     #[tokio::test]
     async fn test_role_crud() {
-        let service = AclService::new();
+        let service = AclService::new().await;
 
         // Create policy first (roles link to policies)
         let policy = service
@@ -4741,12 +4789,12 @@ mod tests {
         assert!(!role.modify_time.is_empty());
 
         // Get by ID
-        let fetched = service.get_role(&role.id);
+        let fetched = service.get_role(&role.id).await;
         assert!(fetched.is_some());
         assert_eq!(fetched.unwrap().name, "acl-test-role");
 
         // Get by name
-        let by_name = service.get_role("acl-test-role");
+        let by_name = service.get_role("acl-test-role").await;
         assert!(by_name.is_some());
 
         // Update
@@ -4765,18 +4813,18 @@ mod tests {
 
         // Delete
         assert!(service.delete_role(&role.id).await);
-        assert!(service.get_role(&role.id).is_none());
+        assert!(service.get_role(&role.id).await.is_none());
     }
 
     #[tokio::test]
     async fn test_delete_nonexistent_role() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         assert!(!service.delete_role("nonexistent-role-id").await);
     }
 
     #[tokio::test]
     async fn test_auth_method_crud() {
-        let service = AclService::new();
+        let service = AclService::new().await;
 
         let method = service
             .create_auth_method(
@@ -4798,19 +4846,24 @@ mod tests {
         );
 
         // Get
-        let fetched = service.get_auth_method("acl-test-kubernetes");
+        let fetched = service.get_auth_method("acl-test-kubernetes").await;
         assert!(fetched.is_some());
         let fetched = fetched.unwrap();
         assert_eq!(fetched.name, "acl-test-kubernetes");
         assert_eq!(fetched.method_type, "kubernetes");
 
         // Get nonexistent
-        assert!(service.get_auth_method("nonexistent-method").is_none());
+        assert!(
+            service
+                .get_auth_method("nonexistent-method")
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
     async fn test_authorize_with_custom_policy() {
-        let service = AclService::new();
+        let service = AclService::new().await;
 
         // Create a read-only policy for services
         let policy = service
@@ -4835,17 +4888,21 @@ mod tests {
             .await;
 
         // Read should be allowed
-        let result = service.authorize(&token, ResourceType::Service, "web", false);
+        let result = service
+            .authorize(&token, ResourceType::Service, "web", false)
+            .await;
         assert!(result.allowed);
 
         // Write should be denied
-        let result = service.authorize(&token, ResourceType::Service, "web", true);
+        let result = service
+            .authorize(&token, ResourceType::Service, "web", true)
+            .await;
         assert!(!result.allowed);
     }
 
     #[tokio::test]
     async fn test_authorize_deny_policy() {
-        let service = AclService::new();
+        let service = AclService::new().await;
 
         let policy = service
             .create_policy(
@@ -4862,22 +4919,26 @@ mod tests {
             .await;
 
         // Should be denied for both read and write on secret/
-        let result = service.authorize(&token, ResourceType::Key, "secret/data", false);
+        let result = service
+            .authorize(&token, ResourceType::Key, "secret/data", false)
+            .await;
         assert!(!result.allowed);
     }
 
-    #[test]
-    fn test_disabled_acl_allows_all() {
+    #[tokio::test]
+    async fn test_disabled_acl_allows_all() {
         let service = AclService::disabled();
 
         let token = AclToken::default();
-        let result = service.authorize(&token, ResourceType::Service, "anything", true);
+        let result = service
+            .authorize(&token, ResourceType::Service, "anything", true)
+            .await;
         assert!(result.allowed);
     }
 
-    #[test]
-    fn test_parse_rules_node_and_session() {
-        let service = AclService::new();
+    #[tokio::test]
+    async fn test_parse_rules_node_and_session() {
+        let service = AclService::new().await;
         let rules = r#"
             node_prefix "web-" { policy = "write" }
             session_prefix "" { policy = "read" }
@@ -4890,11 +4951,11 @@ mod tests {
         assert_eq!(parsed.query_rules.len(), 1);
     }
 
-    #[test]
-    fn test_resource_type_coverage() {
+    #[tokio::test]
+    async fn test_resource_type_coverage() {
         // Ensure all resource types can be used in authorization
-        let service = AclService::new();
-        let token = service.find_bootstrap_token().unwrap();
+        let service = AclService::new().await;
+        let token = service.find_bootstrap_token().await.unwrap();
 
         let types = vec![
             ResourceType::Service,
@@ -4908,7 +4969,7 @@ mod tests {
         ];
 
         for rt in types {
-            let result = service.authorize(&token, rt, "test", false);
+            let result = service.authorize(&token, rt, "test", false).await;
             assert!(
                 result.allowed,
                 "Root token should access all resource types"
@@ -4918,7 +4979,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_binding_rule_crud_lifecycle() {
-        let service = AclService::new();
+        let service = AclService::new().await;
 
         // Create
         let rule = service
@@ -4939,12 +5000,12 @@ mod tests {
         assert_eq!(rule.selector, Some("serviceaccount.name==web".into()));
 
         // Read
-        let fetched = service.get_binding_rule(&rule.id);
+        let fetched = service.get_binding_rule(&rule.id).await;
         assert!(fetched.is_some(), "Should find created rule");
         assert_eq!(fetched.unwrap().bind_name, "web-${serviceaccount.name}");
 
         // List
-        let rules = service.list_binding_rules();
+        let rules = service.list_binding_rules().await;
         assert!(
             rules.iter().any(|r| r.id == rule.id),
             "List should contain created rule"
@@ -4974,14 +5035,14 @@ mod tests {
         // Delete
         assert!(service.delete_binding_rule(&rule.id).await);
         assert!(
-            service.get_binding_rule(&rule.id).is_none(),
+            service.get_binding_rule(&rule.id).await.is_none(),
             "Rule should be deleted"
         );
     }
 
     #[tokio::test]
     async fn test_binding_rule_delete_nonexistent() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         assert!(
             !service.delete_binding_rule("nonexistent-id").await,
             "Deleting nonexistent rule should return false"
@@ -4990,7 +5051,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_binding_rule_update_nonexistent() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let result = service
             .update_binding_rule(
                 "nonexistent-id",
@@ -5012,7 +5073,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_binding_rule_multiple_rules() {
-        let service = AclService::new();
+        let service = AclService::new().await;
 
         let rule1 = service
             .create_binding_rule(BindingRuleRequest {
@@ -5035,14 +5096,14 @@ mod tests {
             })
             .await;
 
-        let rules = service.list_binding_rules();
+        let rules = service.list_binding_rules().await;
         assert!(rules.len() >= 2, "Should have at least 2 binding rules");
         assert!(rules.iter().any(|r| r.id == rule1.id));
         assert!(rules.iter().any(|r| r.id == rule2.id));
 
         // Delete one, verify other remains
         service.delete_binding_rule(&rule1.id).await;
-        let rules = service.list_binding_rules();
+        let rules = service.list_binding_rules().await;
         assert!(
             !rules.iter().any(|r| r.id == rule1.id),
             "Deleted rule should be gone"
@@ -5053,9 +5114,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_parse_rules_multiline_hcl() {
-        let service = AclService::new();
+    #[tokio::test]
+    async fn test_parse_rules_multiline_hcl() {
+        let service = AclService::new().await;
         let rules = r#"
 service "web" {
   policy = "write"
@@ -5094,11 +5155,12 @@ node_prefix "" {
         assert!(!parsed.node_rules[0].exact);
     }
 
-    #[test]
-    fn test_parse_rules_acl_scalar_does_not_swallow_blocks() {
-        let service = AclService::new();
+    #[tokio::test]
+    async fn test_parse_rules_acl_scalar_does_not_swallow_blocks() {
+        let service = AclService::new().await;
         let policy = service
             .get_policy("global-management")
+            .await
             .expect("bootstrap policy");
         let parsed = service.parse_rules(&policy.rules);
         assert_eq!(parsed.acl_rules.len(), 1);
@@ -5107,9 +5169,9 @@ node_prefix "" {
         assert!(!parsed.service_rules.is_empty());
     }
 
-    #[test]
-    fn test_parse_rules_exact_vs_prefix() {
-        let service = AclService::new();
+    #[tokio::test]
+    async fn test_parse_rules_exact_vs_prefix() {
+        let service = AclService::new().await;
         let rules = r#"
 service "web" { policy = "write" }
 service_prefix "web" { policy = "read" }
@@ -5126,7 +5188,7 @@ service_prefix "web" { policy = "read" }
 
     #[tokio::test]
     async fn test_authorize_exact_match_precedence() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let policy = service
             .create_policy(
                 "exact-test",
@@ -5145,26 +5207,32 @@ service_prefix "web" { policy = "read" }
             .await;
 
         // Exact match "web" grants write; should win over prefix read.
-        let result = service.authorize(&token, ResourceType::Service, "web", true);
+        let result = service
+            .authorize(&token, ResourceType::Service, "web", true)
+            .await;
         assert!(
             result.allowed,
             "Exact write match should allow write on 'web'"
         );
 
         // "web2" matches prefix "web" (read only) → write denied.
-        let result = service.authorize(&token, ResourceType::Service, "web2", true);
+        let result = service
+            .authorize(&token, ResourceType::Service, "web2", true)
+            .await;
         assert!(
             !result.allowed,
             "Prefix read-only should deny write on 'web2'"
         );
         // But read should be allowed on "web2".
-        let result = service.authorize(&token, ResourceType::Service, "web2", false);
+        let result = service
+            .authorize(&token, ResourceType::Service, "web2", false)
+            .await;
         assert!(result.allowed, "Prefix read should allow read on 'web2'");
     }
 
     #[tokio::test]
     async fn test_authorize_role_policy_applied() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let policy = service
             .create_policy(
                 "role-policy",
@@ -5190,13 +5258,15 @@ service_prefix "web" { policy = "read" }
             .create_token("role-token", vec![], vec![role.name.clone()], false, None)
             .await;
 
-        let result = service.authorize(&token, ResourceType::Service, "anything", false);
+        let result = service
+            .authorize(&token, ResourceType::Service, "anything", false)
+            .await;
         assert!(result.allowed, "Role policy should grant read on services");
     }
 
     #[tokio::test]
     async fn test_authorize_service_identity() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let role = service
             .create_role(
                 "svc-identity-role",
@@ -5215,18 +5285,24 @@ service_prefix "web" { policy = "read" }
             .await;
 
         // Service identity grants write on the named service.
-        let result = service.authorize(&token, ResourceType::Service, "web", true);
+        let result = service
+            .authorize(&token, ResourceType::Service, "web", true)
+            .await;
         assert!(result.allowed, "Service identity grants write on 'web'");
 
         // Service identity grants read on all services.
-        let result = service.authorize(&token, ResourceType::Service, "other", false);
+        let result = service
+            .authorize(&token, ResourceType::Service, "other", false)
+            .await;
         assert!(
             result.allowed,
             "Service identity grants read on all services"
         );
 
         // But write on other services is denied.
-        let result = service.authorize(&token, ResourceType::Service, "other", true);
+        let result = service
+            .authorize(&token, ResourceType::Service, "other", true)
+            .await;
         assert!(
             !result.allowed,
             "Service identity does not grant write on other services"
@@ -5235,7 +5311,7 @@ service_prefix "web" { policy = "read" }
 
     #[tokio::test]
     async fn test_authorize_node_identity() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let role = service
             .create_role(
                 "node-identity-role",
@@ -5254,21 +5330,27 @@ service_prefix "web" { policy = "read" }
             .await;
 
         // Node identity grants write on the named node.
-        let result = service.authorize(&token, ResourceType::Node, "node1", true);
+        let result = service
+            .authorize(&token, ResourceType::Node, "node1", true)
+            .await;
         assert!(result.allowed, "Node identity grants write on 'node1'");
 
         // Node identity grants read on all nodes.
-        let result = service.authorize(&token, ResourceType::Node, "node2", false);
+        let result = service
+            .authorize(&token, ResourceType::Node, "node2", false)
+            .await;
         assert!(result.allowed, "Node identity grants read on all nodes");
 
         // Node identity also grants read on all services.
-        let result = service.authorize(&token, ResourceType::Service, "web", false);
+        let result = service
+            .authorize(&token, ResourceType::Service, "web", false)
+            .await;
         assert!(result.allowed, "Node identity grants read on all services");
     }
 
     #[tokio::test]
     async fn test_create_role_with_identities() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let role = service
             .create_role(
                 "identity-role",
@@ -5319,9 +5401,9 @@ service_prefix "web" { policy = "read" }
         assert_eq!(canonical_agent_token_target(""), None);
     }
 
-    #[test]
-    fn test_agent_token_storage_shared_by_clones() {
-        let service = AclService::new();
+    #[tokio::test]
+    async fn test_agent_token_storage_shared_by_clones() {
+        let service = AclService::new().await;
         let clone = service.clone();
         assert_eq!(service.agent_token("default"), None);
 
@@ -5344,13 +5426,14 @@ service_prefix "web" { policy = "read" }
         assert_eq!(service.agent_token("unknown"), None);
     }
 
-    #[test]
-    fn test_default_agent_token_authorization_fallback() {
-        let service = AclService::with_initial_management_token("mgmt-secret".to_string());
+    #[tokio::test]
+    async fn test_default_agent_token_authorization_fallback() {
+        let service = AclService::with_initial_management_token("mgmt-secret".to_string()).await;
         let plain = actix_web::test::TestRequest::default().to_http_request();
         assert!(
             !service
                 .authorize_request(&plain, ResourceType::Agent, "", true)
+                .await
                 .allowed
         );
 
@@ -5358,6 +5441,7 @@ service_prefix "web" { policy = "read" }
         assert!(
             service
                 .authorize_request(&plain, ResourceType::Agent, "", true)
+                .await
                 .allowed,
             "a configured default token must authorize a request without an explicit token"
         );
@@ -5369,6 +5453,7 @@ service_prefix "web" { policy = "read" }
         assert!(
             !service
                 .authorize_request(&explicit, ResourceType::Agent, "", true)
+                .await
                 .allowed
         );
 
@@ -5376,13 +5461,14 @@ service_prefix "web" { policy = "read" }
         assert!(
             !service
                 .authorize_request(&plain, ResourceType::Agent, "", true)
+                .await
                 .allowed
         );
     }
 
-    #[test]
-    fn test_list_policy_grants_read_and_list_but_not_write() {
-        let service = AclService::new();
+    #[tokio::test]
+    async fn test_list_policy_grants_read_and_list_but_not_write() {
+        let service = AclService::new().await;
         let policy = service.parse_rules(r#"key_prefix "app/" { policy = "list" }"#);
         assert!(
             service
@@ -5396,16 +5482,17 @@ service_prefix "web" { policy = "read" }
             secret_id: Some("list-token".to_string()),
             ..Default::default()
         };
-        // Inject rules through a persisted policy so authorize() can find them.
+        // Inject rules through a persisted policy so authorize().await can find them.
         let stored = service
             .store
             .get_policy("global-management")
+            .await
             .expect("management policy");
         let mut list_policy = stored.clone();
         list_policy.id = "list-policy".to_string();
         list_policy.name = "list-policy".to_string();
         list_policy.rules = r#"key_prefix "app/" { policy = "list" }"#.to_string();
-        service.store.put_policy(&list_policy);
+        service.store.put_policy(&list_policy).await;
         let token = AclToken {
             policies: vec![PolicyLink {
                 id: list_policy.id,
@@ -5417,23 +5504,26 @@ service_prefix "web" { policy = "read" }
         assert!(
             service
                 .authorize_with_level(&token, ResourceType::Key, "app/config", AccessLevel::Read)
+                .await
                 .allowed
         );
         assert!(
             service
                 .authorize_with_level(&token, ResourceType::Key, "app/config", AccessLevel::List)
+                .await
                 .allowed
         );
         assert!(
             !service
                 .authorize_with_level(&token, ResourceType::Key, "app/config", AccessLevel::Write)
+                .await
                 .allowed
         );
     }
 
     #[tokio::test]
     async fn test_multi_policy_merge_deny_wins_and_exact_beats_prefix() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let deny = service
             .create_policy(
                 "deny-app",
@@ -5466,12 +5556,14 @@ service_prefix "web" { policy = "read" }
         assert!(
             !service
                 .authorize(&token, ResourceType::Key, "app/other", true)
+                .await
                 .allowed
         );
         // A more specific exact allow wins over the broader prefix deny.
         assert!(
             service
                 .authorize(&token, ResourceType::Key, "app/db", true)
+                .await
                 .allowed
         );
 
@@ -5497,13 +5589,14 @@ service_prefix "web" { policy = "read" }
         assert!(
             !service
                 .authorize(&token2, ResourceType::Key, "app/db", true)
+                .await
                 .allowed
         );
     }
 
-    #[test]
-    fn test_global_scalar_rules_are_enforced() {
-        let service = AclService::new();
+    #[tokio::test]
+    async fn test_global_scalar_rules_are_enforced() {
+        let service = AclService::new().await;
         let policy = AclPolicy {
             id: "global-scalar".to_string(),
             name: "global-scalar".to_string(),
@@ -5513,7 +5606,7 @@ service_prefix "web" { policy = "read" }
             create_time: String::new(),
             modify_time: String::new(),
         };
-        service.store.put_policy(&policy);
+        service.store.put_policy(&policy).await;
         let token = AclToken {
             policies: vec![PolicyLink {
                 id: policy.id,
@@ -5525,23 +5618,26 @@ service_prefix "web" { policy = "read" }
         assert!(
             service
                 .authorize(&token, ResourceType::Operator, "", false)
+                .await
                 .allowed
         );
         assert!(
             !service
                 .authorize(&token, ResourceType::Operator, "", true)
+                .await
                 .allowed
         );
         assert!(
             service
                 .authorize(&token, ResourceType::Keyring, "", true)
+                .await
                 .allowed
         );
     }
 
     #[tokio::test]
     async fn test_invalid_access_level_is_rejected() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         assert!(
             service
                 .validate_rules(r#"key_prefix "" { policy = "bogus" }"#)
@@ -5563,24 +5659,27 @@ service_prefix "web" { policy = "read" }
 
     #[tokio::test]
     async fn test_lazy_bootstrap_and_anonymous_token() {
-        let service = AclService::unbootstrapped();
-        assert!(!service.is_bootstrapped());
-        assert!(service.store.get_token(ANONYMOUS_SECRET).is_some());
+        let service = AclService::unbootstrapped().await;
+        assert!(!service.is_bootstrapped().await);
+        assert!(service.store.get_token(ANONYMOUS_SECRET).await.is_some());
 
         let first = service.ensure_bootstrap().await.expect("first bootstrap");
         let second = service.ensure_bootstrap().await.expect("second bootstrap");
         assert_eq!(first.accessor_id, BOOTSTRAP_ACCESSOR_ID);
         assert_eq!(first.secret_id, second.secret_id);
-        assert!(service.is_bootstrapped());
+        assert!(service.is_bootstrapped().await);
     }
 
-    #[test]
-    fn test_default_policy_allow() {
-        let service = AclService::new().with_default_policy(RulePolicy::Write);
+    #[tokio::test]
+    async fn test_default_policy_allow() {
+        let service = AclService::new()
+            .await
+            .with_default_policy(RulePolicy::Write);
         let token = AclToken::default();
         assert!(
             service
                 .authorize(&token, ResourceType::Key, "anything", true)
+                .await
                 .allowed
         );
     }
@@ -5599,11 +5698,12 @@ service_prefix "web" { policy = "read" }
     async fn test_list_filter_disabled_allows_everything_without_header() {
         let service = AclService::disabled();
         let req = req_without_token();
-        let mut f = ListAclFilter::new(&service, &req);
+        let mut f = ListAclFilter::new(&service, &req).await;
         assert!(!f.active(), "disabled ACL must not filter");
-        assert!(f.allows(ResourceType::Key, "any/key"));
+        assert!(f.allows(ResourceType::Key, "any/key").await);
         let mut items = vec!["a".to_string(), "b".to_string()];
-        f.retain_vec(&mut items, ResourceType::Key, |s| s.as_str());
+        f.retain_vec(&mut items, ResourceType::Key, |s| s.as_str())
+            .await;
         assert_eq!(items, vec!["a", "b"]);
         let meta = f.finish(ConsulResponseMeta::new(10));
         assert!(
@@ -5614,7 +5714,7 @@ service_prefix "web" { policy = "read" }
 
     #[tokio::test]
     async fn test_list_filter_scoped_token_filters_per_entry_and_sets_header() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let policy = service
             .create_policy(
                 "web-reader",
@@ -5630,23 +5730,24 @@ service_prefix "web" { policy = "read" }
         let secret = token.secret_id.clone().expect("secret");
         let req = req_with_token(&secret);
 
-        let mut f = ListAclFilter::new(&service, &req);
+        let mut f = ListAclFilter::new(&service, &req).await;
         assert!(f.active());
         assert!(
             !f.invalid_token(),
             "valid token must not be flagged invalid"
         );
         assert!(
-            f.allows(ResourceType::Key, "web/app"),
+            f.allows(ResourceType::Key, "web/app").await,
             "scoped prefix must be readable"
         );
         assert!(
-            !f.allows(ResourceType::Key, "other/secret"),
+            !f.allows(ResourceType::Key, "other/secret").await,
             "out-of-scope key must be denied"
         );
 
         let mut items = vec!["web/app".to_string(), "other/secret".to_string()];
-        f.retain_vec(&mut items, ResourceType::Key, |s| s.as_str());
+        f.retain_vec(&mut items, ResourceType::Key, |s| s.as_str())
+            .await;
         assert_eq!(items, vec!["web/app"], "out-of-scope entry must be removed");
         let meta = f.finish(ConsulResponseMeta::new(10));
         assert!(
@@ -5657,7 +5758,7 @@ service_prefix "web" { policy = "read" }
 
     #[tokio::test]
     async fn test_list_filter_anonymous_filters_but_suppresses_header() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         // Give anonymous read on web/ so some rows survive; default deny drops others.
         let policy = service
             .create_policy(
@@ -5671,18 +5772,20 @@ service_prefix "web" { policy = "read" }
         {
             let mut anon = service
                 .get_token(ANONYMOUS_SECRET)
+                .await
                 .expect("anonymous token");
             anon.policies.push(crate::acl::PolicyLink {
                 id: policy.id.clone(),
                 name: policy.name.clone(),
             });
-            service.store().put_token(ANONYMOUS_SECRET, &anon);
+            service.store().put_token(ANONYMOUS_SECRET, &anon).await;
             TOKEN_CACHE.invalidate(ANONYMOUS_SECRET);
         }
         let req = req_with_token(ANONYMOUS_SECRET);
-        let mut f = ListAclFilter::new(&service, &req);
+        let mut f = ListAclFilter::new(&service, &req).await;
         let mut items = vec!["web/app".to_string(), "other/secret".to_string()];
-        f.retain_vec(&mut items, ResourceType::Key, |s| s.as_str());
+        f.retain_vec(&mut items, ResourceType::Key, |s| s.as_str())
+            .await;
         assert_eq!(
             items,
             vec!["web/app"],
@@ -5697,25 +5800,26 @@ service_prefix "web" { policy = "read" }
 
     #[tokio::test]
     async fn test_list_filter_invalid_token_fails_closed() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let req = req_with_token("does-not-exist");
-        let mut f = ListAclFilter::new(&service, &req);
+        let mut f = ListAclFilter::new(&service, &req).await;
         assert!(
             f.invalid_token(),
             "unknown supplied token must be flagged invalid"
         );
         assert!(
-            !f.allows(ResourceType::Key, "web/app"),
+            !f.allows(ResourceType::Key, "web/app").await,
             "invalid token must deny every entry"
         );
         let mut items = vec!["web/app".to_string()];
-        f.retain_vec(&mut items, ResourceType::Key, |s| s.as_str());
+        f.retain_vec(&mut items, ResourceType::Key, |s| s.as_str())
+            .await;
         assert!(items.is_empty());
     }
 
     #[tokio::test]
     async fn test_list_filter_retain_map_by_value_name() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let policy = service
             .create_policy(
                 "svc-reader",
@@ -5731,11 +5835,12 @@ service_prefix "web" { policy = "read" }
         let secret = token.secret_id.clone().expect("secret");
         let req = req_with_token(&secret);
 
-        let mut f = ListAclFilter::new(&service, &req);
+        let mut f = ListAclFilter::new(&service, &req).await;
         let mut map = std::collections::HashMap::new();
         map.insert("svc-1".to_string(), "web-api".to_string());
         map.insert("svc-2".to_string(), "db-primary".to_string());
-        f.retain_map_by(&mut map, ResourceType::Service, |_, svc| svc.clone());
+        f.retain_map_by(&mut map, ResourceType::Service, |_, svc| svc.clone())
+            .await;
         assert_eq!(
             map.len(),
             1,
@@ -5744,8 +5849,8 @@ service_prefix "web" { policy = "read" }
         assert!(map.contains_key("svc-1"));
     }
 
-    #[test]
-    fn test_interpolate_hil_lowercases_and_rejects_unknown_variable() {
+    #[tokio::test]
+    async fn test_interpolate_hil_lowercases_and_rejects_unknown_variable() {
         let mut vars = HashMap::new();
         vars.insert("value.service".to_string(), "API-Gateway".to_string());
         assert_eq!(
@@ -5762,7 +5867,7 @@ service_prefix "web" { policy = "read" }
 
     #[tokio::test]
     async fn test_binding_rules_grant_identity_and_templated_policy() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let config = HashMap::from([(
             "ClaimMappings".to_string(),
             serde_json::json!({"svc": "service", "team": "team"}),
@@ -5801,7 +5906,7 @@ service_prefix "web" { policy = "read" }
             ("team".to_string(), serde_json::json!("Platform")),
             ("teams".to_string(), serde_json::json!(["platform"])),
         ]);
-        let bindings = apply_oidc_binding_rules(&service, &method, &claims, "dc1");
+        let bindings = apply_oidc_binding_rules(&service, &method, &claims, "dc1").await;
 
         assert_eq!(bindings.service_identities.len(), 1);
         assert_eq!(
@@ -5845,31 +5950,35 @@ service_prefix "web" { policy = "read" }
                     "payments",
                     AccessLevel::Write
                 )
+                .await
                 .allowed,
             "service identity grants write on its own service"
         );
         assert!(
             service
                 .authorize_with_level(&token, ResourceType::Service, "other", AccessLevel::Read)
+                .await
                 .allowed,
             "templated policy grants catalog-wide service read"
         );
         assert!(
             !service
                 .authorize_with_level(&token, ResourceType::Service, "other", AccessLevel::Write)
+                .await
                 .allowed,
             "service identity must not grant write on other services"
         );
         assert!(
             !service
                 .authorize_with_level(&token, ResourceType::Key, "app/config", AccessLevel::Read)
+                .await
                 .allowed,
             "ACL default policy still denies unrelated resources"
         );
     }
 
-    #[test]
-    fn test_binding_rule_validation_rejects_invalid_rules() {
+    #[tokio::test]
+    async fn test_binding_rule_validation_rejects_invalid_rules() {
         let valid = BindingRuleRequest {
             description: None,
             auth_method: "oidc".to_string(),
@@ -5916,7 +6025,7 @@ service_prefix "web" { policy = "read" }
 
     #[tokio::test]
     async fn test_templated_policy_bind_vars_accept_sdk_name_key() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let config = HashMap::from([(
             "ClaimMappings".to_string(),
             serde_json::json!({"service": "service"}),
@@ -5943,7 +6052,7 @@ service_prefix "web" { policy = "read" }
         service.create_binding_rule(request).await;
 
         let claims = HashMap::from([("service".to_string(), serde_json::json!("api"))]);
-        let bindings = apply_oidc_binding_rules(&service, &method, &claims, "dc1");
+        let bindings = apply_oidc_binding_rules(&service, &method, &claims, "dc1").await;
         assert_eq!(bindings.templated_policies.len(), 1);
         assert_eq!(
             bindings.templated_policies[0].template_name,
@@ -5960,7 +6069,7 @@ service_prefix "web" { policy = "read" }
 
     #[tokio::test]
     async fn test_binding_rules_apply_policy_and_role_with_claims() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let config = HashMap::from([(
             "ClaimMappings".to_string(),
             serde_json::json!({"svc": "service"}),
@@ -6014,7 +6123,7 @@ service_prefix "web" { policy = "read" }
             .await;
 
         let claims = HashMap::from([("service".to_string(), serde_json::json!("API"))]);
-        let bindings = apply_oidc_binding_rules(&service, &method, &claims, "dc1");
+        let bindings = apply_oidc_binding_rules(&service, &method, &claims, "dc1").await;
         assert_eq!(bindings.policies, vec![policy.id.clone()]);
         assert_eq!(bindings.roles, vec![role.id.clone()]);
         assert!(
@@ -6025,7 +6134,7 @@ service_prefix "web" { policy = "read" }
 
     #[tokio::test]
     async fn test_binding_rules_grant_node_identity_and_node_template() {
-        let service = AclService::new();
+        let service = AclService::new().await;
         let config = HashMap::from([(
             "ClaimMappings".to_string(),
             serde_json::json!({"node": "node"}),
@@ -6058,7 +6167,7 @@ service_prefix "web" { policy = "read" }
         }
 
         let claims = HashMap::from([("node".to_string(), serde_json::json!("NODE-A"))]);
-        let bindings = apply_oidc_binding_rules(&service, &method, &claims, "dc2");
+        let bindings = apply_oidc_binding_rules(&service, &method, &claims, "dc2").await;
         assert_eq!(bindings.node_identities.len(), 1);
         assert_eq!(bindings.node_identities[0].node_name, "node-a");
         assert_eq!(bindings.node_identities[0].datacenter, "dc2");
@@ -6087,17 +6196,20 @@ service_prefix "web" { policy = "read" }
         assert!(
             service
                 .authorize_with_level(&token, ResourceType::Node, "node-a", AccessLevel::Write)
+                .await
                 .allowed
         );
         assert!(
             service
                 .authorize_with_level(&token, ResourceType::Node, "other", AccessLevel::Read)
+                .await
                 .allowed,
             "node identity grants catalog-wide node read"
         );
         assert!(
             !service
                 .authorize_with_level(&token, ResourceType::Node, "other", AccessLevel::Write)
+                .await
                 .allowed
         );
     }

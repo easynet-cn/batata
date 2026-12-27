@@ -280,13 +280,14 @@ impl ConsulPlugin {
     /// `ConsulResultHandler`: health-check state transitions bump the index on
     /// that instance, and blocking queries observe the index on this one. Two
     /// separate instances would silently break `WaitIndex` on `/v1/health/*`.
-    fn build_inner_standalone(
+    async fn build_inner_standalone(
         &self,
         naming_store: Arc<crate::naming_store::ConsulNamingStore>,
         registry: Arc<InstanceCheckRegistry>,
         index_provider: ConsulIndexProvider,
         shared_db: Arc<DB>,
         db_dir: Option<Arc<tempfile::TempDir>>,
+        store: Option<Arc<dyn crate::store::ConsulStore>>,
     ) -> ConsulPluginInner {
         let lock_delay = ConsulLockDelay::default();
         // Share one persistent RocksDB between session and KV services.
@@ -294,11 +295,18 @@ impl ConsulPlugin {
         // KV lock acquisition writes; if the two services owned separate DBs
         // that index was invisible and destroying a session left KV locks held,
         // so Go SDK lock monitors never saw the leader channel close.
-        let session = ConsulSessionService::with_rocks(shared_db.clone())
-            .with_node_name(self.dc_config.node_name.clone())
-            .with_lock_delay(lock_delay.clone())
-            .with_index_provider(index_provider.clone());
-        let kv = ConsulKVService::with_rocks(shared_db.clone())
+        let session = match store.clone() {
+            Some(store) => ConsulSessionService::with_store(shared_db.clone(), store),
+            None => ConsulSessionService::with_rocks(shared_db.clone()),
+        }
+        .with_node_name(self.dc_config.node_name.clone())
+        .with_lock_delay(lock_delay.clone())
+        .with_index_provider(index_provider.clone());
+        let mut kv = ConsulKVService::with_rocks(shared_db.clone());
+        if let Some(store) = store.clone() {
+            kv = kv.with_store(store);
+        }
+        let kv = kv
             .with_lock_delay(lock_delay)
             .with_index_provider(index_provider.clone());
         let check_index = Arc::new(crate::check_index::ConsulCheckIndex::new());
@@ -328,10 +336,22 @@ impl ConsulPlugin {
             acl: if self.config.acl_enabled {
                 let default_policy = RulePolicy::parse_default(&self.config.acl_default_policy)
                     .unwrap_or(RulePolicy::Deny);
-                AclService::with_rocks_and_token(
-                    shared_db.clone(),
-                    self.config.initial_management_token.clone(),
-                )
+                match store.as_ref() {
+                    Some(store) => {
+                        AclService::with_store_and_token(
+                            store.clone(),
+                            self.config.initial_management_token.clone(),
+                        )
+                        .await
+                    }
+                    None => {
+                        AclService::with_rocks_and_token(
+                            shared_db.clone(),
+                            self.config.initial_management_token.clone(),
+                        )
+                        .await
+                    }
+                }
                 .with_default_policy(default_policy)
             } else {
                 AclService::disabled()
@@ -358,7 +378,11 @@ impl ConsulPlugin {
     }
 
     /// Build inner services with Raft-replicated RocksDB storage (cluster mode).
-    fn build_inner_cluster(
+    ///
+    /// With `store` attached (`ExternalDb` cluster), catalog/health/service
+    /// state stays in Raft+RocksDB while KV/Session/ACL/Indexes use the shared
+    /// external database directly on every node.
+    async fn build_inner_cluster(
         &self,
         naming_store: Arc<crate::naming_store::ConsulNamingStore>,
         registry: Arc<InstanceCheckRegistry>,
@@ -367,13 +391,24 @@ impl ConsulPlugin {
         table_index: ConsulTableIndex,
         connect_ca: ConsulConnectCAService,
         lock_delay: ConsulLockDelay,
+        store: Option<Arc<dyn crate::store::ConsulStore>>,
     ) -> ConsulPluginInner {
         let index_provider: ConsulIndexProvider = table_index;
-        let session = ConsulSessionService::with_raft(db.clone(), consul_raft.clone())
+        let mut session = ConsulSessionService::with_raft(db.clone(), consul_raft.clone())
             .with_node_name(self.dc_config.node_name.clone())
             .with_lock_delay(lock_delay.clone());
-        let kv =
+        if let Some(ref store) = store {
+            session = session
+                .attach_store(store.clone())
+                .with_index_provider(index_provider.clone());
+        }
+        let mut kv =
             ConsulKVService::with_raft(db.clone(), consul_raft.clone()).with_lock_delay(lock_delay);
+        if let Some(ref store) = store {
+            kv = kv
+                .with_store(store.clone())
+                .with_index_provider(index_provider.clone());
+        }
         let check_index = Arc::new(crate::check_index::ConsulCheckIndex::new());
 
         // Restoring here rather than at the call site keeps the recovery
@@ -409,11 +444,23 @@ impl ConsulPlugin {
             acl: if self.config.acl_enabled {
                 let default_policy = RulePolicy::parse_default(&self.config.acl_default_policy)
                     .unwrap_or(RulePolicy::Deny);
-                AclService::with_raft_and_token(
-                    db.clone(),
-                    consul_raft.clone(),
-                    self.config.initial_management_token.clone(),
-                )
+                match store.as_ref() {
+                    Some(store) => {
+                        AclService::with_store_and_token(
+                            store.clone(),
+                            self.config.initial_management_token.clone(),
+                        )
+                        .await
+                    }
+                    None => {
+                        AclService::with_raft_and_token(
+                            db.clone(),
+                            consul_raft.clone(),
+                            self.config.initial_management_token.clone(),
+                        )
+                        .await
+                    }
+                }
                 .with_default_policy(default_policy)
             } else {
                 AclService::disabled()
@@ -465,7 +512,7 @@ impl ConsulPlugin {
     /// compatibility with `consul_init.rs`.
     ///
     /// If `naming_store` is provided, uses it. Otherwise creates a new one.
-    pub fn new(
+    pub async fn new(
         naming_store: Option<Arc<crate::naming_store::ConsulNamingStore>>,
         registry: Arc<InstanceCheckRegistry>,
         acl_enabled: bool,
@@ -493,13 +540,16 @@ impl ConsulPlugin {
         // Legacy constructor has no data dir; keep the historical temporary
         // storage (and its owning directory) for backward compatibility.
         let (db, db_dir) = crate::kv::open_temp_consul_db();
-        let inner = plugin.build_inner_standalone(
-            naming_store,
-            registry,
-            ConsulIndexProvider::new(),
-            db,
-            Some(db_dir),
-        );
+        let inner = plugin
+            .build_inner_standalone(
+                naming_store,
+                registry,
+                ConsulIndexProvider::new(),
+                db,
+                Some(db_dir),
+                None,
+            )
+            .await;
         let _ = plugin.inner.set(inner);
         plugin
     }
@@ -511,7 +561,7 @@ impl ConsulPlugin {
     ///
     /// Uses `ConsulRaftWriter` to route Consul writes through the core Raft group
     /// via `PluginWrite` instead of a separate Consul-only Raft.
-    pub fn with_consul_raft(
+    pub async fn with_consul_raft(
         naming_store: Option<Arc<crate::naming_store::ConsulNamingStore>>,
         registry: Arc<InstanceCheckRegistry>,
         acl_enabled: bool,
@@ -541,15 +591,18 @@ impl ConsulPlugin {
 
         let connect_ca = ConsulConnectCAService::with_raft(db.clone(), consul_raft.clone())
             .with_datacenter(plugin.dc_config.datacenter.clone());
-        let inner = plugin.build_inner_cluster(
-            naming_store,
-            registry,
-            db,
-            consul_raft,
-            table_index,
-            connect_ca,
-            ConsulLockDelay::default(),
-        );
+        let inner = plugin
+            .build_inner_cluster(
+                naming_store,
+                registry,
+                db,
+                consul_raft,
+                table_index,
+                connect_ca,
+                ConsulLockDelay::default(),
+                None,
+            )
+            .await;
         let _ = plugin.inner.set(inner);
         plugin
     }
@@ -725,33 +778,124 @@ impl ProtocolAdapterPlugin for ConsulPlugin {
             consul_result_handler.clone() as Arc<dyn batata_plugin::HealthCheckResultHandler>
         ));
 
+        // Isolated unit tests may omit the storage mode; default to the
+        // historical embedded standalone path in that case. Production
+        // wiring always inserts STORAGE_MODE before plugin init.
+        let storage_mode = ctx
+            .get::<batata_persistence::model::StorageMode>(context_keys::STORAGE_MODE)
+            .map(|mode| *mode)
+            .unwrap_or(batata_persistence::model::StorageMode::StandaloneEmbedded);
+        let db_backed = storage_mode == batata_persistence::model::StorageMode::ExternalDb;
+
         let mut inner = if is_cluster {
+            let store = if db_backed {
+                let db_conn = ctx
+                    .get::<sea_orm::DatabaseConnection>(context_keys::DATABASE)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Consul ExternalDb storage requires '{}'",
+                            context_keys::DATABASE
+                        )
+                    })?;
+                crate::migration::run_consul_migrations_with_lock(db_conn.as_ref())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Consul database migrations failed: {}", e))?;
+                let store: Arc<dyn crate::store::ConsulStore> = Arc::new(
+                    crate::store::sql::SqlConsulStore::new((*db_conn).clone())
+                        .await
+                        .map_err(|e| {
+                            anyhow::anyhow!("Consul SQL store initialization failed: {}", e)
+                        })?,
+                );
+                Some(store)
+            } else {
+                None
+            };
             self.init_cluster(
                 raft_node.clone(),
                 consul_naming_store,
                 consul_registry,
                 (*consul_index_provider).clone(),
+                store,
             )
             .await?
         } else {
-            let data_dir = ctx.get_required::<String>(context_keys::DATA_DIR)?;
-            let db = crate::kv::open_persistent_consul_db(&data_dir).map_err(|e| {
-                anyhow::anyhow!("Consul standalone storage initialization failed: {}", e)
-            })?;
-            consul_index_provider
-                .attach_db(db.clone())
-                .map_err(|e| anyhow::anyhow!("failed to restore Consul table indexes: {e}"))?;
-            tracing::info!(
-                "Consul standalone state persisted under {}/consul",
-                data_dir
-            );
-            self.build_inner_standalone(
-                consul_naming_store,
-                consul_registry,
-                (*consul_index_provider).clone(),
-                db,
-                None,
-            )
+            match storage_mode {
+                batata_persistence::model::StorageMode::ExternalDb => {
+                    let db_conn = ctx
+                        .get::<sea_orm::DatabaseConnection>(context_keys::DATABASE)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Consul ExternalDb storage requires '{}'",
+                                context_keys::DATABASE
+                            )
+                        })?;
+                    crate::migration::run_consul_migrations_with_lock(db_conn.as_ref())
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Consul database migrations failed: {}", e))?;
+                    let store: Arc<dyn crate::store::ConsulStore> = Arc::new(
+                        crate::store::sql::SqlConsulStore::new((*db_conn).clone())
+                            .await
+                            .map_err(|e| {
+                                anyhow::anyhow!("Consul SQL store initialization failed: {}", e)
+                            })?,
+                    );
+                    consul_index_provider
+                        .attach_store(store.clone())
+                        .await
+                        .map_err(|e| {
+                            anyhow::anyhow!("failed to restore Consul table indexes: {e}")
+                        })?;
+                    tracing::info!(
+                        "Consul standalone state persisted in the shared external database"
+                    );
+                    // Consul state lives in the shared external database; no
+                    // plugin-owned RocksDB is needed.
+                    let (placeholder_db, placeholder_dir) = crate::kv::open_temp_consul_db();
+                    self.build_inner_standalone(
+                        consul_naming_store,
+                        consul_registry,
+                        (*consul_index_provider).clone(),
+                        placeholder_db,
+                        Some(placeholder_dir),
+                        Some(store),
+                    )
+                    .await
+                }
+                _ => {
+                    // Embedded standalone shares the core RocksDB instance so
+                    // Consul state lives beside the rest of the server data.
+                    // Fall back to the legacy plugin-owned DB when the core
+                    // handle is not exposed.
+                    let (db, source) = match ctx.get::<rocksdb::DB>(context_keys::ROCKS_DB) {
+                        Some(db) => (db, "shared core RocksDB".to_string()),
+                        None => {
+                            let data_dir = ctx.get_required::<String>(context_keys::DATA_DIR)?;
+                            let db =
+                                crate::kv::open_persistent_consul_db(&data_dir).map_err(|e| {
+                                    anyhow::anyhow!(
+                                        "Consul standalone storage initialization failed: {}",
+                                        e
+                                    )
+                                })?;
+                            (db, format!("{}/consul", data_dir))
+                        }
+                    };
+                    consul_index_provider.attach_db(db.clone()).map_err(|e| {
+                        anyhow::anyhow!("failed to restore Consul table indexes: {e}")
+                    })?;
+                    tracing::info!("Consul standalone state persisted in {}", source);
+                    self.build_inner_standalone(
+                        consul_naming_store,
+                        consul_registry,
+                        (*consul_index_provider).clone(),
+                        db,
+                        None,
+                        None,
+                    )
+                    .await
+                }
+            }
         };
 
         // Set cluster manager for cluster-aware Consul endpoints
@@ -1208,6 +1352,7 @@ impl ConsulPlugin {
         consul_naming_store: Arc<crate::naming_store::ConsulNamingStore>,
         consul_registry: Arc<InstanceCheckRegistry>,
         index_provider: ConsulTableIndex,
+        store: Option<Arc<dyn crate::store::ConsulStore>>,
     ) -> anyhow::Result<ConsulPluginInner> {
         let Some(core_raft) = raft_node else {
             return Err(anyhow::anyhow!(
@@ -1218,21 +1363,41 @@ impl ConsulPlugin {
         // Reuse the caller-supplied table index so it stays shared with the
         // ConsulResultHandler (see `build_inner_standalone`).
         let table_index = index_provider;
+        let db_backed_cfs = store.is_some();
 
         // Attach durable storage before the FSM can apply any entry. This is
         // the upstream-equivalent `index` table restore: X-Consul-Index must
         // continue from the last committed value after a full restart.
+        // In `ExternalDb` mode all `consul_indexes` live in the DB, while the
+        // Raft apply hook still persists Raft-owned table indexes through the
+        // SQL `IndexSink`.
         let db = core_raft.db();
-        table_index
-            .attach_db(db.clone())
-            .map_err(|e| anyhow::anyhow!("failed to restore Consul table indexes: {e}"))?;
+        match store.as_ref() {
+            Some(store) => {
+                table_index
+                    .attach_store(store.clone())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("failed to restore Consul table indexes: {e}"))?;
+                tracing::info!(
+                    "Consul cluster hybrid storage: catalog/health/service state in Raft+RocksDB, KV/Session/ACL/Indexes in shared external database"
+                );
+            }
+            None => {
+                table_index
+                    .attach_db(db.clone())
+                    .map_err(|e| anyhow::anyhow!("failed to restore Consul table indexes: {e}"))?;
+            }
+        }
 
         // Create the plugin handler and capture its apply-hook slot before
         // the handler is moved into the Raft state machine. The slot is a
         // shared `Arc<RwLock<_>>`, so installing the concrete hook after
         // registration is still visible to the handler inside Raft.
         let plugin_handler =
-            crate::raft::plugin_handler::ConsulRaftPluginHandler::new_arc(table_index.clone());
+            crate::raft::plugin_handler::ConsulRaftPluginHandler::new_arc_with_db_backed_cfs(
+                table_index.clone(),
+                db_backed_cfs,
+            );
         let apply_hook_slot = plugin_handler.apply_hook();
 
         if let Err(e) = core_raft.register_plugin(plugin_handler).await {
@@ -1253,9 +1418,12 @@ impl ConsulPlugin {
         // session destroys on every node, and the leader-side write guard
         // enforces them before accepting a reacquire.
         let lock_delay = ConsulLockDelay::default();
-        let guard: Arc<dyn batata_consistency::raft::RaftWriteGuard> = Arc::new(
-            crate::lock_delay::ConsulLockDelayGuard::new(lock_delay.clone(), db.clone()),
-        );
+        let mut lock_delay_guard =
+            crate::lock_delay::ConsulLockDelayGuard::new(lock_delay.clone(), db.clone());
+        if let Some(ref store) = store {
+            lock_delay_guard = lock_delay_guard.with_store(store.clone());
+        }
+        let guard: Arc<dyn batata_consistency::raft::RaftWriteGuard> = Arc::new(lock_delay_guard);
         core_raft.register_write_guard(guard).await;
 
         // Install the apply-back hook: when the state machine applies a
@@ -1281,15 +1449,18 @@ impl ConsulPlugin {
         // so we only need to replay what was already committed.
         replay_catalog_from_db(&db, &consul_naming_store);
 
-        Ok(self.build_inner_cluster(
-            consul_naming_store,
-            consul_registry,
-            db,
-            consul_writer,
-            table_index,
-            connect_ca,
-            lock_delay,
-        ))
+        Ok(self
+            .build_inner_cluster(
+                consul_naming_store,
+                consul_registry,
+                db,
+                consul_writer,
+                table_index,
+                connect_ca,
+                lock_delay,
+                store,
+            )
+            .await)
     }
 }
 
@@ -1377,10 +1548,10 @@ mod tests {
     use super::*;
     use batata_plugin::HealthCheckResultHandler;
 
-    #[test]
-    fn test_consul_plugin_trait_impl() {
+    #[tokio::test]
+    async fn test_consul_plugin_trait_impl() {
         // Verify ProtocolAdapterPlugin is correctly implemented
-        let plugin = create_test_plugin();
+        let plugin = create_test_plugin().await;
         assert_eq!(ProtocolAdapterPlugin::name(&plugin), "consul-compatibility");
         assert_eq!(plugin.protocol(), "consul");
         assert!(plugin.is_enabled());
@@ -1389,7 +1560,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_consul_plugin_lifecycle() {
-        let plugin = create_test_plugin();
+        let plugin = create_test_plugin().await;
         assert_eq!(ProtocolAdapterPlugin::name(&plugin), "consul-compatibility");
         let mut ctx = batata_plugin::PluginContext::new();
         ctx.insert(context_keys::IS_CLUSTER, Arc::new(false));
@@ -1398,8 +1569,8 @@ mod tests {
         assert_eq!(plugin.default_port(), 8500);
     }
 
-    #[test]
-    fn test_consul_plugin_from_plugin_config() {
+    #[tokio::test]
+    async fn test_consul_plugin_from_plugin_config() {
         let config = ConsulPluginConfig {
             enabled: true,
             dc_config: ConsulDatacenterConfig::new("dc1".to_string()),
@@ -1441,6 +1612,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn embedded_standalone_shares_core_rocksdb() {
+        let (db, _dir) = crate::kv::open_temp_consul_db();
+        let plugin = create_uninitialized_plugin();
+        let mut ctx = batata_plugin::PluginContext::new();
+        ctx.insert(context_keys::IS_CLUSTER, Arc::new(false));
+        ctx.insert(
+            context_keys::STORAGE_MODE,
+            Arc::new(batata_persistence::model::StorageMode::StandaloneEmbedded),
+        );
+        ctx.insert(context_keys::ROCKS_DB, db.clone());
+        plugin
+            .init(&ctx)
+            .await
+            .expect("embedded standalone init must use shared core RocksDB");
+
+        plugin
+            .kv()
+            .try_put("shared/key".into(), "value", None)
+            .await
+            .expect("write to shared core DB");
+        let cf = db
+            .cf_handle(crate::constants::CF_CONSUL_KV)
+            .expect("KV column family must exist on shared DB");
+        let stored = db
+            .get_cf(cf, b"shared/key")
+            .expect("read shared DB")
+            .expect("KV row must be visible in the shared core RocksDB");
+        assert!(
+            std::str::from_utf8(&stored).unwrap().contains("shared/key"),
+            "row must contain the written key"
+        );
+    }
+
+    #[tokio::test]
     async fn standalone_kv_survives_plugin_restart() {
         use base64::Engine as _;
 
@@ -1474,6 +1679,7 @@ mod tests {
             .inner()
             .kv
             .get("restart/key")
+            .await
             .expect("KV must survive a standalone restart");
         assert_eq!(
             base64::engine::general_purpose::STANDARD
@@ -1483,8 +1689,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn standalone_inner_shares_caller_index_provider() {
+    #[tokio::test]
+    async fn standalone_inner_shares_caller_index_provider() {
         // Regression: `build_inner_standalone` used to create its own
         // `ConsulIndexProvider`, so the index that `ConsulResultHandler`
         // bumps on health transitions was a *different* instance from the one
@@ -1506,7 +1712,9 @@ mod tests {
         ));
 
         let (db, db_dir) = crate::kv::open_temp_consul_db();
-        let inner = plugin.build_inner_standalone(store, registry, index.clone(), db, Some(db_dir));
+        let inner = plugin
+            .build_inner_standalone(store, registry, index.clone(), db, Some(db_dir), None)
+            .await;
 
         let before = inner
             .index_provider
@@ -1546,7 +1754,9 @@ mod tests {
         ));
 
         let (db, db_dir) = crate::kv::open_temp_consul_db();
-        let inner = plugin.build_inner_standalone(store, registry, index, db, Some(db_dir));
+        let inner = plugin
+            .build_inner_standalone(store, registry, index, db, Some(db_dir), None)
+            .await;
 
         let session = inner
             .session
@@ -1572,27 +1782,28 @@ mod tests {
         let pair = inner
             .kv
             .get("standalone/lock")
+            .await
             .expect("released key must survive");
         assert!(
             pair.session.is_none(),
             "session destroy must clear the KV lock holder (shared DB)"
         );
-        assert!(inner.session.get_session(&session.id).is_none());
+        assert!(inner.session.get_session(&session.id).await.is_none());
     }
 
     #[tokio::test]
     async fn test_consul_plugin_double_init_legacy() {
         // Legacy constructor already initializes inner; init() should be a no-op
-        let plugin = create_test_plugin();
+        let plugin = create_test_plugin().await;
         let mut ctx = batata_plugin::PluginContext::new();
         ctx.insert(context_keys::IS_CLUSTER, Arc::new(false));
         assert!(plugin.init(&ctx).await.is_ok());
         // Should not panic or error
     }
 
-    #[test]
-    fn test_consul_plugin_state_provider() {
-        let plugin = create_test_plugin();
+    #[tokio::test]
+    async fn test_consul_plugin_state_provider() {
+        let plugin = create_test_plugin().await;
         let state = plugin.plugin_state();
         assert_eq!(state.get("consul_enabled"), Some(&Some("true".to_string())));
         assert_eq!(state.get("consul_port"), Some(&Some("8500".to_string())));
@@ -1604,8 +1815,8 @@ mod tests {
         assert_eq!(state.len(), 4);
     }
 
-    #[test]
-    fn test_consul_plugin_state_provider_disabled() {
+    #[tokio::test]
+    async fn test_consul_plugin_state_provider_disabled() {
         let config = ConsulPluginConfig {
             enabled: false,
             dc_config: ConsulDatacenterConfig::new("dc1".to_string()),
@@ -1624,7 +1835,7 @@ mod tests {
     /// explicit abort the loop keeps running after the plugin is stopped.
     #[tokio::test]
     async fn test_shutdown_aborts_background_tasks() {
-        let plugin = create_test_plugin();
+        let plugin = create_test_plugin().await;
 
         // Stand-in for one of the long-lived loops. Its oneshot sender is
         // dropped (and `rx` resolves) only when the task is actually aborted.
@@ -1662,7 +1873,7 @@ mod tests {
     async fn test_xds_shutdown_senders_survive_startup() {
         use tokio::sync::oneshot::error::TryRecvError;
 
-        let plugin = create_test_plugin();
+        let plugin = create_test_plugin().await;
         let (bridge_tx, mut bridge_rx) = tokio::sync::oneshot::channel::<()>();
         let (grpc_tx, mut grpc_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -1771,10 +1982,10 @@ mod tests {
         );
     }
 
-    fn create_test_plugin() -> ConsulPlugin {
+    async fn create_test_plugin() -> ConsulPlugin {
         let naming = Arc::new(batata_naming::service::NamingService::new());
         let registry = Arc::new(InstanceCheckRegistry::with_naming_service(naming));
         let dc_config = ConsulDatacenterConfig::new("dc1".to_string());
-        ConsulPlugin::new(None, registry, false, dc_config)
+        ConsulPlugin::new(None, registry, false, dc_config).await
     }
 }

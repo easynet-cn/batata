@@ -377,12 +377,14 @@ pub async fn register_service(
     let registration = body.into_inner();
 
     // Check ACL authorization for service write
-    let authz = acl_service.authorize_request(
-        &req,
-        ResourceType::Service,
-        &registration.name,
-        true, // write access required
-    );
+    let authz = acl_service
+        .authorize_request(
+            &req,
+            ResourceType::Service,
+            &registration.name,
+            true, // write access required
+        )
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -626,12 +628,14 @@ pub async fn deregister_service(
     let namespace = dc_config.resolve_ns(&query.ns);
 
     // Check ACL authorization for service write (deregister requires write)
-    let authz = acl_service.authorize_request(
-        &req,
-        ResourceType::Service,
-        &service_id,
-        true, // write access required
-    );
+    let authz = acl_service
+        .authorize_request(
+            &req,
+            ResourceType::Service,
+            &service_id,
+            true, // write access required
+        )
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -699,7 +703,7 @@ pub async fn list_services(
     // service:read and sets X-Consul-Results-Filtered-By-ACLs when rows are
     // removed for a non-anonymous token. A supplied invalid/expired token fails
     // closed. Replace the previous blanket allow/deny gate.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
     if list_filter.invalid_token() {
         return HttpResponse::Forbidden()
             .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
@@ -719,9 +723,11 @@ pub async fn list_services(
 
     // ACL filtering happens BEFORE bexpr filtering (security: a caller must
     // not be able to run expressions on data they are not allowed to see).
-    list_filter.retain_map_by(&mut services, ResourceType::Service, |_, svc| {
-        svc.service.clone()
-    });
+    list_filter
+        .retain_map_by(&mut services, ResourceType::Service, |_, svc| {
+            svc.service.clone()
+        })
+        .await;
 
     // Apply bexpr filter expression if present (?filter=)
     if let Some(ref filter_expr) = query.filter {
@@ -764,12 +770,14 @@ pub async fn get_service(
     let namespace = dc_config.resolve_ns(&query.ns);
 
     // Check ACL authorization for service read
-    let authz = acl_service.authorize_request(
-        &req,
-        ResourceType::Service,
-        &service_id,
-        false, // read access only
-    );
+    let authz = acl_service
+        .authorize_request(
+            &req,
+            ResourceType::Service,
+            &service_id,
+            false, // read access only
+        )
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -866,7 +874,9 @@ pub async fn agent_health_service_by_id(
     let service_id = path.into_inner();
     let namespace = dc_config.resolve_ns(&query.ns);
 
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, &service_id, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, &service_id, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -936,7 +946,9 @@ pub async fn agent_health_service_by_name(
     let service_name = path.into_inner();
     let namespace = dc_config.resolve_ns(&query.ns);
 
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, &service_name, false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, &service_name, false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1024,12 +1036,14 @@ pub async fn set_service_maintenance(
         .unwrap_or_else(|| "Maintenance".to_string());
 
     // Check ACL authorization for service write (maintenance requires write)
-    let authz = acl_service.authorize_request(
-        &req,
-        ResourceType::Service,
-        &service_id,
-        true, // write access required
-    );
+    let authz = acl_service
+        .authorize_request(
+            &req,
+            ResourceType::Service,
+            &service_id,
+            true, // write access required
+        )
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1114,7 +1128,7 @@ pub async fn get_agent_members(
 ) -> HttpResponse {
     // Upstream filters cluster members per entry by node:read and emits the
     // filtered header when rows are removed for a non-anonymous token.
-    let mut list_filter = ListAclFilter::new(&acl_service, &req);
+    let mut list_filter = ListAclFilter::new(&acl_service, &req).await;
     if list_filter.invalid_token() {
         return HttpResponse::Forbidden()
             .consul_error(ConsulError::new("ACL token not found, expired, or invalid"));
@@ -1162,7 +1176,9 @@ pub async fn get_agent_members(
         })
         .collect();
 
-    list_filter.retain_vec(&mut members, ResourceType::Node, |m| m.name.as_str());
+    list_filter
+        .retain_vec(&mut members, ResourceType::Node, |m| m.name.as_str())
+        .await;
     let meta = list_filter.finish(ConsulResponseMeta::new(
         index_provider.current_index(ConsulTable::Catalog),
     ));
@@ -1181,7 +1197,9 @@ pub async fn get_agent_self(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Check ACL authorization for agent read
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1370,7 +1388,9 @@ pub async fn get_agent_host(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Check ACL authorization for agent read
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1503,7 +1523,9 @@ pub async fn agent_join(
     let address = path.into_inner();
 
     // Check ACL authorization for agent write
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1526,7 +1548,9 @@ pub async fn agent_leave(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Check ACL authorization for agent write
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1547,7 +1571,9 @@ pub async fn agent_force_leave(
     let node = path.into_inner();
 
     // Check ACL authorization for agent write
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1583,7 +1609,9 @@ pub async fn agent_reload(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Check ACL authorization for agent write
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1677,7 +1705,9 @@ pub async fn agent_maintenance(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Check ACL authorization for agent write
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1729,7 +1759,9 @@ pub async fn get_agent_metrics(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Check ACL authorization for agent read
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -1964,7 +1996,9 @@ pub async fn agent_monitor(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     // Check ACL authorization for agent read
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -2120,7 +2154,9 @@ pub async fn agent_metrics_stream(
     dc_config: web::Data<ConsulDatacenterConfig>,
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", false);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", false)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
@@ -2175,7 +2211,9 @@ pub async fn update_agent_token(
     let token_type = path.into_inner();
 
     // Check ACL authorization for agent write
-    let authz = acl_service.authorize_request(&req, ResourceType::Agent, "", true);
+    let authz = acl_service
+        .authorize_request(&req, ResourceType::Agent, "", true)
+        .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
