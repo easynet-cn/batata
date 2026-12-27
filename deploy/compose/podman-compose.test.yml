@@ -51,7 +51,7 @@ services:
     ports:
       - "5433:5432"
     volumes:
-      - postgres-test-data:/var/lib/postgresql/data
+      - postgres-test-data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U batata -d batata_test"]
       interval: 10s

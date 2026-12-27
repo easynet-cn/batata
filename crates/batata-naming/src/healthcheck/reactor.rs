@@ -52,6 +52,19 @@ fn within_check_task_cap(live_handles: usize) -> bool {
     live_handles < MAX_CHECK_TASKS
 }
 
+/// Uniform initial phase in `[0, interval)`, matching upstream Consul
+/// `lib.RandomStagger(intv)` used by `CheckMonitor.run()`
+/// (`consul/agent/checks/check.go:110`, `consul/lib/cluster.go:44`).
+/// Zero intervals return zero without panicking on an empty range.
+fn registry_check_stagger(interval: Duration) -> Duration {
+    let nanos = interval.as_nanos().min(u64::MAX as u128) as u64;
+    if nanos > 0 {
+        Duration::from_nanos(rand::random_range(0..nanos))
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// Health check reactor message
 #[derive(Debug)]
 pub enum ReactorMessage {
@@ -378,6 +391,23 @@ impl HealthCheckReactor {
 
                             let handle = tokio::spawn(async move {
                                 let task = RegistryCheckTask::new(check_key, reg_clone);
+
+                                // Upstream Consul `CheckMonitor.run()` starts
+                                // with `lib.RandomStagger(c.Interval)` — a
+                                // uniform draw in `[0, interval)` — before
+                                // entering the fixed `time.After(c.Interval)`
+                                // loop (`consul/agent/checks/check.go:110`).
+                                // Without this initial phase spread, all 50K
+                                // checks registered during a ramp fire in lock-
+                                // step every interval, producing synchronized
+                                // probe bursts and worst-case fault-detection
+                                // alignment.
+                                let initial_pause = task
+                                    .interval()
+                                    .map(registry_check_stagger)
+                                    .unwrap_or(Duration::ZERO);
+                                tokio::time::sleep(initial_pause).await;
+
                                 loop {
                                     // `None` means the check was removed from the
                                     // registry while we were sleeping.
@@ -1142,6 +1172,16 @@ mod tests {
     }
 
     use batata_core::service::distro::DistroMapper;
+
+    #[test]
+    fn registry_check_stagger_stays_within_upstream_random_stagger_range() {
+        let interval = Duration::from_secs(15);
+        for _ in 0..64 {
+            let pause = registry_check_stagger(interval);
+            assert!(pause < interval, "stagger must be in [0, interval)");
+        }
+        assert_eq!(registry_check_stagger(Duration::ZERO), Duration::ZERO);
+    }
 
     fn phase0_task(ip: &str, port: i32, config: Arc<HealthCheckConfig>) -> HealthCheckTask {
         let naming = Arc::new(NamingService::default());

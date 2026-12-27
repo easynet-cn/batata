@@ -52,6 +52,23 @@ async fn maybe_block(index_provider: &ConsulIndexProvider, index: Option<u64>, w
     }
 }
 
+/// Service-scoped blocking wait for `/v1/health/service/{name}`.
+/// Matches upstream's memdb watch on the queried service so a check flip on
+/// another service does not wake thousands of unrelated long-polls.
+async fn maybe_block_service(
+    index_provider: &ConsulIndexProvider,
+    service: &str,
+    index: Option<u64>,
+    wait: Option<&str>,
+) {
+    if let Some(target_index) = index {
+        let timeout = wait.and_then(ConsulIndexProvider::parse_wait_duration);
+        index_provider
+            .wait_for_catalog_service_change(service, target_index, timeout)
+            .await;
+    }
+}
+
 /// Callback type for scheduling active health checks in the reactor.
 pub type CheckScheduler = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -1275,8 +1292,14 @@ pub async fn get_service_health(
         }
     };
 
-    // Handle blocking query wait
-    maybe_block(&index_provider, query.index, query.wait.as_deref()).await;
+    // Handle service-scoped blocking query wait
+    maybe_block_service(
+        &index_provider,
+        &service_name,
+        query.index,
+        query.wait.as_deref(),
+    )
+    .await;
 
     // Upstream `filterCheckServiceNodes` drops instances on nodes the token
     // cannot read (node:read), after the service-level gate has passed.

@@ -2261,7 +2261,14 @@ pub fn open_persistent_consul_db(data_dir: &str) -> anyhow::Result<Arc<DB>> {
     db_opts.create_if_missing(true);
     db_opts.create_missing_column_families(true);
 
-    let cf_opts = rocksdb::Options::default();
+    // Consul opens 16 column families. RocksDB's default 32 MB block cache
+    // per CF would let cache memory grow to ~512 MB on top of 10K long-poll
+    // tasks at C2 scale. Share one bounded 128 MB LRU cache across all CFs.
+    let cache = rocksdb::Cache::new_lru_cache(128 * 1024 * 1024);
+    let mut table_opts = rocksdb::BlockBasedOptions::default();
+    table_opts.set_block_cache(&cache);
+    let mut cf_opts = rocksdb::Options::default();
+    cf_opts.set_block_based_table_factory(&table_opts);
     let cfs = crate::constants::CONSUL_COLUMN_FAMILIES
         .iter()
         .map(|name| rocksdb::ColumnFamilyDescriptor::new(*name, cf_opts.clone()))

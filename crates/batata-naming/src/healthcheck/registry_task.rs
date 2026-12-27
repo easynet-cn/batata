@@ -56,7 +56,18 @@ impl RegistryCheckTask {
             }
             CheckType::Http => {
                 let url = config.http_url.as_deref().unwrap_or(&default_http_url);
-                execute_http_check(url, config.timeout, config.tls_skip_verify).await
+                let (status, output) =
+                    execute_http_check(url, config.timeout, config.tls_skip_verify).await;
+                let response_time_ms = start.elapsed().as_millis() as u64;
+                self.registry
+                    .update_check_result_with_status(
+                        &self.check_key,
+                        status,
+                        output,
+                        response_time_ms,
+                    )
+                    .await;
+                return;
             }
             CheckType::Grpc => {
                 let addr = config.grpc_addr.as_deref().unwrap_or(&default_tcp_addr);
@@ -175,37 +186,46 @@ fn http_check_client(tls_skip_verify: bool) -> &'static reqwest::Client {
     })
 }
 
+/// Upstream Consul HTTP check classification
+/// (`consul/agent/checks/check.go:505-517`): 2xx = Passing, 429 = Warning,
+/// everything else (including 3xx) = Critical.
+fn http_status_to_check_status(code: u16) -> CheckStatus {
+    if (200..=299).contains(&code) {
+        CheckStatus::Passing
+    } else if code == 429 {
+        CheckStatus::Warning
+    } else {
+        CheckStatus::Critical
+    }
+}
+
 /// Execute an HTTP health check
 async fn execute_http_check(
     url: &str,
     timeout_duration: Duration,
     tls_skip_verify: bool,
-) -> (bool, String) {
+) -> (CheckStatus, String) {
     // Use reqwest for proper HTTP/HTTPS support, redirects, and connection handling.
     // Consul interprets status codes: 2xx = passing, 429 = warning, else = critical.
-    // For the check result we map: 2xx/3xx = healthy, else = unhealthy.
     let client = http_check_client(tls_skip_verify);
 
     match client.get(url).timeout(timeout_duration).send().await {
         Ok(response) => {
             let code = response.status().as_u16();
-            if (200..400).contains(&code) {
-                (true, format!("HTTP check passed: {} ({})", url, code))
-            } else {
-                (
-                    false,
-                    format!("HTTP check failed: {} returned {}", url, code),
-                )
-            }
+            (
+                http_status_to_check_status(code),
+                format!("HTTP {} {}: status {}", "GET", url, code),
+            )
         }
         Err(e) => {
-            if e.is_timeout() {
-                (false, format!("HTTP check timeout: {}", url))
+            let output = if e.is_timeout() {
+                format!("HTTP check timeout: {}", url)
             } else if e.is_connect() {
-                (false, format!("HTTP connection failed: {} - {}", url, e))
+                format!("HTTP connection failed: {} - {}", url, e)
             } else {
-                (false, format!("HTTP check failed: {} - {}", url, e))
-            }
+                format!("HTTP check failed: {} - {}", url, e)
+            };
+            (CheckStatus::Critical, output)
         }
     }
 }
@@ -742,6 +762,16 @@ mod tests {
             status.output.contains("HTTP"),
             "Output should describe HTTP check result"
         );
+    }
+
+    #[test]
+    fn test_http_status_classification_matches_upstream_consul() {
+        assert_eq!(http_status_to_check_status(200), CheckStatus::Passing);
+        assert_eq!(http_status_to_check_status(204), CheckStatus::Passing);
+        assert_eq!(http_status_to_check_status(301), CheckStatus::Critical);
+        assert_eq!(http_status_to_check_status(302), CheckStatus::Critical);
+        assert_eq!(http_status_to_check_status(429), CheckStatus::Warning);
+        assert_eq!(http_status_to_check_status(500), CheckStatus::Critical);
     }
 
     #[test]

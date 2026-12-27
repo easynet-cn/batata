@@ -173,9 +173,13 @@ impl ConsulAgentService {
     /// the FSM stamps the shared table index with the Raft log index on every
     /// node, so an origin-only increment would leave followers' blocking
     /// queries at a different index.
-    fn catalog_index_after_write(&self, index_provider: &ConsulIndexProvider) -> u64 {
+    fn catalog_index_after_write(
+        &self,
+        index_provider: &ConsulIndexProvider,
+        service: Option<&str>,
+    ) -> u64 {
         if self.raft_node.is_none() {
-            index_provider.increment(ConsulTable::Catalog);
+            index_provider.increment_catalog_for_service(service);
         }
         index_provider.current_index(ConsulTable::Catalog)
     }
@@ -419,6 +423,14 @@ pub async fn register_service(
         .iter()
         .map(|vc| {
             let mut cr = vc.to_check_registration();
+            // Upstream `agent.go` (`addService` / `addCheck`) stamps
+            // `CheckType.ServiceName` from the owning service, even when the
+            // client did not repeat `ServiceName` on the check payload. The
+            // health kernel propagates that field to `on_health_changed`,
+            // which uses it for service-scoped blocking-query wake-ups.
+            if cr.service_name.as_deref().unwrap_or("").is_empty() {
+                cr.service_name = Some(registration.name.clone());
+            }
             cr.ip = Some(instance_ip.clone());
             cr.port = Some(instance_port);
             cr
@@ -482,7 +494,7 @@ pub async fn register_service(
             .consul_error(ConsulError::new(format!("Raft write failed: {}", e)));
     }
 
-    agent.catalog_index_after_write(&index_provider);
+    agent.catalog_index_after_write(&index_provider, Some(&registration.name));
 
     // Register the consul_service_id → instance mapping for O(1) lookup
     let instance_key = format!(
@@ -658,7 +670,7 @@ pub async fn deregister_service(
     }
 
     if deregistered {
-        let idx = agent.catalog_index_after_write(&index_provider);
+        let idx = agent.catalog_index_after_write(&index_provider, None);
         let meta = ConsulResponseMeta::new(idx);
         consul_ok(&meta).finish()
     } else {
@@ -2691,7 +2703,7 @@ mod tests {
         assert_eq!(sink.op_types(), vec!["CatalogRegister"]);
         // No local pre-write: FSM hook populates the store on every node.
         assert_eq!(agent.naming_store.len(), 0);
-        agent.catalog_index_after_write(&index);
+        agent.catalog_index_after_write(&index, Some("web"));
         // Cluster mode must not bump the local index (FSM stamps log index).
         assert_eq!(index.current_index(ConsulTable::Catalog), 1);
     }
@@ -2786,7 +2798,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(agent.naming_store.len(), 1);
-        agent.catalog_index_after_write(&index);
+        agent.catalog_index_after_write(&index, Some("web"));
         assert_eq!(index.current_index(ConsulTable::Catalog), 2);
     }
 

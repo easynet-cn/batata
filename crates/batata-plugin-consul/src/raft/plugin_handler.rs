@@ -358,6 +358,10 @@ struct DeferredIndexUpdate {
     kv_transaction: bool,
     kv_written_keys: Vec<String>,
     kv_tombstones: Vec<(String, bool)>,
+    /// `"{namespace}/{service_name}/{service_id}"` → `service_name` for
+    /// catalog mutations; `None` for catalog changes with an unknown service
+    /// set (partition/namespace/check-configuration changes).
+    catalog_service: Option<String>,
 }
 
 /// Publish the collected table/KV indexes and wake blocking queries.
@@ -373,6 +377,7 @@ fn publish_consul_index(
         kv_transaction,
         kv_written_keys,
         kv_tombstones,
+        catalog_service,
     } = deferred;
 
     // Update table index AFTER apply. A transaction that rolled back must not
@@ -387,6 +392,12 @@ fn publish_consul_index(
                 table_index.record_kv_tombstone_tree(key, *log_index);
             } else {
                 table_index.record_kv_tombstone(key, *log_index);
+            }
+        }
+        if *table == ConsulTable::Catalog && resp.success {
+            match catalog_service.as_deref() {
+                Some(service) => table_index.notify_catalog_service(service),
+                None => table_index.notify_all_catalog_services(),
             }
         }
     }
@@ -495,6 +506,15 @@ fn apply_consul_request_inner(
     // committed FSM state (used by O(1) X-Consul-Index / blocking wake-ups).
     let mut kv_written_keys: Vec<String> = Vec::new();
     let mut kv_tombstones: Vec<(String, bool)> = Vec::new();
+    let catalog_service = match &request {
+        ConsulRaftRequest::CatalogRegister { key, .. }
+        | ConsulRaftRequest::CatalogDeregister { key } => key
+            .split('/')
+            .nth(1)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        _ => None,
+    };
     match &request {
         ConsulRaftRequest::KVPut { key, .. }
         | ConsulRaftRequest::KVCas { key, .. }
@@ -796,6 +816,7 @@ fn apply_consul_request_inner(
         kv_transaction,
         kv_written_keys,
         kv_tombstones,
+        catalog_service,
     };
     (resp, deferred)
 }
@@ -1690,6 +1711,7 @@ mod tests {
     use crate::raft::apply_hook::ConsulApplyHook;
 
     use serde_json::{Value, json};
+    use std::time::Duration;
 
     use crate::kv::{KVTxnOp, TxnOp, TxnResult, open_temp_consul_db};
 
@@ -1779,6 +1801,44 @@ mod tests {
             table_index.current_index(ConsulTable::Catalog),
             77,
             "table index must be published after the hook returns"
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_raft_apply_wakes_only_the_registered_service() {
+        let (db, _dir) = open_temp_consul_db();
+        let table_index = ConsulTableIndex::new();
+        let handler = ConsulRaftPluginHandler::new(table_index.clone());
+        let request = ConsulRaftRequest::CatalogRegister {
+            key: "public/order-svc/order-svc-1".to_string(),
+            registration_json: "{}".to_string(),
+        };
+        let payload = serde_json::to_vec(&request).expect("serialize request");
+
+        let other = {
+            let idx = table_index.clone();
+            tokio::spawn(async move {
+                idx.wait_for_catalog_service_change(
+                    "other-svc",
+                    1,
+                    Some(Duration::from_millis(120)),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let response = handler.apply(&db, "CatalogRegister", &payload, 77);
+        assert!(response.success, "CatalogRegister must succeed");
+        assert!(
+            table_index
+                .wait_for_catalog_service_change("order-svc", 1, Some(Duration::from_millis(120)))
+                .await,
+            "registered service watcher must wake after FSM apply"
+        );
+        assert!(
+            !other.await.unwrap(),
+            "unrelated service watcher must not be woken by CatalogRegister"
         );
     }
 

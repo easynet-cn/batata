@@ -139,6 +139,7 @@ impl ConsulResultHandler {
                     let check_id_owned = check_id.to_string();
                     let check_index = services.check_index.clone();
                     let idx = self.index_provider.clone();
+                    let service_name = reg.name.clone();
                     tokio::spawn(async move {
                         match writer
                             .write(ConsulRaftRequest::CatalogDeregister {
@@ -153,7 +154,7 @@ impl ConsulResultHandler {
                                 // path.
                                 check_index.remove(&service_id_owned);
                                 check_index.remove_check(&check_id_owned);
-                                idx.increment(ConsulTable::Catalog);
+                                idx.increment_catalog_for_service(Some(&service_name));
                             }
                             Ok(r) => {
                                 warn!(
@@ -176,7 +177,8 @@ impl ConsulResultHandler {
                 let _ = PluginNamingStore::deregister(&*self.naming_store, key);
                 services.check_index.remove(&service_id);
                 services.check_index.remove_check(check_id);
-                self.index_provider.increment(ConsulTable::Catalog);
+                self.index_provider
+                    .increment_catalog_for_service(Some(&reg.name));
                 return ReapOutcome::Removed;
             }
         }
@@ -239,7 +241,7 @@ impl HealthCheckResultHandler for ConsulResultHandler {
         &self,
         _namespace: &str,
         _group: &str,
-        _service: &str,
+        service: &str,
         ip: &str,
         port: i32,
         _cluster: &str,
@@ -256,6 +258,9 @@ impl HealthCheckResultHandler for ConsulResultHandler {
             return;
         }
         self.index_provider.increment(ConsulTable::Catalog);
+        // Wake only watchers of the changed service; global catalog endpoints
+        // still wake via `catalog.tx` in `increment()` above.
+        self.index_provider.notify_catalog_service(service);
     }
 
     fn on_check_critical(&self, check_id: &str) {

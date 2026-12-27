@@ -243,7 +243,11 @@ def cmd_steady(args):
     disk0 = data_dir_kb(args.target)
     stats_peak = {}
     probes = 0
-    prev_ttl = None
+    # Seed from the initial /stats snapshot so TTL ticks landing in the first
+    # polling interval are not dropped; with TTL_KEEPALIVE_SEC=30s and a 30s
+    # steady window, skipping the first 5s could omit a whole tick and make
+    # ttl/s differ by a factor of 2 between sides purely from phase alignment.
+    prev_ttl = sum(v.get("ttl_ok", 0) for v in worker_all("GET", "/stats").values())
     q50s, q99s = [], []
     t_end = time.time() + sec
     while time.time() < t_end:
@@ -254,14 +258,13 @@ def cmd_steady(args):
             p["peak_mem_mb"] = max(p["peak_mem_mb"], v["peak_mem_mb"])
         ws = worker_all("GET", "/stats")
         cur_ttl = sum(v.get("ttl_ok", 0) for v in ws.values())
-        if prev_ttl is not None:
-            probes += max(0, cur_ttl - prev_ttl)
+        probes += max(0, cur_ttl - prev_ttl)
         prev_ttl = cur_ttl
         q50, q99 = timed_queries(20)
         q50s.append(q50)
         q99s.append(q99)
         time.sleep(5)
-    sampled_s = max(sec - 5, 1)
+    sampled_s = max(sec, 1)
     emit("steady", {
         "duration_s": sec,
         "query_p50_ms": round(sorted(q50s)[len(q50s) // 2], 3),
@@ -300,18 +303,26 @@ def cmd_churn(args):
 
 
 def cmd_watch_probe(args):
+    put_ms = []
     for _ in range(args.probe_rounds):
         ts = str(time.time_ns())
+        t0 = time.monotonic()
         request(PORT, "PUT", "/v1/kv/scale/wake-probe", body=ts)
+        put_ms.append((time.monotonic() - t0) * 1000)
         time.sleep(0.5)
     time.sleep(2)
     ws = worker_all("GET", "/stats")
+    put_ms.sort()
     emit("watch-probe", {
         "rounds": args.probe_rounds,
         "wake_events": sum(v.get("wake_events", 0) for v in ws.values()),
         "wake_p50_ms": max(v.get("wake_p50_ms", 0) for v in ws.values()),
         "wake_p95_ms": max(v.get("wake_p95_ms", 0) for v in ws.values()),
         "wake_p99_ms": max(v.get("wake_p99_ms", 0) for v in ws.values()),
+        # Separates controller→server PUT cost from server→watcher wake plus
+        # Go worker scheduling, which dominated C1's max-over-workers latency.
+        "put_p50_ms": round(put_ms[len(put_ms) // 2], 3) if put_ms else 0,
+        "put_p99_ms": round(put_ms[min(len(put_ms) - 1, int(len(put_ms) * 0.99))], 3) if put_ms else 0,
         "index_regressions": sum(v.get("index_regressions", 0) for v in ws.values()),
         "watch_err": sum(v.get("watch_err", 0) for v in ws.values()),
     })
@@ -345,7 +356,7 @@ def cmd_n5_matrix(args):
             crit = {c["CheckID"] for c in health_states()["critical"]}
             hit = len(crit & ids)
             return hit > 0, hit
-        ok_crit, n_crit = wait_until(is_critical, args.fault_wait, f"critical on {mode}", interval=2.0)
+        ok_crit, n_crit = wait_until(is_critical, args.fault_wait, f"critical on {mode}", interval=0.5)
         # Recover
         if mode == "ttl_fail":
             worker_req(ttl_worker, "POST", "/ttl-mode", {"mode": "pass"})
@@ -355,7 +366,7 @@ def cmd_n5_matrix(args):
         def recovered(ids=target_ids):
             crit = {c["CheckID"] for c in health_states()["critical"]}
             return len(crit & ids) == 0, len(crit & ids)
-        ok_rec, rem = wait_until(recovered, args.fault_wait, f"recovery after {mode}", interval=2.0)
+        ok_rec, rem = wait_until(recovered, args.fault_wait, f"recovery after {mode}", interval=0.5)
         cases[mode] = {"critical_ok": ok_crit, "critical_targets": n_crit,
                        "recovery_ok": ok_rec, "remaining_critical": rem,
                        "seconds": round(time.time() - t0, 2)}

@@ -99,6 +99,23 @@ impl ConsulTable {
     ];
 }
 
+/// RAII guard that removes an empty scoped watch channel as soon as its last
+/// receiver goes away, so ramp/steady/churn watchers do not leave tens of
+/// thousands of abandoned senders resident in memory.
+struct WatchGuard<'a> {
+    watches: &'a DashMap<String, watch::Sender<u64>>,
+    key: String,
+    tx: watch::Sender<u64>,
+}
+
+impl Drop for WatchGuard<'_> {
+    fn drop(&mut self) {
+        self.watches.remove_if(&self.key, |_, current| {
+            current.same_channel(&self.tx) && current.receiver_count() == 0
+        });
+    }
+}
+
 /// Per-table state: high water mark + change notification.
 ///
 /// The `watch` channel carries the index so a waiter can never miss an update:
@@ -173,6 +190,21 @@ pub struct ConsulTableIndex {
     /// blocking pool and turns a 4 ms wake into seconds. This map is updated
     /// on every committed KV mutation in both standalone and Raft apply paths.
     kv_key_index: Arc<DashMap<String, u64>>,
+    /// Service-scoped blocking-query waiters for `/v1/health/service/{name}`
+    /// and `/v1/catalog/service/{name}`. Key: service name.
+    ///
+    /// Upstream registers a memdb watch scoped to the queried service, so a
+    /// health flip on one service does not wake thousands of unrelated
+    /// long-polls. Global catalog endpoints keep using `catalog.tx`.
+    catalog_service_watches: Arc<DashMap<String, watch::Sender<u64>>>,
+    /// Last global catalog index at which each service changed. This gives
+    /// service-scoped waits the same numeric domain as the global
+    /// `X-Consul-Index` returned to clients without being woken by unrelated
+    /// services' catalog mutations.
+    catalog_service_index: Arc<DashMap<String, u64>>,
+    /// Last catalog index of a broadcast (node/namespace/partition/check-config)
+    /// mutation that could affect any service; late watchers must not miss it.
+    catalog_broadcast_index: Arc<AtomicU64>,
 }
 
 impl ConsulTableIndex {
@@ -197,6 +229,9 @@ impl ConsulTableIndex {
             kv_prefix_watches: Arc::new(DashMap::new()),
             kv_graveyard: Arc::new(DashMap::new()),
             kv_key_index: Arc::new(DashMap::new()),
+            catalog_service_watches: Arc::new(DashMap::new()),
+            catalog_service_index: Arc::new(DashMap::new()),
+            catalog_broadcast_index: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -392,6 +427,117 @@ impl ConsulTableIndex {
         }
     }
 
+    /// Block until a service-scoped catalog change advances the catalog index
+    /// past `target_index`, or until `wait` elapses.
+    ///
+    /// Used by `/v1/health/service/{name}` and `/v1/catalog/service/{name}`.
+    /// Unrelated catalog mutations still advance the returned `X-Consul-Index`
+    /// (global monotonicity), but only wake watchers of the changed service.
+    pub async fn wait_for_catalog_service_change(
+        &self,
+        service: &str,
+        target_index: u64,
+        wait: Option<Duration>,
+    ) -> bool {
+        // A service that never changed must not be woken just because the
+        // global catalog index advanced for a different service.
+        let service_index = || {
+            let broadcast = self
+                .catalog_broadcast_index
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let per_service = self
+                .catalog_service_index
+                .get(service)
+                .map(|v| *v)
+                .unwrap_or_else(|| self.current_index(ConsulTable::Catalog));
+            per_service.max(broadcast)
+        };
+        if target_index == 0 || service_index() > target_index {
+            return true;
+        }
+        let timeout = wait.unwrap_or(DEFAULT_BLOCKING_WAIT).min(MAX_BLOCKING_WAIT);
+        let watches = &self.catalog_service_watches;
+        if watches.len() > 65536 {
+            watches.retain(|_, tx| tx.receiver_count() > 0);
+        }
+        if self.catalog_service_index.len() > 65536 {
+            self.catalog_service_index
+                .retain(|svc, _| watches.contains_key(svc));
+        }
+        // Freeze this service's baseline at registration time if it has never
+        // changed, so later catalog mutations for other services cannot advance
+        // its watch channel via the global index. Compute `baseline` BEFORE
+        // taking a Vacant entry: that entry holds a DashMap shard write lock
+        // and `service_index()` reads the same shard.
+        let baseline = service_index();
+        let current = match self.catalog_service_index.entry(service.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(e) => (*e.get()).max(
+                self.catalog_broadcast_index
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            ),
+            dashmap::mapref::entry::Entry::Vacant(e) => *e.insert(baseline),
+        };
+        let tx = watches
+            .entry(service.to_string())
+            .or_insert_with(|| watch::channel(current).0)
+            .clone();
+        let _guard = WatchGuard {
+            watches,
+            key: service.to_string(),
+            tx: tx.clone(),
+        };
+        let mut rx = tx.subscribe();
+        // Post-subscribe re-check closes the lost-wakeup window where a
+        // service update lands before `subscribe()` on a freshly created
+        // sender with zero receivers.
+        if service_index() > target_index || *tx.borrow() > target_index {
+            return true;
+        }
+        tokio::select! {
+            changed = rx.wait_for(|i| *i > target_index) => changed.is_ok(),
+            _ = tokio::time::sleep(timeout) => service_index() > target_index,
+        }
+    }
+
+    /// Wake service-scoped blocking queries after a catalog/health mutation
+    /// for `service`. Must be called **after** incrementing `ConsulTable::Catalog`.
+    pub fn notify_catalog_service(&self, service: &str) {
+        if service.is_empty() {
+            return;
+        }
+        let idx = self.current_index(ConsulTable::Catalog);
+        self.catalog_service_index.insert(service.to_string(), idx);
+        if let Some(tx) = self.catalog_service_watches.get(service) {
+            tx.send_replace(idx);
+        }
+    }
+
+    /// Wake every service-scoped blocking query. Used for catalog mutations
+    /// whose affected service set is not known (node/partition/namespace or
+    /// check-configuration changes); `None` is otherwise reserved for the
+    /// hot per-service path to avoid unnecessary wake-up amplification.
+    pub fn notify_all_catalog_services(&self) {
+        let idx = self.current_index(ConsulTable::Catalog);
+        self.catalog_broadcast_index
+            .fetch_max(idx, std::sync::atomic::Ordering::SeqCst);
+        for entry in self.catalog_service_watches.iter() {
+            self.catalog_service_index.insert(entry.key().clone(), idx);
+            entry.value().send_replace(idx);
+        }
+    }
+
+    /// Advance the global catalog index and wake only watchers of `service`.
+    /// For catalog mutations with an unknown service set, pass `None` to wake
+    /// all service-scoped watchers conservatively.
+    pub fn increment_catalog_for_service(&self, service: Option<&str>) -> u64 {
+        let idx = self.increment(ConsulTable::Catalog);
+        match service {
+            Some(service) if !service.is_empty() => self.notify_catalog_service(service),
+            _ => self.notify_all_catalog_services(),
+        }
+        idx
+    }
+
     /// Record a KV deletion tombstone at `key` (exact delete) or `prefix`
     /// (recursive delete), matching upstream `kvsGraveyard.InsertTxn`.
     /// The graveyard is persisted so `X-Consul-Index` survives restarts without
@@ -521,6 +667,11 @@ impl ConsulTableIndex {
             .entry(key.to_string())
             .or_insert_with(|| watch::channel(initial).0)
             .clone();
+        let _guard = WatchGuard {
+            watches,
+            key: key.to_string(),
+            tx: tx.clone(),
+        };
         let mut rx = tx.subscribe();
         // A write may land between the pre-check above and `tx.subscribe()`.
         // In that window the freshly created sender had zero receivers, so a
@@ -906,5 +1057,82 @@ mod tests {
         assert_eq!(restored.kv_graveyard_max_index("other/"), 420);
         assert_eq!(restored.kv_graveyard_max_index("missing/"), 0);
         assert_eq!(restored.kv_graveyard_max_index(""), 420);
+    }
+
+    #[tokio::test]
+    async fn test_catalog_service_wake_is_scoped_to_service_name() {
+        let idx = ConsulTableIndex::new();
+        let idx_a = idx.clone();
+        let idx_b = idx.clone();
+
+        let a = tokio::spawn(async move {
+            idx_a
+                .wait_for_catalog_service_change("svc-a", 1, Some(Duration::from_secs(2)))
+                .await
+        });
+        let b = tokio::spawn(async move {
+            idx_b
+                .wait_for_catalog_service_change("svc-b", 1, Some(Duration::from_secs(2)))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        idx.increment(ConsulTable::Catalog);
+        idx.notify_catalog_service("svc-a");
+        assert!(a.await.unwrap(), "watcher must wake on its own service");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !b.is_finished(),
+            "unrelated service watcher must not wake on another service"
+        );
+
+        idx.increment(ConsulTable::Catalog);
+        idx.notify_catalog_service("svc-b");
+        assert!(b.await.unwrap(), "watcher must wake on its own service");
+    }
+
+    #[tokio::test]
+    async fn test_scoped_watches_are_cleaned_up_after_last_waiter_exits() {
+        let idx = ConsulTableIndex::new();
+        let idx2 = idx.clone();
+        let handle = tokio::spawn(async move {
+            idx2.wait_for_kv_change(
+                "ephemeral/key",
+                false,
+                1,
+                Some(Duration::from_secs(5)),
+                || 1,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(idx.kv_exact_watches.contains_key("ephemeral/key"));
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            !idx.kv_exact_watches.contains_key("ephemeral/key"),
+            "abandoned zero-receiver watch senders must be removed eagerly"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_catalog_service_wake_recovers_update_before_subscribe() {
+        let idx = ConsulTableIndex::new();
+        let pre = idx.current_index(ConsulTable::Catalog);
+        // Create the sender with zero receivers, advance and notify before
+        // any wait registers, matching the KV lost-wakeup regression.
+        let tx = idx
+            .catalog_service_watches
+            .entry("svc-race".into())
+            .or_insert_with(|| watch::channel(pre).0)
+            .clone();
+        let advanced = idx.increment(ConsulTable::Catalog);
+        tx.send_replace(advanced);
+
+        assert!(
+            idx.wait_for_catalog_service_change("svc-race", pre, Some(Duration::from_millis(200)))
+                .await,
+            "post-subscribe re-check must observe the update that landed before subscribe"
+        );
     }
 }

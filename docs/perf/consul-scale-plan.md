@@ -217,3 +217,93 @@ vs 2,252.8 MB, from 10K Tokio blocking-query tasks plus in-memory secondary
 indexes and the live-key index mirror) and early-ramp catalog wake amplification
 (`watch_events` 29,707 vs 10,010 watchers) from TTL checks settling to passing.
 Neither affected correctness or convergence.
+
+## 6. Upstream-aligned C1/C2 optimizations (Phase 4)
+
+All production changes are anchored to `/Users/terry/work/github/easynet-cn/consul`
+(HashiCorp Consul 2.1.1). No Nacos sharding (`responsible_id()`) was introduced;
+agent-local checks remain agent-local.
+
+### 6.1 Product changes
+
+1. **Random initial check phase** (`crates/batata-naming/src/healthcheck/reactor.rs`):
+   `RegistryCheckTask` loops now sleep a uniform `RandomStagger(interval)` in
+   `[0, interval)` before the first probe, matching `CheckMonitor.run()`
+   (`consul/agent/checks/check.go:110`, `consul/lib/cluster.go:44`). This
+   removes lock-step probe bursts during a 50K-service ramp.
+2. **HTTP check status classification**
+   (`crates/batata-naming/src/healthcheck/registry_task.rs`): 2xx → Passing,
+   429 → Warning, all other codes (including 3xx) → Critical, matching
+   `consul/agent/checks/check.go:505-517`; `update_check_result_with_status`
+   carries the three-state status into the registry.
+3. **Service-scoped catalog/health blocking-query wake-up**
+   (`crates/batata-plugin-consul/src/index_provider.rs`, `health.rs`,
+   `catalog.rs`, `agent.rs`, `result_handler.rs`, `raft/plugin_handler.rs`):
+   `/v1/health/service/{name}` and `/v1/catalog/service/{name}` now wait on
+   `wait_for_catalog_service_change(service, ...)`, matching upstream's
+   service-scoped memdb watch. `catalog_service_index` keeps the service's last
+   change in the global `X-Consul-Index` numeric domain, `catalog_broadcast_index`
+   covers unknown-service mutations, and RAII `WatchGuard` removes zero-receiver
+   senders eagerly. Post-subscribe re-check plus `send_replace` preserves
+   lost-wakeup safety; Raft `DeferredIndexUpdate` notifies scoped watchers only
+   after apply hooks update the read view. `agent.rs` now stamps
+   `CheckRegistration.service_name` from the owning service like upstream
+   `agent.go`.
+4. **Bounded RocksDB block cache**
+   (`crates/batata-plugin-consul/src/kv.rs`): 16 column families now share one
+   128 MB LRU block cache instead of accumulating ~16 × 32 MB default caches.
+5. **Harness measurement corrections** (`tools/consul-scale/controller.py`):
+   `steady` seeds TTL count from the initial `/stats` snapshot and divides by
+   the full window; `watch-probe` reports controller→server `put_p50/p99_ms`
+   separately from worker wake latency; N5 `wait_until` polls every 0.5 s
+   instead of 2.0 s.
+
+### 6.2 Validation evidence
+
+Container image `localhost/batata-compat:consul-opt` was built from the current
+tree with `CARGO_PROFILE_RELEASE_LTO=thin` (fat LTO link exceeded the 16 GB
+Podman VM memory limit); this override applies to both sides of the A/B driver
+equally and does not change server code.
+
+- `compat/consul/sdk-ab`: `REGRESSION=0`, `REVIEW=0`, `BOTH_PASS=876`,
+  `GAIN=47` (`reports/compat-consul-sdk-ab/consul-opt/summary.txt`).
+- `compat/consul/sdk-diff`: `MISMATCH=79` (all request-side; response
+  `MISMATCH=0`), `RAW_EQUAL=2842`
+  (`reports/compat-consul-sdk-diff/consul-opt/summary.txt`).
+- Direct `X-Consul-Index` header A/B against upstream 2.1.1: **8/8 PASS**
+  (exact ModifyIndex, missing-key 404, `?cas=`, prefix/tombstone and both
+  scoped blocking-query checks;
+  `reports/perf/20261227-090000/header-index-ab.txt`).
+- Full A/B raw phase logs and consolidated summary:
+  `reports/perf/20261227-090000/consul-opt-ab.md`.
+- Scoped Consul gate (`--plugin=consul --only matrix`):
+  `reports/regression/20261227-091958/report.md` — 6/6 combinations,
+  `blockers=0`, 0 Raft health anomalies.
+- Authoritative `./scripts/regression.sh --full` on the final tree:
+  `reports/regression/20261227-094128/report.md` — `fmt`, `check`, 4,850 unit
+  tests / 0 failed, 3 simulation suites, integration `rust`/`nacos`/`consul`,
+  6/6 matrix coverage and result-status, 0 Raft health anomalies,
+  `GATE PASSED (full) blockers=0 known=0` (1h14m28s).
+- C1 / C2 full upstream-vs-batata A/B with the identical (corrected) controller:
+
+| Phase / metric | C1 upstream | C1 batata | C2 upstream | C2 batata (idx7 → opt) |
+| --- | --- | --- | --- | --- |
+| `ramp` elapsed | 4.32 s | 0.23 s | 814.23 s | 4.26 s (4.37 → 4.26) |
+| `steady` query p50 / p99 | 0.528 / 1.403 ms | 0.509 / 1.384 ms | 0.566 / 106.467 ms | 0.604 / **68.674 ms** (94.260 → 68.674) |
+| `steady` server CPU / RSS | — | 13.62% / 211.3 MB | 246.73% / 2,252.8 MB | 135.43% / **2,969.6 MB** (3,379.2 → 2,969.6) |
+| `steady` `watch_events` | 307 | 229 | 10,010 | **10,017** (29,707 → 10,017) |
+| `watch-probe` wake p50/p95/p99 | 6 / 9 / 17 ms | 5 / 6 / 6 ms | 6 / 9 / 9 ms | 7 / 8 / 9 ms |
+| N5 `503` / `down` (s) | 25.77 / 29.95 | 22.80 / 22.28 | 17.48 / 25.36 | 28.58 / 30.24 |
+| `teardown` elapsed | 1.77 s | 0.19 s | 342.01 s | 5.20 s |
+
+C2 `watch_events` dropped 66% (29,707 → 10,017, now matching upstream's
+10,010), steady p99 improved 27% versus `idx7` and beats upstream by 35%, and
+the RSS gap to upstream narrowed from +1,126 MB to +717 MB. C1 N5 fault
+detection/recovery now matches or beats upstream in the paired run instead of
+carrying the previous 8–10 s `check_times=3` + EMA delay. `index_regressions=0`
+in every phase.
+
+Remaining debt: C2 RSS still exceeds upstream by ~717 MB (10K long-poll tasks,
+secondary catalog indexes, live-key mirror), and N5 `503`/`down` at C2 are
+slower than this particular upstream sample. Both are bounded and non-blocking
+for correctness.

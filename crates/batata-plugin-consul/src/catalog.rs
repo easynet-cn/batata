@@ -22,6 +22,21 @@ async fn maybe_block(index_provider: &ConsulIndexProvider, index: Option<u64>, w
             .await;
     }
 }
+
+/// Service-scoped blocking wait for `/v1/catalog/service/{name}`.
+async fn maybe_block_service(
+    index_provider: &ConsulIndexProvider,
+    service: &str,
+    index: Option<u64>,
+    wait: Option<&str>,
+) {
+    if let Some(target_index) = index {
+        let timeout = wait.and_then(ConsulIndexProvider::parse_wait_duration);
+        index_provider
+            .wait_for_catalog_service_change(service, target_index, timeout)
+            .await;
+    }
+}
 use crate::model::{AgentService, ConsulDatacenterConfig, ConsulError, ConsulErrorBody, Weights};
 
 // ============================================================================
@@ -889,9 +904,13 @@ impl ConsulCatalogService {
 
     /// Advance the local watch index only for standalone writes. In cluster
     /// mode the FSM stamps the shared table index with the Raft log index.
-    pub fn catalog_index_after_write(&self, index_provider: &ConsulIndexProvider) -> u64 {
+    pub fn catalog_index_after_write(
+        &self,
+        index_provider: &ConsulIndexProvider,
+        service: Option<&str>,
+    ) -> u64 {
         if !self.is_cluster() {
-            index_provider.increment(ConsulTable::Catalog);
+            index_provider.increment_catalog_for_service(service);
         }
         index_provider.current_index(ConsulTable::Catalog)
     }
@@ -1761,8 +1780,14 @@ pub async fn get_service(
         }
     }
 
-    // Handle blocking query wait
-    maybe_block(&index_provider, query.index, query.wait.as_deref()).await;
+    // Handle service-scoped blocking query wait
+    maybe_block_service(
+        &index_provider,
+        &service_name,
+        query.index,
+        query.wait.as_deref(),
+    )
+    .await;
 
     // Consistency is handled centrally by `ConsulReadConsistency` on the /v1
     // scope; no per-handler ReadIndex barrier is needed here.
@@ -1979,7 +2004,7 @@ pub async fn register(
     match catalog.register_replicated(&registration, &namespace).await {
         Ok(true) => {
             crate::api_metrics::incr_endpoint("catalog_register", "success");
-            let idx = catalog.catalog_index_after_write(&index_provider);
+            let idx = catalog.catalog_index_after_write(&index_provider, Some(service_name));
             let meta = ConsulResponseMeta::new(idx);
             consul_ok(&meta).json(true)
         }
@@ -2092,7 +2117,7 @@ pub async fn deregister(
 
     match outcome {
         Ok(true) => {
-            let idx = catalog.catalog_index_after_write(&index_provider);
+            let idx = catalog.catalog_index_after_write(&index_provider, None);
             let meta = ConsulResponseMeta::new(idx);
             consul_ok(&meta).json(true)
         }
@@ -2582,7 +2607,7 @@ mod tests {
         let standalone_index = ConsulIndexProvider::new();
         let standalone_before = standalone_index.current_index(ConsulTable::Catalog);
         assert_eq!(
-            standalone.catalog_index_after_write(&standalone_index),
+            standalone.catalog_index_after_write(&standalone_index, Some("web")),
             standalone_before + 1
         );
 
@@ -2590,7 +2615,7 @@ mod tests {
         let cluster_index = ConsulIndexProvider::new();
         let cluster_before = cluster_index.current_index(ConsulTable::Catalog);
         assert_eq!(
-            cluster.catalog_index_after_write(&cluster_index),
+            cluster.catalog_index_after_write(&cluster_index, Some("web")),
             cluster_before
         );
     }

@@ -158,7 +158,7 @@ UNIT_STAGE_EXCLUSIONS=(batata-integration-tests)
 PLUGIN_SCOPE=""
 plugin_units() {
     case "$PLUGIN_SCOPE" in
-        consul) echo "batata-plugin-consul batata-consul-client batata-plugin batata-consistency" ;;
+        consul) echo "batata-plugin-consul batata-naming batata-consul-client batata-plugin batata-consistency" ;;
         apollo) echo "batata-plugin-apollo batata-plugin" ;;
         nacos)  echo "batata-config batata-naming batata-client batata-maintainer-client batata-plugin batata-consistency" ;;
     esac
