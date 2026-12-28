@@ -675,6 +675,11 @@ pub struct AclService {
     agent_tokens: Arc<RwLock<HashMap<String, String>>>,
     /// Serializes first-bootstrap creation across request handlers.
     bootstrap_lock: Arc<tokio::sync::Mutex<()>>,
+    /// When ACLs are disabled, upstream Consul rejects every `/v1/acl/*` route
+    /// with 401 "ACL support disabled". Production wiring sets this flag;
+    /// `AclService::disabled()` leaves it off so in-process handler tests can
+    /// still exercise ACL routes against an unbootstrapped service.
+    acl_disabled_response: bool,
 }
 
 impl Default for AclService {
@@ -693,6 +698,7 @@ impl AclService {
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            acl_disabled_response: false,
         }
     }
 
@@ -714,6 +720,7 @@ impl AclService {
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            acl_disabled_response: false,
         };
         svc.init_bootstrap(Some(token)).await;
         svc
@@ -728,13 +735,36 @@ impl AclService {
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            acl_disabled_response: false,
         }
+    }
+
+    /// Enable upstream's 401 "ACL support disabled" response on `/v1/acl/*`
+    /// when ACLs are turned off. Used by production wiring; in-process tests
+    /// keep `disabled()` permissive so they can exercise ACL handlers directly.
+    pub fn with_acl_disabled_response(mut self) -> Self {
+        self.acl_disabled_response = true;
+        self
+    }
+
+    /// Whether the upstream ACL-disabled response is enabled.
+    pub fn has_acl_disabled_response(&self) -> bool {
+        self.acl_disabled_response
     }
 
     /// Override `default_policy`, matching upstream `acl.default_policy`.
     pub fn with_default_policy(mut self, policy: RulePolicy) -> Self {
         self.default_policy = policy;
         self
+    }
+
+    /// Upstream `IntentionDefaultAllow` (`agent/agent_endpoint.go:1918`): when no
+    /// intention matches, Connect authorization falls back to the ACL default
+    /// policy (`acl.staticAuthorizer.IntentionDefaultAllow`). With ACLs off or an
+    /// allow default, connections are allowed; with `default_policy = deny` they
+    /// are denied even if the caller holds a management token.
+    pub fn intention_default_allow(&self) -> bool {
+        !self.enabled || self.default_policy != RulePolicy::Deny
     }
 
     /// Create an enabled ACL service that has not been bootstrapped yet.
@@ -750,6 +780,7 @@ impl AclService {
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            acl_disabled_response: false,
         };
         svc.ensure_anonymous_token().await;
         svc
@@ -790,6 +821,7 @@ impl AclService {
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
+            acl_disabled_response: false,
         };
 
         svc.ensure_anonymous_token().await;
@@ -1999,7 +2031,30 @@ peering = "write"
         if granted {
             AuthzResult::allowed()
         } else {
-            AuthzResult::denied(&format!("Permission denied: {:?} access required", access))
+            // Match upstream `acl.PermissionDeniedError.Error()`
+            // (`acl/errors.go:88`): include the accessor, resource:access and
+            // (when named) the quoted resource ID.
+            let resource = format!("{:?}", resource_type).to_ascii_lowercase();
+            let level = format!("{:?}", access).to_ascii_lowercase();
+            let anonymous = token.accessor_id == ANONYMOUS_ACCESSOR_ID;
+            let subject = if anonymous {
+                "anonymous token".to_string()
+            } else {
+                format!("token with AccessorID '{}'", token.accessor_id)
+            };
+            let mut reason = format!(
+                "Permission denied: {} lacks permission '{}:{}'",
+                subject, resource, level
+            );
+            if !resource_name.is_empty() {
+                reason.push_str(&format!(" on \"{}\"", resource_name));
+            }
+            if anonymous {
+                reason.push_str(
+                    ". The anonymous token is used implicitly when a request does not specify a token.",
+                );
+            }
+            AuthzResult::denied(&reason)
         }
     }
 
@@ -2419,7 +2474,11 @@ pub async fn get_token(
                 consul_ok(&meta).json(t)
             }
         }
-        None => HttpResponse::NotFound().consul_error("ACL not found"),
+        // Upstream `ACL.TokenRead` returns `token does not exist: ACL not found`
+        // (wrapping `acl.ErrNotFound`), which the HTTP layer maps to 403 via
+        // `isForbidden` (`agent/http.go:505`). Only an explicit HTTPError in
+        // `ACLTokenGet` would yield 404, and that branch is unreachable.
+        None => HttpResponse::Forbidden().consul_error("token does not exist: ACL not found"),
     }
 }
 
@@ -2869,7 +2928,10 @@ pub async fn get_policy(
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
     match acl_service.get_policy(&id).await {
         Some(policy) => consul_ok(&meta).json(policy),
-        None => HttpResponse::NotFound().consul_error("Policy not found"),
+        // Upstream `acl.ACLResourceNotExistError("policy", ...)`.
+        None => {
+            HttpResponse::NotFound().consul_error("Requested policy does not exist: ACL not found")
+        }
     }
 }
 
@@ -3010,7 +3072,9 @@ pub async fn get_role(
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
     match acl_service.get_role(&id).await {
         Some(role) => consul_ok(&meta).json(role),
-        None => HttpResponse::NotFound().consul_error("Role not found"),
+        None => {
+            HttpResponse::NotFound().consul_error("Requested role does not exist: ACL not found")
+        }
     }
 }
 
@@ -3783,7 +3847,9 @@ pub async fn get_policy_by_name(
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
     match acl_service.get_policy(&name).await {
         Some(policy) => consul_ok(&meta).json(policy),
-        None => HttpResponse::NotFound().consul_error("Policy not found"),
+        None => {
+            HttpResponse::NotFound().consul_error("Requested policy does not exist: ACL not found")
+        }
     }
 }
 
@@ -3797,7 +3863,9 @@ pub async fn get_role_by_name(
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
     match acl_service.get_role(&name).await {
         Some(role) => consul_ok(&meta).json(role),
-        None => HttpResponse::NotFound().consul_error("Role not found"),
+        None => {
+            HttpResponse::NotFound().consul_error("Requested role does not exist: ACL not found")
+        }
     }
 }
 
@@ -6280,5 +6348,48 @@ service_prefix "web" { policy = "read" }
         assert!(legacy.service_identities.is_none());
         assert!(legacy.node_identities.is_none());
         assert!(legacy.templated_policies.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_intention_default_allow_matches_acl_default_policy() {
+        let disabled = AclService::disabled();
+        assert!(disabled.intention_default_allow());
+
+        let deny = AclService::new().await;
+        assert!(
+            !deny.intention_default_allow(),
+            "acl default deny must deny connect by default"
+        );
+
+        let allow = AclService::new()
+            .await
+            .with_default_policy(RulePolicy::Write);
+        assert!(
+            allow.intention_default_allow(),
+            "acl default allow must allow connect by default"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_permission_denied_reason_includes_accessor_and_resource() {
+        let svc = AclService::new().await;
+        let token = AclToken {
+            accessor_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_string(),
+            ..Default::default()
+        };
+        let result = svc
+            .authorize_with_level(
+                &token,
+                ResourceType::Key,
+                "other/secret",
+                AccessLevel::Write,
+            )
+            .await;
+        assert!(!result.allowed);
+        assert_eq!(
+            result.reason,
+            "Permission denied: token with AccessorID 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' \
+             lacks permission 'key:write' on \"other/secret\""
+        );
     }
 }

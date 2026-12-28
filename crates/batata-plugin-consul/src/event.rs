@@ -307,9 +307,10 @@ pub async fn fire_event(
 
     // Consul enforces max 300 byte event payload (agent/event_endpoint.go:53-60)
     if body.len() > 300 {
-        return HttpResponse::PayloadTooLarge().consul_error(ConsulError::new(
-            "Payload exceeds maximum size of 300 bytes",
-        ));
+        return HttpResponse::PayloadTooLarge().consul_error(ConsulError::new(format!(
+            "Event payload too large, received {} bytes, max size: 300 bytes. User events should be kept small for efficient gossip propagation.",
+            body.len()
+        )));
     }
 
     // Payload is sent as raw bytes, base64-encode for JSON response

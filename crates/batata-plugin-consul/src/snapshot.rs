@@ -316,7 +316,7 @@ pub async fn save_snapshot(
 
     let meta = ConsulResponseMeta::new(index);
     consul_ok(&meta)
-        .content_type("application/octet-stream")
+        .content_type("application/x-gzip")
         .body(data)
 }
 
@@ -338,7 +338,23 @@ pub async fn restore_snapshot(
 
     match snapshot_service.restore_snapshot(&body).await {
         Ok(()) => HttpResponse::Ok().finish(),
-        Err(e) => HttpResponse::BadRequest().consul_error(ConsulError::new(e)),
+        // Upstream `snapshot/snapshot.go::Verify/Read` wraps gzip reader
+        // failures as `failed to decompress snapshot: ...` and HTTP wrap
+        // returns 500. `gzip.NewReader` reports `EOF` on empty input and
+        // `gzip: invalid header` when the gzip magic is absent.
+        Err(e) => {
+            let detail = if body.is_empty() {
+                "EOF".to_string()
+            } else if body.len() < 2 || body[0] != 0x1f || body[1] != 0x8b {
+                "gzip: invalid header".to_string()
+            } else {
+                e
+            };
+            HttpResponse::InternalServerError().consul_error(ConsulError::new(format!(
+                "failed to decompress snapshot: {}",
+                detail
+            )))
+        }
     }
 }
 
@@ -365,7 +381,7 @@ pub async fn save_snapshot_persistent(
 
     let meta = ConsulResponseMeta::new(index);
     consul_ok(&meta)
-        .content_type("application/octet-stream")
+        .content_type("application/x-gzip")
         .body(data)
 }
 
@@ -386,7 +402,23 @@ pub async fn restore_snapshot_persistent(
 
     match snapshot_service.restore_snapshot(&body).await {
         Ok(()) => HttpResponse::Ok().finish(),
-        Err(e) => HttpResponse::BadRequest().consul_error(ConsulError::new(e)),
+        // Upstream `snapshot/snapshot.go::Verify/Read` wraps gzip reader
+        // failures as `failed to decompress snapshot: ...` and HTTP wrap
+        // returns 500. `gzip.NewReader` reports `EOF` on empty input and
+        // `gzip: invalid header` when the gzip magic is absent.
+        Err(e) => {
+            let detail = if body.is_empty() {
+                "EOF".to_string()
+            } else if body.len() < 2 || body[0] != 0x1f || body[1] != 0x8b {
+                "gzip: invalid header".to_string()
+            } else {
+                e
+            };
+            HttpResponse::InternalServerError().consul_error(ConsulError::new(format!(
+                "failed to decompress snapshot: {}",
+                detail
+            )))
+        }
     }
 }
 

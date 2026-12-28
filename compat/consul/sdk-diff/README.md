@@ -12,8 +12,13 @@ advisory/report-only: not part of `--full` or CI, and its scripts exit 0.
 
 The proxy is a **dumb recorder**: it forwards plain HTTP on 8500 and writes the
 raw request/response (method, path, query, headers, base64 body, monotonic
-timestamps) to `consul-http.jsonl`. It does not parse payloads, normalize
-fields, or redact secrets. All interpretation lives in `scripts/analyze.py`.
+timestamps, and a per-request `req_id` shared by its C2S/S2C records) to
+`consul-http.jsonl`. It does not parse payloads, normalize fields, or redact
+secrets. All interpretation lives in `scripts/analyze.py`.
+
+`req_id` is required because `go test` runs cases concurrently: a global
+chronological C2S/S2C zip misaligns responses across connections. Captures
+without `req_id` (older proxies) fall back to chronological zip.
 
 Consul's SDK plane is HTTP-only — there is no Nacos-style Payload gRPC plane,
 so this proxy has a single plane. Blocking queries (`?index=&wait=`) are
@@ -41,12 +46,34 @@ compat/consul/sdk-diff/
 Normalized (identifier / dynamic evidence only):
 - headers: `X-Consul-Index`, `X-Consul-ContentHash`, `X-Consul-KnownLeader`,
   `X-Consul-LastContact`
-- body keys: `CreateIndex`, `ModifyIndex`, `KnownLeader`, `LastContact`, `RaftIndex`
+- body keys: `CreateIndex`, `ModifyIndex`, `KnownLeader`, `LastContact`, `RaftIndex`,
+  `Index` (KV txn CAS/check-index cursor), `LTime` (Serf Lamport clock on user
+  events), and generated leaf-cert metadata (`SerialNumber`, `ValidAfter`,
+  `ValidBefore`, `ServiceURI`)
 - value keys: session/lock/check/accessor/secret IDs, UUIDs, unix-nano test IDs,
-  generated `<stem>-<timestamp>-<seq>` names
+  generated `<stem>-<timestamp>-<seq>` names, and 8-char `randomString(8)`
+  suffixes that appear only in one side's captures (static Consul vocabulary
+  such as `service-defaults` or `mesh-gateway` is preserved)
+- PEM blocks (`-----BEGIN ...`): collapsed to `<pem>` (certificates/keys are
+  freshly generated per agent)
+- Raft/Serf identity fields on `/v1/status/leader`, `/v1/status/peers`,
+  `/v1/operator/autopilot/health`, `/v1/operator/raft/configuration`: agent
+  address, node name, version, stable-since and Raft index/term are normalized
+  while health/leader/voter flags remain semantics
+- snapshot archive payloads (request and response): collapsed to
+  `<snapshot-archive>` (embedded Raft term/index/state makes byte equality
+  between two independent servers impossible; the archive format itself is
+  covered by snapshot tests)
 
 NOT normalized (semantics): `status`, `tags`, KV `value`, service port/address,
 ACL policy rules, config-entry bodies.
+
+Response comparison uses `status + body` only: gzip bodies are decoded before
+normalization, and HTTP infrastructure headers (server security headers, rate
+limit counters, diagnostics) are excluded because they differ even for
+semantically identical SDK replies. Consul SDK protocol headers
+(`X-Consul-Index` / `KnownLeader` / `LastContact`) are normalized and checked
+by `sdk-ab`.
 
 ## Isolation
 

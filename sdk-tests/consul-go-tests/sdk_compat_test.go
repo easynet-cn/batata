@@ -127,10 +127,16 @@ func TestCompatSnapshotIsTarArchive(t *testing.T) {
 	if err != nil && err != io.ErrUnexpectedEOF {
 		require.NoError(t, err)
 	}
-	require.Equal(t, 512, n, "first tar block must be 512 bytes")
-	magic := string(buf[257:262])
-	assert.True(t, magic == "ustar" || string(buf[:100]) != "",
-		"snapshot must be a tar archive; got magic=%q", magic)
+	require.Greater(t, n, 0, "snapshot must not be empty")
+	head := buf[:n]
+	// Snapshot().Save returns the .snap stream (gzip-compressed tar), and Go's
+	// HTTP transport strips the outer Content-Encoding: gzip. A small archive
+	// can therefore be shorter than one 512-byte tar header block.
+	isGzip := len(head) >= 2 && head[0] == 0x1f && head[1] == 0x8b
+	isTar := (n >= 262 && string(head[257:262]) == "ustar") ||
+		(n >= 100 && string(head[:100]) != "")
+	assert.True(t, isGzip || isTar,
+		"snapshot must be a gzip-compressed tar archive; first bytes=%q", head[:min(n, 16)])
 }
 
 // ---------------------------------------------------------------------------

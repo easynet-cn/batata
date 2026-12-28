@@ -421,6 +421,14 @@ pub async fn get_query(
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));
     }
 
+    // Upstream `state/query.go::PreparedQueryGet` validates UUID length before
+    // lookup; the RPC error surfaces as HTTP 500.
+    if id.len() != 36 {
+        return HttpResponse::InternalServerError().consul_error(ConsulError::new(
+            "failed prepared query lookup: index error: UUID must be 36 characters",
+        ));
+    }
+
     match query_service.get_query(&id) {
         Some(query) => {
             let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Queries));

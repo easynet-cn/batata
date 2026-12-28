@@ -1092,15 +1092,18 @@ pub async fn remove_raft_peer(
         _ => false,
     };
     if !peer_found {
-        let which = query
-            .id
-            .as_deref()
-            .or(query.address.as_deref())
-            .unwrap_or("?");
-        return HttpResponse::InternalServerError().consul_error(ConsulError::new(format!(
-            "Peer {} not found in the Raft configuration",
-            which
-        )));
+        // Upstream operator_raft_endpoint.go distinguishes the two selectors:
+        // `address %q was not found...` / `id %q was not found...`.
+        let message = if let Some(id) = query.id.as_deref() {
+            format!("id {:?} was not found in the Raft configuration", id)
+        } else {
+            let address = query.address.as_deref().unwrap_or("");
+            format!(
+                "address {:?} was not found in the Raft configuration",
+                address
+            )
+        };
+        return HttpResponse::InternalServerError().consul_error(ConsulError::new(message));
     }
 
     // Peer removal in Raft membership is a no-op in current implementation.

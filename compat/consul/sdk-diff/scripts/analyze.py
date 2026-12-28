@@ -24,13 +24,17 @@ Consul profile (what makes this different from the Nacos analyzer):
   - blocking queries (?index=<n>&wait=<duration>) are tagged as their own
     exchange subtype so long-poll cardinality differences do not create false
     MISMATCHes.
-  - pairing is chronological per plane (request i -> response i), matching the
-    Nacos HTTP plane; no gRPC stream layer exists for Consul's SDK.
+  - C2S/S2C records are paired by the proxy's `req_id`, so concurrent HTTP
+    connections and blocking queries never shift the chronological alignment;
+    legacy captures without `req_id` fall back to chronological zip.
+  - gzip response bodies are decoded before normalization; transport/wall-clock
+    headers (Date, Content-Length, Content-Encoding, Vary) are normalized.
 Advisory/report-only: never affects a gate; exit code is 0 for a valid run.
 """
 from __future__ import annotations
 
 import base64
+import gzip
 import json
 import re
 import sys
@@ -46,21 +50,61 @@ DYNAMIC_KEYS = {
     "x-consul-index", "x-consul-contenthash", "x-consul-knownleader",
     "x-consul-lastcontact", "createindex", "modifyindex", "knownleader",
     "lastcontact", "raftindex", "lockdelay", "requestid",
-}
-# Values that are identifiers, not semantics.
-DYNAMIC_VALUE_KEYS = {
-    "id", "accessorid", "secretid", "sessionid", "nodeid", "serviceid",
-    "lockid", "checkid", "hash", "contenthash", "token", "policyid", "roleid",
+    # KV txn `Index` is a CAS / check-index cursor, not a stable wire value.
+    "index",
+    # Serf Lamport clock on user events: a monotonic timestamp, not a wire value.
+    "ltime",
+    # Transport / wall-clock headers: not part of the Consul API semantics.
+    "date", "content-length", "content-encoding", "vary",
+    # Generated leaf certificate metadata: serial, validity window and the
+    # trust-domain-bearing SPIFFE URI differ per agent.
+    "serialnumber", "validafter", "validbefore", "serviceuri",
 }
 SENSITIVE_KEYS = {"token", "secret", "password", "authorization", "x-consul-token"}
 
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _LONG_DEC = re.compile(r"(?<![\w.])\d{12,20}(?![\w.])")
-# Suite uses two random-ID shapes (see randomID()/randomName helpers):
-#   <stem>-<unixnano> and <stem>-<8 alphanumeric chars>.
+# Suite uses two random-ID shapes (see randomID()/randomString helpers):
+#   <stem>-<unixnano> and <stem>-<8 lowercase alphanumeric chars>.
 _RAND_SUFFIX = re.compile(r"-(?=[0-9a-zA-Z]*\d)[0-9a-zA-Z]{8}(?![0-9a-zA-Z])")
+_ALPHA8_SUFFIX = re.compile(r"-([a-z0-9]{8})(?![a-z0-9])")
 # Test-generated names: <stem>-<unixnano>-<seq> (see randomID() in the suite).
 _GEN_NAME = re.compile(r"^(.*?)-\d{12,20}(-\d{1,3})?$")
+# Raft/Serf infrastructure fields that are agent-specific rather than API
+# semantics; normalized only on Raft/status exchanges.
+_INFRA_KEYS = {
+    "address", "id", "name", "node", "stablesince", "version",
+    "lastindex", "lastterm", "index",
+}
+_INFRA_EXCHANGES = (
+    "/v1/operator/autopilot/health",
+    "/v1/operator/raft/configuration",
+    "/v1/status/leader",
+    "/v1/status/peers",
+)
+# Discovered per analyze() run: tokens that appear only in one side's captures
+# and therefore are generated `randomString(8)` identifiers (not static words).
+_DYNAMIC_SUFFIXES: set[str] = set()
+
+
+def discover_dynamic_suffixes(base_dec: list[dict[str, Any]], combo_dec: list[dict[str, Any]]) -> set[str]:
+    """Find 8-char lowercase suffixes unique to one capture side.
+
+    `randomString(8)` returns lowercase letters/digits and ~7.7% of calls have
+    no digit, so `_RAND_SUFFIX` alone misses them. Comparing both runs lets us
+    distinguish generated IDs (present in only one side) from static Consul
+    vocabulary like `service-defaults` or `mesh-gateway` (present in both).
+    """
+    def collect(records: list[dict[str, Any]]) -> Counter[str]:
+        found: Counter[str] = Counter()
+        for rec in records:
+            for text in (rec.get("path", ""), str(rec.get("body", "")), str(rec.get("query", ""))):
+                for m in _ALPHA8_SUFFIX.finditer(text):
+                    found[m.group(1)] += 1
+        return found
+
+    a, b = collect(base_dec), collect(combo_dec)
+    return {tok for tok in (set(a) | set(b)) if (tok in a) != (tok in b)}
 
 
 def is_sensitive(key: str) -> bool:
@@ -77,13 +121,48 @@ def redact(value: Any) -> Any:
 
 
 def norm_str(value: str) -> str:
+    # PEM certificates/keys are freshly generated per agent and carry no API
+    # semantics; compare their presence rather than their bytes.
+    if "-----BEGIN " in value:
+        return "<pem>"
     value = _UUID.sub("<uuid>", value)
     value = _RAND_SUFFIX.sub("-<rand>", value)
+    if _DYNAMIC_SUFFIXES:
+        value = _ALPHA8_SUFFIX.sub(
+            lambda m: "-<rand>" if m.group(1) in _DYNAMIC_SUFFIXES else m.group(0),
+            value,
+        )
     value = _LONG_DEC.sub("<ts>", value)
     m = _GEN_NAME.match(value)
     if m:
         value = m.group(1) + "-<gen>"
     return value
+
+
+_B64 = re.compile(r"^[A-Za-z0-9+/]{4,}={0,2}$")
+
+
+def normalize_base64_json(value: str) -> str:
+    """Normalize dynamic IDs inside base64-encoded JSON KV values.
+
+    Semaphore/lock `.lock` keys embed `{"Limit":N,"Holders":{"<uuid>":true}}`,
+    so the base64 blob differs between two independent agents even for the
+    same holder count. Only rewrite when a dynamic ID is actually present;
+    ordinary semantic KV values stay byte-for-byte comparable.
+    """
+    if not _B64.fullmatch(value):
+        return value
+    try:
+        text = base64.b64decode(value, validate=True).decode("utf-8")
+        if not text.lstrip().startswith(("{", "[")):
+            return value
+        obj = json.loads(text)
+    except Exception:
+        return value
+    if norm_str(text) == text:
+        return value
+    canonical = norm_str(json.dumps(obj, sort_keys=True, separators=(",", ":")))
+    return base64.b64encode(canonical.encode("utf-8")).decode("ascii")
 
 
 def normalize(value: Any, key: str = "") -> Any:
@@ -99,9 +178,9 @@ def normalize(value: Any, key: str = "") -> Any:
             return sorted(items, key=lambda v: json.dumps(v, sort_keys=True, default=str))
         except Exception:
             return items
-    if isinstance(value, str) and key.lower() in DYNAMIC_VALUE_KEYS:
-        return norm_str(value)
     if isinstance(value, str):
+        if key.lower() == "value":
+            value = normalize_base64_json(value)
         return norm_str(value)
     return value
 
@@ -109,6 +188,14 @@ def normalize(value: Any, key: str = "") -> Any:
 def decode_body(raw: bytes) -> Any:
     if not raw:
         return None
+    # Capture stays raw; gzip is a transport encoding, not a wire-shape diff.
+    if raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except (OSError, EOFError):
+            # Truncated capture (e.g. a client aborted a long poll): keep the
+            # raw bytes rather than aborting the whole offline analysis.
+            pass
     text = raw.decode("utf-8", errors="replace")
     stripped = text.lstrip()
     if stripped.startswith(("{", "[")):
@@ -135,13 +222,23 @@ def decode_record(rec: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {
         "direction": rec.get("direction", ""),
         "seq": rec.get("seq"),
+        "req_id": rec.get("req_id"),
         "ts": rec.get("ts"),
         "elapsed_ns": rec.get("elapsed_ns"),
         "plane": PLANE,
     }
     headers = redact(headers_map(rec.get("headers", {})))
     raw = base64.b64decode(rec.get("body_b64") or "") if rec.get("body_b64") else b""
-    body = normalize(redact(decode_body(raw)))
+    # Snapshot uploads are compressed tar archives; decoding them as text can
+    # accidentally trip the PEM heuristic. Collapse before generic decoding.
+    if (
+        rec.get("method") == "PUT"
+        and rec.get("path") == "/v1/snapshot"
+        and (raw[:2] == b"\x1f\x8b" or raw.startswith(b"meta.json\x00"))
+    ):
+        body = "<snapshot-archive>"
+    else:
+        body = normalize(redact(decode_body(raw)))
     query = dict(parse_qsl(rec.get("query_raw") or "", keep_blank_values=True))
     blocking = bool(query.get("index") and query.get("wait"))
     out.update({
@@ -187,11 +284,46 @@ def exchange_identity(req: dict[str, Any]) -> str:
 
 
 def pair(records: list[dict[str, Any]]) -> dict[str, list[tuple[dict[str, Any], dict[str, Any]]]]:
-    """Chronological request->response pairing, grouped by exchange identity."""
+    """Pair C2S requests with S2C responses by `req_id`, grouped by exchange.
+
+    Concurrent HTTP connections and long-poll queries complete out of order,
+    so a global chronological zip shifts responses onto unrelated requests.
+    Legacy captures without `req_id` keep the old chronological fallback.
+    """
     ordered = sorted(records, key=lambda r: r.get("seq") or 0)
+    groups: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    if any(r.get("req_id") is not None for r in ordered):
+        reqs_by_id: dict[Any, list[dict[str, Any]]] = {}
+        resps_by_id: dict[Any, list[dict[str, Any]]] = {}
+        unpaired: list[dict[str, Any]] = []
+        for rec in ordered:
+            rid, direction = rec.get("req_id"), rec.get("direction")
+            if rid is None:
+                unpaired.append(rec)
+            elif direction == "C2S":
+                reqs_by_id.setdefault(rid, []).append(rec)
+            elif direction == "S2C":
+                resps_by_id.setdefault(rid, []).append(rec)
+            else:
+                unpaired.append(rec)
+        for rid, reqs in reqs_by_id.items():
+            resps = resps_by_id.get(rid, [])
+            for i, req in enumerate(reqs):
+                groups.setdefault(exchange_identity(req), []).append((req, resps[i] if i < len(resps) else {}))
+            for resp in resps[len(reqs):]:
+                groups.setdefault("ORPHAN S2C", []).append(({}, resp))
+        for rid, resps in resps_by_id.items():
+            if rid not in reqs_by_id:
+                for resp in resps:
+                    groups.setdefault("ORPHAN S2C", []).append(({}, resp))
+        for rec in unpaired:
+            if rec.get("direction") == "C2S":
+                groups.setdefault(exchange_identity(rec), []).append((rec, {}))
+            elif rec.get("direction") == "S2C":
+                groups.setdefault("ORPHAN S2C", []).append(({}, rec))
+        return groups
     reqs = [r for r in ordered if r.get("direction") == "C2S"]
     resps = [r for r in ordered if r.get("direction") == "S2C"]
-    groups: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
     for req, resp in zip(reqs, resps):
         groups.setdefault(exchange_identity(req), []).append((req, resp))
     for req in reqs[len(resps):]:
@@ -201,11 +333,46 @@ def pair(records: list[dict[str, Any]]) -> dict[str, list[tuple[dict[str, Any], 
     return groups
 
 
-def payload_of(rec: dict[str, Any], kind: str) -> dict[str, Any]:
+def _is_snapshot_archive(body: Any) -> bool:
+    return isinstance(body, str) and (
+        body.startswith("\u001f\ufffd\b") or body.startswith("meta.json\u0000")
+    )
+
+
+def _normalize_infra(body: Any, path_only: str) -> Any:
+    """Collapse agent-specific Raft/Serf identity fields on status exchanges."""
+    if path_only == "/v1/status/leader":
+        return "<raft-address>" if body else body
+    if path_only == "/v1/status/peers":
+        return ["<raft-address>"] * len(body) if isinstance(body, list) else body
+    if isinstance(body, dict):
+        return {
+            k: ("<dynamic>" if k.lower() in _INFRA_KEYS else _normalize_infra(v, path_only))
+            for k, v in body.items()
+        }
+    if isinstance(body, list):
+        return [_normalize_infra(v, path_only) for v in body]
+    return body
+
+
+def payload_of(rec: dict[str, Any], kind: str, exchange: str = "") -> dict[str, Any]:
+    body = rec.get("body")
+    # Snapshot archives embed the server's Raft term/index/state, so two
+    # independent agents never produce byte-identical snapshots. Compare only
+    # archive presence (the format itself is verified by the Consul tests).
+    if _is_snapshot_archive(body):
+        body = "<snapshot-archive>"
     if kind == "request":
         return {"method": rec.get("method"), "path": path_template(rec.get("path", "")),
-                "query": rec.get("query"), "body": rec.get("body")}
-    return {"status": rec.get("status"), "headers": rec.get("headers"), "body": rec.get("body")}
+                "query": rec.get("query"), "body": body}
+    # Response headers are HTTP infrastructure (server security headers, rate
+    # limit counters, diagnostics) and differ even for semantically identical
+    # SDK replies. Consul SDK protocol headers (X-Consul-Index / KnownLeader /
+    # LastContact) are normalized in decode_record and checked by sdk-ab.
+    path_only = exchange.split(" ", 1)[1].split(" [", 1)[0] if " " in exchange else exchange
+    if path_only.startswith(_INFRA_EXCHANGES):
+        body = _normalize_infra(body, path_only)
+    return {"status": rec.get("status"), "body": body}
 
 
 def fingerprint(value: Any) -> str:
@@ -254,8 +421,14 @@ def analyze(run_dir: Path, acl: str) -> dict[str, int]:
     base_cap = run_dir / acl / "baseline" / "captures" / f"{PLANE}.jsonl"
     combo_cap = run_dir / acl / "batata" / "captures" / f"{PLANE}.jsonl"
     base_raw, combo_raw = load_raw(base_cap), load_raw(combo_cap)
+    global _DYNAMIC_SUFFIXES
+    _DYNAMIC_SUFFIXES = set()
     base = [decode_record(r) for r in base_raw]
     combo = [decode_record(r) for r in combo_raw]
+    _DYNAMIC_SUFFIXES = discover_dynamic_suffixes(base, combo)
+    if _DYNAMIC_SUFFIXES:
+        base = [decode_record(r) for r in base_raw]
+        combo = [decode_record(r) for r in combo_raw]
     out_dir = run_dir / acl / "batata"  # analyzer output lands with the combo evidence
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -288,8 +461,10 @@ def analyze(run_dir: Path, acl: str) -> dict[str, int]:
             ]))
 
         for kind, idx in (("request", 0), ("response", 1)):
-            b_items = [payload_of(p[idx], kind) for p in bp]
-            c_items = [payload_of(p[idx], kind) for p in cp]
+            # Do not compare synthetic empty counterparts from unpaired
+            # requests/responses: they would create fake RAW_EQUAL rows.
+            b_items = [payload_of(p[idx], kind, exchange) for p in bp if p[idx]]
+            c_items = [payload_of(p[idx], kind, exchange) for p in cp if p[idx]]
             b_fp: dict[str, list[dict[str, Any]]] = {}
             c_fp: dict[str, list[dict[str, Any]]] = {}
             for item in b_items:

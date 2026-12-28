@@ -354,7 +354,7 @@ impl ConsulPlugin {
                 }
                 .with_default_policy(default_policy)
             } else {
-                AclService::disabled()
+                AclService::disabled().with_acl_disabled_response()
             },
             session,
             standalone_db_dir: db_dir,
@@ -463,7 +463,7 @@ impl ConsulPlugin {
                 }
                 .with_default_policy(default_policy)
             } else {
-                AclService::disabled()
+                AclService::disabled().with_acl_disabled_response()
             },
             session,
             standalone_db_dir: None,

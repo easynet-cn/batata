@@ -2,7 +2,7 @@ use batata_common::datetime::DateTimeExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use actix_web::{App, test, web};
+use actix_web::{App, http::Method, test, web};
 
 use batata_common::{ClusterHealthSummary, ClusterManager, ExtendedMemberInfo, MemberState};
 
@@ -6902,4 +6902,29 @@ async fn test_session_destroy_advances_exact_key_blocking_index() {
         "session destroy must advance exact-key blocking index"
     );
     assert_eq!(kv_get_index(&app, "lock/idx").await, new_idx);
+}
+
+#[actix_web::test]
+async fn test_http_acl_disabled_returns_upstream_401() {
+    let app = create_test_app_with_acl(AclService::disabled().with_acl_disabled_response()).await;
+    for (method, uri) in [
+        (
+            Method::GET,
+            "/v1/acl/token/00000000-0000-0000-0000-000000000001",
+        ),
+        (Method::GET, "/v1/acl/tokens"),
+        (Method::PUT, "/v1/acl/bootstrap"),
+    ] {
+        let resp = test::call_service(
+            &app,
+            test::TestRequest::default()
+                .method(method.clone())
+                .uri(uri)
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), 401, "acl disabled response for {uri}");
+        let body = test::read_body(resp).await;
+        assert_eq!(body, "ACL support disabled");
+    }
 }

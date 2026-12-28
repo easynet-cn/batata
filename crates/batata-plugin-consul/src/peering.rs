@@ -1071,8 +1071,10 @@ pub async fn get_peering(
             let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Peering));
             consul_ok(&meta).json(peering)
         }
-        None => HttpResponse::NotFound()
-            .consul_error(ConsulError::new(format!("Peering '{}' not found", name))),
+        None => HttpResponse::NotFound().consul_error(ConsulError::new(format!(
+            "Peering not found for \"{}\"",
+            name
+        ))),
     }
 }
 
@@ -1102,8 +1104,10 @@ pub async fn delete_peering(
         let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Peering));
         consul_ok(&meta).finish()
     } else {
-        HttpResponse::NotFound()
-            .consul_error(ConsulError::new(format!("Peering '{}' not found", name)))
+        HttpResponse::NotFound().consul_error(ConsulError::new(format!(
+            "Peering not found for \"{}\"",
+            name
+        )))
     }
 }
 
@@ -1171,7 +1175,7 @@ pub async fn import_peering_services(
         }
         None => {
             return HttpResponse::NotFound().consul_error(ConsulError::new(format!(
-                "Peering '{}' not found",
+                "Peering not found for \"{}\"",
                 peer_name
             )));
         }
@@ -1266,8 +1270,10 @@ pub async fn get_peering_persistent(
             let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Peering));
             consul_ok(&meta).json(peering)
         }
-        None => HttpResponse::NotFound()
-            .consul_error(ConsulError::new(format!("Peering '{}' not found", name))),
+        None => HttpResponse::NotFound().consul_error(ConsulError::new(format!(
+            "Peering not found for \"{}\"",
+            name
+        ))),
     }
 }
 
@@ -1297,8 +1303,10 @@ pub async fn delete_peering_persistent(
         let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Peering));
         consul_ok(&meta).finish()
     } else {
-        HttpResponse::NotFound()
-            .consul_error(ConsulError::new(format!("Peering '{}' not found", name)))
+        HttpResponse::NotFound().consul_error(ConsulError::new(format!(
+            "Peering not found for \"{}\"",
+            name
+        )))
     }
 }
 

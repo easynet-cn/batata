@@ -139,6 +139,7 @@ sha2 = "0.11"
 sha1 = "0.11"
 aes-gcm = "0.11"
 tar = "0.4"
+flate2 = "1.1"
 
 # Telemetry
 opentelemetry = { version = "0.33", features = ["trace", "metrics"] }

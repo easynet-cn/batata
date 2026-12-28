@@ -1021,9 +1021,10 @@ pub async fn agent_health_service_by_name(
 /// Places a service into maintenance mode
 pub async fn set_service_maintenance(
     req: HttpRequest,
-    _agent: web::Data<ConsulAgentService>,
+    agent: web::Data<ConsulAgentService>,
     health_service: web::Data<ConsulHealthService>,
     acl_service: web::Data<AclService>,
+    dc_config: web::Data<ConsulDatacenterConfig>,
     path: web::Path<String>,
     query: web::Query<MaintenanceRequest>,
     index_provider: web::Data<ConsulIndexProvider>,
@@ -1035,14 +1036,22 @@ pub async fn set_service_maintenance(
         .clone()
         .unwrap_or_else(|| "Maintenance".to_string());
 
-    // Check ACL authorization for service write (maintenance requires write)
+    // Upstream `vetServiceUpdateWithAuthorizer` resolves the service ID to its
+    // service name and checks `service:write` on that name (not the ID).
+    let namespace = dc_config.resolve_ns(&None);
+    let reg = agent
+        .naming_store
+        .get_by_service_id(&namespace, &service_id)
+        .and_then(|data| serde_json::from_slice::<AgentServiceRegistration>(&data).ok());
+    let Some(reg) = reg else {
+        return HttpResponse::NotFound().consul_error(ConsulError::new(format!(
+            "Unknown service ID \"{}\". Ensure that the service ID is passed, not the service name.",
+            service_id
+        )));
+    };
+
     let authz = acl_service
-        .authorize_request(
-            &req,
-            ResourceType::Service,
-            &service_id,
-            true, // write access required
-        )
+        .authorize_request(&req, ResourceType::Service, &reg.name, true)
         .await;
     if !authz.allowed {
         return HttpResponse::Forbidden().consul_error(ConsulError::new(&authz.reason));

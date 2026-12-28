@@ -44,6 +44,7 @@ metrics = { workspace = true }
 
 # Snapshot archive format
 tar = { workspace = true }
+flate2 = { workspace = true }
 sha2 = { workspace = true }
 
 # Error handling

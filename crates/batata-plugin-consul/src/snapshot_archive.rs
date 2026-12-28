@@ -2,10 +2,14 @@
 //!
 //! Implements the same tar-based format as `consul/snapshot/archive.go`:
 //!
-//! A snapshot archive is a tar file containing three members:
+//! A snapshot archive is a gzip-compressed tar file containing three members:
 //! - `meta.json`   — JSON-encoded Raft snapshot metadata
 //! - `state.bin`   — Binary-encoded Raft state (opaque blob)
 //! - `SHA256SUMS`  — SHA-256 hashes of `meta.json` and `state.bin`
+//!
+//! Upstream `snapshot/snapshot.go` wraps `tar.NewWriter` in `gzip.NewWriter`, so
+//! the `.snap` stream returned by `GET /v1/snapshot` (before HTTP gzip) is
+//! gzip(tar). `read_archive` also accepts plain tar for backward compatibility.
 //!
 //! The `SHA256SUMS` file uses the same format as Consul's `hashList.Encode`:
 //! ```text
@@ -18,7 +22,8 @@
 //! Raft implementation decides what goes inside.
 
 use batata_common::datetime::DateTimeExt;
-use std::io::{Read, Write};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use std::io::{BufRead, BufReader, Read, Write};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -109,11 +114,14 @@ pub fn write_archive<W: Write>(
         STATE_FILE
     );
 
-    let mut builder = tar::Builder::new(out);
+    // Upstream wraps the tar writer in gzip.NewWriter (snapshot/snapshot.go).
+    let mut compressor = GzEncoder::new(out, Compression::default());
+    let mut builder = tar::Builder::new(&mut compressor);
     append_file(&mut builder, META_FILE, &meta_bytes)?;
     append_file(&mut builder, STATE_FILE, state)?;
     append_file(&mut builder, SHA256SUMS_FILE, sha256sums.as_bytes())?;
-    builder.finish()?;
+    builder.into_inner()?;
+    compressor.finish()?;
     Ok(())
 }
 
@@ -144,7 +152,13 @@ pub struct ParsedArchive {
 /// The SHA256SUMS file is checked against the actual contents; a mismatch
 /// returns `ErrorKind::InvalidData`.
 pub fn read_archive<R: Read>(input: R) -> std::io::Result<ParsedArchive> {
-    let mut archive = tar::Archive::new(input);
+    let mut buffered = BufReader::new(input);
+    let reader: Box<dyn Read> = if buffered.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+        Box::new(GzDecoder::new(buffered))
+    } else {
+        Box::new(buffered)
+    };
+    let mut archive = tar::Archive::new(reader);
 
     let mut meta_bytes: Option<Vec<u8>> = None;
     let mut state_bytes: Option<Vec<u8>> = None;
@@ -282,6 +296,42 @@ fn hex_nibble(c: u8) -> std::io::Result<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archive_is_gzip_compressed_and_plain_tar_still_readable() {
+        let meta = SnapshotMeta {
+            id: "1-42-gzip".to_string(),
+            index: 42,
+            ..Default::default()
+        };
+        let state = b"gzip snapshot state";
+        let mut gz_buf = Vec::new();
+        write_archive(&mut gz_buf, meta.clone(), state).unwrap();
+        assert_eq!(&gz_buf[..2], &[0x1f, 0x8b], "upstream .snap is gzip(tar)");
+        let parsed = read_archive(&gz_buf[..]).unwrap();
+        assert_eq!(parsed.meta.id, meta.id);
+        assert_eq!(parsed.state, state);
+
+        // Legacy plain-tar archives (and tampered-state fixtures) remain readable.
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            let meta_bytes = serde_json::to_vec_pretty(&meta).unwrap();
+            append_file(&mut builder, META_FILE, &meta_bytes).unwrap();
+            append_file(&mut builder, STATE_FILE, state).unwrap();
+            let sums = format!(
+                "{}  {}\n{}  {}\n",
+                hex_digest(Sha256::digest(&meta_bytes)),
+                META_FILE,
+                hex_digest(Sha256::digest(state)),
+                STATE_FILE
+            );
+            append_file(&mut builder, SHA256SUMS_FILE, sums.as_bytes()).unwrap();
+            builder.finish().unwrap();
+        }
+        let parsed = read_archive(&tar_buf[..]).unwrap();
+        assert_eq!(parsed.state, state);
+    }
 
     #[test]
     fn round_trip_empty_state() {

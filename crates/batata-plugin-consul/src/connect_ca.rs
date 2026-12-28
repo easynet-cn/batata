@@ -1509,7 +1509,16 @@ impl ConsulConnectCAService {
     ) -> AgentAuthorizeResponse {
         // Extract source service from SPIFFE URI
         let source = client_cert_uri.rsplit('/').next().unwrap_or("unknown");
+        self.authorize_with_source(target, source, l7)
+    }
 
+    /// Authorize using an already-validated SPIFFE service identity.
+    pub fn authorize_with_source(
+        &self,
+        target: &str,
+        source: &str,
+        l7: Option<&L7Request>,
+    ) -> AgentAuthorizeResponse {
         let result = self.check_intention(source, target, l7);
         AgentAuthorizeResponse {
             authorized: result.allowed,
@@ -2121,6 +2130,13 @@ pub async fn get_intention(
     }
 
     let id = path.into_inner();
+    // Upstream `state/intention.go` looks up intentions by UUID bytes and
+    // rejects non-36-char IDs before checking existence.
+    if !is_uuid36(&id) {
+        return HttpResponse::BadRequest().consul_error(ConsulError::new(
+            "failed config entry lookup: index error: UUID must be 36 characters",
+        ));
+    }
     match ca_service.get_intention(&id) {
         Some(intention) => {
             let meta =
@@ -2245,6 +2261,90 @@ pub async fn match_intentions(
     consul_ok(&meta).json(result)
 }
 
+/// Upstream `state/query.go::uuidStringToBytes` requires a 36-character UUID
+/// before looking up intentions or prepared queries.
+fn is_uuid36(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| {
+            if i == 8 || i == 13 || i == 18 || i == 23 {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// Validate a Connect client certificate SPIFFE service ID, mirroring upstream
+/// `agent/connect/uri.go::ParseCertURI` and `AgentConnectAuthorize`.
+///
+/// Upstream requires scheme `spiffe://` and path
+/// `/[ap/<ap>/]ns/<ns>/dc/<dc>/svc/<service>`; a short URI such as
+/// `spiffe://dc1/web` is rejected with 400 rather than treated as service `web`.
+fn parse_connect_client_service(client_cert_uri: &str) -> Result<String, &'static str> {
+    let rest = client_cert_uri
+        .strip_prefix("spiffe://")
+        .ok_or("ClientCertURI not a valid Connect identifier")?;
+    let (host, path) = rest
+        .split_once('/')
+        .ok_or("ClientCertURI not a valid Connect identifier")?;
+    if host.is_empty() {
+        return Err("ClientCertURI not a valid Connect identifier");
+    }
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let offset = if parts.first() == Some(&"ap") { 2 } else { 0 };
+    if parts.len() == offset + 6
+        && parts[offset] == "ns"
+        && parts[offset + 2] == "dc"
+        && parts[offset + 4] == "svc"
+        && !parts[offset + 1].is_empty()
+        && !parts[offset + 3].is_empty()
+        && !parts[offset + 5].is_empty()
+    {
+        return Ok(parts[offset + 5].to_string());
+    }
+    // Upstream `connect.ParseCertURI` recognizes agent/server/gateway SPIFFE IDs
+    // but rejects them as non-service identities; any other malformed path is
+    // "not a valid Connect identifier".
+    let is_other_spiffe = parts.first() == Some(&"agent")
+        || parts.first() == Some(&"gateway")
+        || (parts.first() == Some(&"ap")
+            && matches!(parts.get(2), Some(&"agent") | Some(&"gateway")));
+    if is_other_spiffe {
+        Err("ClientCertURI not a valid Service identifier")
+    } else {
+        Err("ClientCertURI not a valid Connect identifier")
+    }
+}
+
+/// Shared `/v1/agent/connect/authorize` decision logic (in-memory and persistent).
+fn authorize_connect_request(
+    acl_service: &AclService,
+    ca_service: &ConsulConnectCAService,
+    index_provider: &ConsulIndexProvider,
+    auth_req: AgentAuthorizeRequest,
+) -> HttpResponse {
+    if auth_req.target.is_empty() {
+        return HttpResponse::BadRequest().consul_error("Target service must be specified");
+    }
+    let source = match parse_connect_client_service(&auth_req.client_cert_uri) {
+        Ok(service) => service,
+        Err(reason) => return HttpResponse::BadRequest().consul_error(reason),
+    };
+
+    let l7 = build_l7_request(auth_req.method.as_deref(), auth_req.path.as_deref());
+    let mut response = ca_service.authorize_with_source(&auth_req.target, &source, l7.as_ref());
+    if response.reason.starts_with("No intention matched") {
+        // Upstream falls back to `authz.IntentionDefaultAllow(nil)` with reason
+        // "Default behavior configured by ACLs" when no intention matches.
+        response = AgentAuthorizeResponse {
+            authorized: acl_service.intention_default_allow(),
+            reason: "Default behavior configured by ACLs".to_string(),
+        };
+    }
+    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ConnectCA));
+    consul_ok(&meta).json(response)
+}
+
 /// POST /v1/agent/connect/authorize - Authorize a connection
 pub async fn connect_authorize(
     req: HttpRequest,
@@ -2260,11 +2360,12 @@ pub async fn connect_authorize(
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
 
-    let auth_req = body.into_inner();
-    let l7 = build_l7_request(auth_req.method.as_deref(), auth_req.path.as_deref());
-    let response = ca_service.authorize(&auth_req.target, &auth_req.client_cert_uri, l7.as_ref());
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ConnectCA));
-    consul_ok(&meta).json(response)
+    authorize_connect_request(
+        &acl_service,
+        &ca_service,
+        &index_provider,
+        body.into_inner(),
+    )
 }
 
 /// GET /v1/connect/intentions/exact - Get intention by exact source/destination
@@ -2527,6 +2628,13 @@ pub async fn get_intention_persistent(
     }
 
     let id = path.into_inner();
+    // Upstream `state/intention.go` looks up intentions by UUID bytes and
+    // rejects non-36-char IDs before checking existence.
+    if !is_uuid36(&id) {
+        return HttpResponse::BadRequest().consul_error(ConsulError::new(
+            "failed config entry lookup: index error: UUID must be 36 characters",
+        ));
+    }
     match ca_service.get_intention(&id) {
         Some(intention) => {
             let meta =
@@ -2655,11 +2763,12 @@ pub async fn connect_authorize_persistent(
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
 
-    let auth_req = body.into_inner();
-    let l7 = build_l7_request(auth_req.method.as_deref(), auth_req.path.as_deref());
-    let response = ca_service.authorize(&auth_req.target, &auth_req.client_cert_uri, l7.as_ref());
-    let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ConnectCA));
-    consul_ok(&meta).json(response)
+    authorize_connect_request(
+        &acl_service,
+        &ca_service,
+        &index_provider,
+        body.into_inner(),
+    )
 }
 
 /// GET /v1/connect/intentions/exact (persistent)
@@ -2737,6 +2846,35 @@ pub async fn delete_intention_exact_persistent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_connect_client_service_matches_upstream_spiffe_rules() {
+        assert_eq!(
+            parse_connect_client_service(
+                "spiffe://test.consul/ns/default/dc/dc1/svc/source-service"
+            )
+            .unwrap(),
+            "source-service"
+        );
+        assert_eq!(
+            parse_connect_client_service("spiffe://test.consul/ap/part1/ns/ns1/dc/dc1/svc/web")
+                .unwrap(),
+            "web"
+        );
+        assert_eq!(
+            parse_connect_client_service("spiffe://dc1/auth-src-x93aymd9").unwrap_err(),
+            "ClientCertURI not a valid Connect identifier"
+        );
+        assert_eq!(
+            parse_connect_client_service("https://test.consul/ns/default/dc/dc1/svc/web")
+                .unwrap_err(),
+            "ClientCertURI not a valid Connect identifier"
+        );
+        assert_eq!(
+            parse_connect_client_service("spiffe://test.consul/agent/server/dc/dc1").unwrap_err(),
+            "ClientCertURI not a valid Service identifier"
+        );
+    }
 
     #[test]
     fn test_cached_path_regex_reuses_compiled_pattern() {

@@ -1075,9 +1075,10 @@ pub async fn renew_session(
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::Sessions));
     match session_service.renew_session(&session_id).await {
         Some(session) => consul_ok(&meta).json(vec![session]),
-        None => {
-            HttpResponse::NotFound().consul_error(ConsulError::new("Session not found or expired"))
-        }
+        None => HttpResponse::NotFound().consul_error(ConsulError::new(format!(
+            "Session id '{}' not found",
+            session_id
+        ))),
     }
 }
 

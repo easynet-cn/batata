@@ -46,13 +46,23 @@ pub struct KVPair {
     /// The `flags` field.
     pub flags: u64,
 
-    #[serde(skip_serializing_if = "Option::is_none")]
-    /// The `value` field.
+    /// The `value` field. Upstream `structs.DirEntry.Value` has no `omitempty`,
+    /// so an empty/nil value serializes as `"Value": null` rather than being
+    /// omitted or encoded as an empty base64 string.
     pub value: Option<String>, // Base64 encoded
 
     #[serde(skip_serializing_if = "Option::is_none")]
     /// The `session` field.
     pub session: Option<String>,
+}
+
+/// Encode a KV value as base64, normalizing empty bodies to `None`.
+///
+/// Upstream `KVSPut` initializes `DirEntry.Value = nil` and copies the request
+/// body into it; an empty body therefore leaves `Value` nil, which marshals as
+/// `"Value": null` in `GET /v1/kv/...` responses.
+fn encode_kv_value(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| BASE64.encode(value.as_bytes()))
 }
 
 impl KVPair {
@@ -65,7 +75,7 @@ impl KVPair {
             modify_index: now,
             lock_index: 0,
             flags: 0,
-            value: Some(BASE64.encode(value.as_bytes())),
+            value: encode_kv_value(value),
             session: None,
         }
     }
@@ -848,6 +858,7 @@ impl ConsulKVService {
         encoded_value: Option<String>,
         flags: Option<u64>,
     ) -> StoredKV {
+        let encoded_value = encoded_value.filter(|v| !v.is_empty());
         let index = self.next_index();
         let now = current_timestamp();
 
@@ -921,7 +932,7 @@ impl ConsulKVService {
         {
             return Err("injected Raft write failure".to_string());
         }
-        let encoded = Some(BASE64.encode(value.as_bytes()));
+        let encoded = encode_kv_value(value);
         let stored = self.build_stored_kv(&key, encoded, flags).await;
         if self.store.is_none() && self.raft_node.is_some() {
             let json = serde_json::to_string(&stored)
@@ -983,7 +994,7 @@ impl ConsulKVService {
         if let Some(mut existing) = self.get_stored_async(&key).await {
             if existing.pair.modify_index == cas_index {
                 existing.pair.modify_index = self.next_index();
-                existing.pair.value = Some(BASE64.encode(value.as_bytes()));
+                existing.pair.value = encode_kv_value(value);
                 if let Some(f) = flags {
                     existing.pair.flags = f;
                 }
@@ -1042,7 +1053,7 @@ impl ConsulKVService {
         if (self.raft_node.is_none() || self.store.is_some()) && self.lock_delay.is_active(key) {
             return Ok(false);
         }
-        let encoded = Some(BASE64.encode(value.as_bytes()));
+        let encoded = encode_kv_value(value);
         let expected_modify = self
             .get_stored_async(key)
             .await
@@ -1112,7 +1123,7 @@ impl ConsulKVService {
         flags: Option<u64>,
         session_id: &str,
     ) -> Result<bool, String> {
-        let encoded = Some(BASE64.encode(value.as_bytes()));
+        let encoded = encode_kv_value(value);
         let expected_modify = self
             .get_stored_async(key)
             .await
@@ -2724,6 +2735,10 @@ pub async fn put_kv(
 ) -> HttpResponse {
     let key = req.match_info().get("key").unwrap_or("").to_string();
 
+    // Upstream KVSPut checks for an empty key name before validateKVKey.
+    if key.is_empty() {
+        return HttpResponse::BadRequest().consul_error(ConsulError::new("Missing key name"));
+    }
     // Validate key (matches Consul's validateKVKey)
     if let Err(reason) = validate_kv_key(&key) {
         return HttpResponse::BadRequest().consul_error(ConsulError::new(&reason));
@@ -2990,26 +3005,27 @@ const DEFAULT_KV_MAX_VALUE_SIZE: usize = 512 * 1024;
 ///
 /// Returns `Ok(())` if valid, `Err(reason)` if invalid.
 fn validate_kv_key(key: &str) -> Result<(), String> {
+    // Error wording matches upstream `validateKVKey` (agent/kvs_endpoint.go).
     if key.is_empty() {
-        return Err("Key must not be empty".to_string());
+        return Err("empty key name is not allowed".to_string());
     }
     if key.starts_with('/') {
-        return Err("Key must not begin with a '/'".to_string());
+        return Err("invalid key name, must not begin with '/'".to_string());
     }
     if key != key.trim() {
-        return Err("Key must not have leading or trailing whitespace".to_string());
+        return Err("invalid key name, leading/trailing spaces are not allowed".to_string());
     }
     // Check for path traversal in raw key
     for component in key.split('/') {
         if component == ".." {
-            return Err("Key must not contain '..' path traversal".to_string());
+            return Err("invalid key name, path traversal is not allowed".to_string());
         }
     }
     // Check for common URL-encoded traversal attacks (%2E%2E = "..", %2F = "/")
     // Actix-web already decodes the URL path, but be defensive about double-encoding.
     let lower = key.to_lowercase();
     if lower.contains("%2e%2e") || lower.contains("%2f..") || lower.contains("..%2f") {
-        return Err("Key must not contain encoded path traversal".to_string());
+        return Err("invalid key name, path traversal is not allowed".to_string());
     }
     Ok(())
 }
@@ -3122,20 +3138,14 @@ pub async fn import_kv(
 
     let pairs_to_import = body.into_inner();
     let mut success_count = 0;
-    let mut failed_count = 0;
+    let failed_count = 0;
 
-    // Import each KV pair
+    // Import each KV pair, preserving nil values (e.g. lock holder keys).
     for pair in pairs_to_import {
-        // Decode value if present
-        if let Some(decoded) = pair.decoded_value() {
-            // Store the pair with original flags
-            kv_service
-                .put(pair.key.clone(), &decoded, Some(pair.flags))
-                .await;
-            success_count += 1;
-        } else {
-            failed_count += 1;
-        }
+        kv_service
+            .put_base64(pair.key.clone(), pair.value.clone(), Some(pair.flags))
+            .await;
+        success_count += 1;
     }
 
     #[derive(Serialize)]
@@ -3644,7 +3654,12 @@ mod tests {
         let service = ConsulKVService::new();
 
         let pair = service.put("empty".to_string(), "", None).await;
-        assert_eq!(pair.decoded_value(), Some(String::new()));
+        // Upstream DirEntry.Value is nil for an empty PUT body: JSON null,
+        // not an empty base64 string and not an omitted field.
+        assert_eq!(pair.value, None);
+        assert_eq!(pair.decoded_value(), None);
+        let serialized = serde_json::to_value(&pair).unwrap();
+        assert!(serialized.get("Value").is_some_and(|v| v.is_null()));
     }
 
     #[tokio::test]

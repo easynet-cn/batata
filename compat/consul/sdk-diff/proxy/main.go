@@ -17,6 +17,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -35,11 +36,16 @@ import (
 const maxCaptureBytes = 8 << 20
 
 var seq atomic.Uint64
+var reqSeq atomic.Uint64
 var processStart = time.Now()
 
+type reqIDKeyType struct{}
+
+var reqIDKey = reqIDKeyType{}
+
 type capture struct {
-	mu     sync.Mutex
-	file   *os.File
+	mu   sync.Mutex
+	file *os.File
 }
 
 func newCapture(dir string) (*capture, error) {
@@ -177,11 +183,18 @@ func main() {
 	// EOF/Close. Normal request/response bodies are captured in full; streams
 	// capture up to maxCaptureBytes with `truncated=true`.
 	proxy.ModifyResponse = func(resp *http.Response) error {
+		var reqID uint64
+		if resp.Request != nil {
+			if v, ok := resp.Request.Context().Value(reqIDKey).(uint64); ok {
+				reqID = v
+			}
+		}
 		resp.Body = &recordingBody{
 			reader: resp.Body,
 			cap:    c,
 			rec: map[string]any{
 				"direction": "S2C",
+				"req_id":    reqID,
 				"phase":     "response_read",
 				"status":    resp.StatusCode,
 				"headers":   resp.Header,
@@ -197,10 +210,16 @@ func main() {
 	proxy.Transport = transport
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Give each HTTP exchange an explicit pairing ID. ReverseProxy clones
+		// the request context, so ModifyResponse can attach the same req_id to
+		// the S2C record even when concurrent connections interleave.
+		reqID := reqSeq.Add(1)
+		r = r.WithContext(context.WithValue(r.Context(), reqIDKey, reqID))
 		body, truncated := readBody(r.Body)
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		rec := map[string]any{
 			"direction": "C2S",
+			"req_id":    reqID,
 			"phase":     "request_read",
 			"method":    r.Method,
 			"path":      r.URL.Path,
