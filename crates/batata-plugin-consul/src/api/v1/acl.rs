@@ -452,15 +452,8 @@ async fn acl_admin_guard(
     let path = req.path().to_string();
     let write = !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
 
-    if let Some(acl) = req.app_data::<web::Data<AclService>>() {
-        // Upstream `agent/acl_endpoint.go::checkACLDisabled` returns 401 for
-        // every /v1/acl/* route when ACLs are disabled (including bootstrap,
-        // login and token/self).
-        if !acl.is_enabled() && acl.has_acl_disabled_response() {
-            return Ok(req
-                .into_response(HttpResponse::Unauthorized().consul_error("ACL support disabled")));
-        }
-        if !is_public_acl_route(&path) {
+    if !is_public_acl_route(&path) {
+        if let Some(acl) = req.app_data::<web::Data<AclService>>() {
             let authz = acl.authorize_acl_admin(req.request(), write).await;
             if !authz.allowed {
                 return Ok(req.into_response(HttpResponse::Forbidden().consul_error(&authz.reason)));

@@ -675,11 +675,6 @@ pub struct AclService {
     agent_tokens: Arc<RwLock<HashMap<String, String>>>,
     /// Serializes first-bootstrap creation across request handlers.
     bootstrap_lock: Arc<tokio::sync::Mutex<()>>,
-    /// When ACLs are disabled, upstream Consul rejects every `/v1/acl/*` route
-    /// with 401 "ACL support disabled". Production wiring sets this flag;
-    /// `AclService::disabled()` leaves it off so in-process handler tests can
-    /// still exercise ACL routes against an unbootstrapped service.
-    acl_disabled_response: bool,
 }
 
 impl Default for AclService {
@@ -698,7 +693,6 @@ impl AclService {
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
-            acl_disabled_response: false,
         }
     }
 
@@ -720,7 +714,6 @@ impl AclService {
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
-            acl_disabled_response: false,
         };
         svc.init_bootstrap(Some(token)).await;
         svc
@@ -735,21 +728,7 @@ impl AclService {
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
-            acl_disabled_response: false,
         }
-    }
-
-    /// Enable upstream's 401 "ACL support disabled" response on `/v1/acl/*`
-    /// when ACLs are turned off. Used by production wiring; in-process tests
-    /// keep `disabled()` permissive so they can exercise ACL handlers directly.
-    pub fn with_acl_disabled_response(mut self) -> Self {
-        self.acl_disabled_response = true;
-        self
-    }
-
-    /// Whether the upstream ACL-disabled response is enabled.
-    pub fn has_acl_disabled_response(&self) -> bool {
-        self.acl_disabled_response
     }
 
     /// Override `default_policy`, matching upstream `acl.default_policy`.
@@ -780,7 +759,6 @@ impl AclService {
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
-            acl_disabled_response: false,
         };
         svc.ensure_anonymous_token().await;
         svc
@@ -821,7 +799,6 @@ impl AclService {
             raft_node: None,
             agent_tokens: Arc::new(RwLock::new(HashMap::new())),
             bootstrap_lock: Arc::new(tokio::sync::Mutex::new(())),
-            acl_disabled_response: false,
         };
 
         svc.ensure_anonymous_token().await;

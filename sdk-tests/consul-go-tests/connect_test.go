@@ -379,7 +379,7 @@ func TestConnectAuthorize(t *testing.T) {
 	authReq := &api.AgentAuthorizeParams{
 		Target:           dstService,
 		ClientCertSerial: "",
-		ClientCertURI:    "spiffe://dc1/" + srcService,
+		ClientCertURI:    "spiffe://consul/ns/default/dc/dc1/svc/" + srcService,
 	}
 
 	auth, err := client.Agent().ConnectAuthorize(authReq)
