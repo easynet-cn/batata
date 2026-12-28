@@ -16,6 +16,8 @@ Checks:
  10. the declared Nacos alignment target matches every executable/config
      version declaration (Java SDK pom, server compat version, inventory headings)
  11. README layout F-ID counts match the recomputed per-inventory row counts
+ 12. 🟢 rows with explicit `vN/...` paths in anchor-bearing inventories map
+     to a real Actix route (scope + handler), not just an existing crate
 
 Rationale: the old checker only validated ID syntax and one number in the
 Summary row, so hand-maintained inventories could drift (false 🟢 rows, stale
@@ -45,6 +47,12 @@ ROW_RE = re.compile(r"^\|\s*F-(?:NAC|CON|APO|SYS)-[A-Z][A-Z-]*[A-Z]-\d+\s*\|")
 TROW_RE = re.compile(r"^\|\s*T-(?:NAC|CON|APO|SYS)-")
 FID_REF_RE = re.compile(r"\bF-(?:NAC|CON|APO|SYS)-[A-Z][A-Z-]*[A-Z]-\d+\b")
 CRATE_RE = re.compile(r"\bbatata-[a-z0-9-]+\b")
+EXPLICIT_PATH_RE = re.compile(r"`(/?v[0-9]/[a-zA-Z0-9_/{}$.?=&-]+)`")
+ROUTE_ATTR_RE = re.compile(r'#\[(?:get|post|put|delete|patch)\(\s*"([^"]*)"')
+ROUTE_CALL_RE = re.compile(r'\.route\(\s*"([^"]*)"')
+RESOURCE_RE = re.compile(r'web::resource\(\s*"([^"]*)"')
+SCOPE_RE = re.compile(r'web::scope\(\s*"([^"]*)"')
+ROUTES_WITH_RE = re.compile(r'routes_with\([^,]+,\s*"([^"]+)"')
 TOTAL_RE = re.compile(r"^\|\s*\*\*Total\*\*\s*\|")
 GS_ROW_RE = re.compile(r"^\|\s*(Nacos|Consul|Apollo|\*\*Total\*\*)\s*\|")
 PATH_REF_RE = re.compile(r"`((?:docs/compat|scripts|reports|crates|sdk-tests)/[^`]+)`")
@@ -113,6 +121,102 @@ def crate_anchored(line: str) -> bool:
     return any((ROOT / "crates" / name).is_dir() for name in set(CRATE_RE.findall(line)))
 
 
+def load_route_index() -> dict[str, set[str]]:
+    """Index Actix scopes and routes declared under crates/ (excluding tests).
+
+    A `scope` is only paired with routes from the same crate: combining an
+    unrelated crate's scope with another crate's handler used to manufacture
+    false positives (e.g. consul's `/leave` under a phantom `server` scope).
+    """
+    crate_routes: dict[str, set[str]] = defaultdict(set)
+    crate_scopes: dict[str, set[str]] = defaultdict(set)
+    all_routes: set[str] = set()
+    all_scopes: set[str] = set()
+    local_pairs: set[str] = set()
+
+    for path in sorted((ROOT / "crates").rglob("*.rs")):
+        if "tests" in path.parts:
+            continue
+        src = path.read_text(errors="ignore").split("#[cfg(test)]")[0]
+        crate = path.relative_to(ROOT / "crates").parts[0]
+        routes = {
+            m.strip("/")
+            for rx in (ROUTE_ATTR_RE, RESOURCE_RE, ROUTE_CALL_RE)
+            for m in rx.findall(src)
+        }
+        scopes = {
+            m.strip("/")
+            for rx in (SCOPE_RE, ROUTES_WITH_RE)
+            for m in rx.findall(src)
+        }
+        crate_routes[crate].update(routes)
+        crate_scopes[crate].update(scopes)
+        all_routes.update(routes)
+        all_scopes.update(scopes)
+        for route in routes:
+            for scope in scopes:
+                if scope:
+                    local_pairs.add(f"{scope}/{route}")
+
+    combos: set[str] = set()
+    for crate, scopes in crate_scopes.items():
+        for scope in scopes:
+            for route in crate_routes[crate]:
+                if scope:
+                    combos.add(f"{scope}/{route}")
+
+    return {
+        "local_pairs": local_pairs,
+        "combos": combos,
+        "routes": all_routes,
+        "scopes": all_scopes,
+    }
+
+
+def explicit_paths(line: str) -> list[str]:
+    """Return concrete `vN/...` paths in a row, skipping abbreviated templates."""
+    paths: list[str] = []
+    for raw in EXPLICIT_PATH_RE.findall(line):
+        path = raw.split("?")[0].strip("/")
+        if "..." in path or "${" in path:
+            continue
+        paths.append(path)
+    return paths
+
+
+def route_anchored(path: str, index: dict[str, set[str]]) -> bool:
+    """Check whether a concrete path maps to a declared scope + handler."""
+    segments = path.strip("/").split("/")
+    for span in (3, 2):
+        if span <= len(segments) and "/".join(segments[-span:]) in index["local_pairs"]:
+            return True
+    for combo in index["combos"]:
+        if path.endswith(combo) or f"/{path}".endswith(f"/{combo}"):
+            return True
+    # A collection root declared as a scope with an empty-route handler.
+    if "" in index["routes"] and any(
+        scope == segments[-1] or scope.endswith(f"/{segments[-1]}")
+        for scope in index["scopes"]
+    ):
+        return True
+    return False
+
+
+def self_test_route_index(index: dict[str, set[str]]) -> list[str]:
+    """Assert the route anchor checker detects a real missing console route."""
+    problems: list[str] = []
+    missing = "v3/console/core/cluster/server/leave"
+    existing = "v3/console/core/cluster/nodes"
+    synthetic = "v3/console/core/cluster/never_exists"
+    if route_anchored(missing, index):
+        problems.append("route anchor self-test: missing route unexpectedly matched")
+    if not route_anchored(existing, index):
+        problems.append("route anchor self-test: existing route unexpectedly missing")
+    if route_anchored(synthetic, index):
+        problems.append("route anchor self-test: synthetic route unexpectedly matched")
+    return problems
+
+
 def check_baseline_versions(problems: list[str]) -> str | None:
     """Check 10: every executable/heading version must equal the declared target.
 
@@ -154,6 +258,9 @@ def main(argv: list[str]) -> int:
     tallies: dict[str, tuple[int, Counter[str]]] = {}
     anchor_notes: list[str] = []
     declared_target: str | None = None
+    route_index = load_route_index()
+    checked_routes = 0
+    problems.extend(self_test_route_index(route_index))
 
     for f in feature_files:
         if not f.exists():
@@ -171,6 +278,7 @@ def main(argv: list[str]) -> int:
         green = 0
         green_anchored = 0
         missing_anchors: list[str] = []
+        missing_routes: list[str] = []
 
         for ln, line in enumerate(lines, 1):
             if not ROW_RE.match(line):
@@ -198,6 +306,10 @@ def main(argv: list[str]) -> int:
                     green_anchored += 1
                 else:
                     missing_anchors.append(f"{fid}@{ln}")
+                for path in explicit_paths(line):
+                    checked_routes += 1
+                    if not route_anchored(path, route_index):
+                        missing_routes.append(f"{fid}@{ln} {path}")
 
         counts[label] = rows
         tallies[f.parent.name] = (rows, tally)
@@ -214,6 +326,14 @@ def main(argv: list[str]) -> int:
             anchor_notes.append(f"{f.parent.name} {green_anchored}/{green} anchored")
         else:
             anchor_notes.append(f"{f.parent.name} anchors not maintained (skipped)")
+
+        # Check 12: explicit paths in 🟢 rows must map to a real Actix route,
+        # not merely to a crate directory (crate_anchored only checked the latter).
+        if green and green_anchored / green >= 0.8 and missing_routes:
+            problems.append(
+                f"{label}: {len(missing_routes)} 🟢 row(s) claim missing route(s): "
+                + ", ".join(missing_routes[:8])
+            )
 
         # Check 5: Summary **Total** row must match the recomputed values.
         total_lines = [(ln, line) for ln, line in enumerate(lines, 1) if TOTAL_RE.match(line)]
@@ -381,6 +501,7 @@ def main(argv: list[str]) -> int:
         f"{total_tests} T-ID rows; summaries, anchors and references consistent."
     )
     print("  anchor coverage: " + "; ".join(anchor_notes))
+    print(f"  route anchors checked: {checked_routes} explicit path(s)")
     print(f"  Nacos alignment target: {declared_target or '?'} GA (pom/config/headings agree)")
     return 0
 

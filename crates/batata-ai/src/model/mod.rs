@@ -45,6 +45,7 @@ mod tests {
             tags: vec!["test".to_string()],
             auto_fetch_tools: true,
             health_check: None,
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&reg).unwrap();

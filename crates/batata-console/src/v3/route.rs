@@ -57,6 +57,7 @@ mod tests {
         "/v3/console/metrics",
         "/v3/console/server/state",
         "/v3/console/cs/config",
+        "/v3/console/cs/config/export2",
         "/v3/console/cs/history/list",
         "/v3/console/core/namespace/list",
         "/v3/console/ns/service/list",

@@ -320,7 +320,22 @@ Goal: introduce the upstream layering before adding endpoints.
         `/biz-tags` upstream.
       The UI's axios instance has only `/v3/console` and `/v3/auth`, so those
       five calls currently 404. They are live: `McpListView`,
-      `PromptDetailView` and `PromptEditorView` use them.
+      `PromptDetailView` and `PromptEditorView` use them. Per the 2026-12-28
+      decision, batata keeps parity with Nacos 3.3.1 GA (which exposes these
+      five only under `/v3/admin/ai/prompt`), so the server does **not** add
+      forward-looking console aliases; the UI side owns the cleanup.
+- [~] **Known contract deltas kept as-is (2026-12-28 review).**
+      - `POST /v3/console/core/cluster/server/leave`: called by
+        `ClusterListView.vue` and upstream `console-ui-next`, but absent in
+        Nacos 3.3.1 GA and batata; tracked as 🟡 `F-NAC-CORE-005`.
+      - `/register`: initializes the `batata` admin user via
+        `/v3/auth/user/admin` instead of upstream's `nacos` user (UI aliases
+        it).
+      - Agent `callInterfaces`: parsed and stored in the version definition
+        rather than `AgentCard`; `runtime-endpoints` is aligned.
+      - `GET /v3/console/cs/config/export2` is implemented with numeric `ids`
+        filtering on SQL backends; embedded/RocksDB does not persist integer
+        config IDs, so `ids` export returns 404 there.
 - [x] **Fixed: Skill, AgentSpec and Pipeline routes never worked at runtime.**
       `AIServices::with_persistence` left `skill_service`, `agentspec_service`
       and `pipeline_service` as `None`, so their `web::Data` was never

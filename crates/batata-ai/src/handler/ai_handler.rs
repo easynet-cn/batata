@@ -1405,6 +1405,7 @@ fn default_mcp_registration() -> McpServerRegistration {
         tags: vec![],
         auto_fetch_tools: false,
         health_check: None,
+        ..Default::default()
     }
 }
 

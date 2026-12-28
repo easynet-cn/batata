@@ -816,6 +816,9 @@ impl McpServerOperationService {
                     specification_type: Some("normal".to_string()),
                     encrypt_data: None,
                     tools: reg.tools.clone(),
+                    tools_meta: reg.tools_meta.clone(),
+                    security_schemes: reg.security_schemes.clone(),
+                    extensions: reg.extensions.clone(),
                 }),
                 Some(McpResourceSpecification {
                     specification_type: Some("normal".to_string()),

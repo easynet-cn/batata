@@ -171,7 +171,7 @@ deserialization regression in gRPC naming deregister/batch requests. See
 | F-NAC-CORE-002 | GET `v3/console/core/namespace` (namespaceId) | batata-console | 🟢 | | detail |
 | F-NAC-CORE-003 | POST/PUT/DELETE `v3/console/core/namespace` | batata-console | 🟢 | | create/update/delete |
 | F-NAC-CORE-004 | GET `v3/console/core/cluster/nodes?keyword=` | batata-console | 🟢 | | nodes |
-| F-NAC-CORE-005 | POST `v3/console/core/cluster/server/leave` | batata-console/v3/cluster.rs | 🟢 | | member leave + self-protection |
+| F-NAC-CORE-005 | POST `v3/console/core/cluster/server/leave` | — | 🟡 | | UI-only call; absent in Nacos 3.3.1 GA server (memberLeave is internal only) |
 | F-NAC-CORE-006 | GET `v3/console/server/state` | batata-console | 🟢 | | server/version |
 | F-NAC-CORE-007 | GET `v3/console/server/announcement?language=` | batata-console | 🟢 | | |
 | F-NAC-CORE-008 | GET `v3/console/server/guide` | batata-console | 🟢 | | |
@@ -435,7 +435,7 @@ deserialization regression in gRPC naming deregister/batch requests. See
 | A.4 Cluster gRPC | 4 | 0 | 0 | 0 | 1 | 5 | 80% |
 | A.5 Lock gRPC | 11 | 0 | 0 | 0 | 0 | 11 | 100% |
 | A.6 AI gRPC SDK | 8 | 0 | 0 | 0 | 2 | 10 | 80% |
-| B.1 Console core | 15 | 0 | 0 | 0 | 0 | 15 | 100% |
+| B.1 Console core | 14 | 1 | 0 | 0 | 0 | 15 | 93% |
 | B.2 Config console | 19 | 0 | 0 | 0 | 0 | 19 | 100% |
 | B.3 Naming console | 9 | 0 | 0 | 0 | 0 | 9 | 100% |
 | B.4 Auth | 7 | 0 | 0 | 0 | 0 | 7 | 100% |
@@ -451,7 +451,7 @@ deserialization regression in gRPC naming deregister/batch requests. See
 | B.9 Client SDK gaps | 7 | 0 | 0 | 1 | 0 | 8 | 88% |
 | B.10 Server AI ADMIN | 2 | 0 | 0 | 0 | 1 | 3 | 67% |
 | B.11 Istio MCP | 9 | 0 | 0 | 0 | 0 | 9 | 100% |
-| **Total** | 201 | 0 | 0 | 1 | 4 | 206 | 98% |
+| **Total** | 200 | 1 | 0 | 1 | 4 | 206 | 97% |
 
 > Recomputed from the F-ID rows on 2026-11-10 (`scripts/compat_check.py` enforces
 > this table). Initial verification was 2025-08-08; the maintainer SDK rows were

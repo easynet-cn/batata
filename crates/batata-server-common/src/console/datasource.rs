@@ -158,6 +158,22 @@ pub trait ConsoleDataSource: Send + Sync {
         app_name: Option<&str>,
     ) -> anyhow::Result<Vec<u8>>;
 
+    /// Export configs by upstream numeric config IDs (`GET .../export2?ids=...`).
+    ///
+    /// Embedded/RocksDB backends do not persist integer config IDs; only the
+    /// SQL backend supports this upstream contract.
+    async fn config_export_by_ids(
+        &self,
+        _ids: &[i64],
+        _namespace_id: &str,
+        _group: Option<&str>,
+        _app_name: Option<&str>,
+    ) -> anyhow::Result<Vec<u8>> {
+        Err(anyhow::anyhow!(
+            "export by numeric config IDs is not supported by this storage backend"
+        ))
+    }
+
     /// Import configs
     #[allow(clippy::too_many_arguments)]
     async fn config_import(

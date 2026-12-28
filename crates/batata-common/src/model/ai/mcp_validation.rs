@@ -236,6 +236,7 @@ pub fn import_item_to_registration(
         tags: Vec::new(),
         auto_fetch_tools: false,
         health_check: None,
+        ..Default::default()
     })
 }
 

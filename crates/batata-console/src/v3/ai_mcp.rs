@@ -741,8 +741,27 @@ struct McpDraftForm {
 fn spec_entries<T: serde::de::DeserializeOwned>(json: &str, key: &str) -> Result<Vec<T>, String> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("Invalid {key}Specification: {e}"))?;
-    let entries = value.get(key).cloned().unwrap_or(value);
+    spec_entries_from_value(&value, key)
+}
+
+fn spec_entries_from_value<T: serde::de::DeserializeOwned>(
+    value: &serde_json::Value,
+    key: &str,
+) -> Result<Vec<T>, String> {
+    let entries = value.get(key).cloned().unwrap_or_else(|| value.clone());
     serde_json::from_value(entries).map_err(|e| format!("Invalid {key}Specification: {e}"))
+}
+
+fn spec_optional<T: serde::de::DeserializeOwned>(
+    value: &serde_json::Value,
+    key: &str,
+) -> Result<Option<T>, String> {
+    match value.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(entry) => serde_json::from_value(entry.clone())
+            .map(Some)
+            .map_err(|e| format!("Invalid {key}Specification.{key}: {e}")),
+    }
 }
 
 impl McpDraftForm {
@@ -774,7 +793,15 @@ impl McpDraftForm {
         if let Some(tools) = self.tool_specification.as_deref()
             && !tools.trim().is_empty()
         {
-            reg.tools = spec_entries(tools, "tools")?;
+            let value: serde_json::Value = serde_json::from_str(tools)
+                .map_err(|e| format!("Invalid toolSpecification: {e}"))?;
+            reg.tools = spec_entries_from_value(&value, "tools")?;
+            // Upstream McpToolSpecification carries these three fields alongside
+            // `tools`; dropping them silently broke tool invocation metadata and
+            // auth scheme round-trips.
+            reg.security_schemes = spec_optional(&value, "securitySchemes")?;
+            reg.tools_meta = spec_optional(&value, "toolsMeta")?;
+            reg.extensions = spec_optional(&value, "extensions")?;
         }
         if let Some(resources) = self.resource_specification.as_deref()
             && !resources.trim().is_empty()
@@ -1296,4 +1323,48 @@ pub fn routes() -> Scope {
         .service(update_scope)
         .service(import_execute)
         .service(delete_server)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_form_preserves_upstream_tool_specification_fields() {
+        let form = McpDraftForm {
+            namespace_id: Some("public".to_string()),
+            mcp_name: Some("demo".to_string()),
+            version: Some("1.0.0".to_string()),
+            server_specification: None,
+            tool_specification: Some(
+                r#"{"tools":[{"name":"ping","description":"ping","inputSchema":{"type":"object"}}],
+                    "securitySchemes":[{"type":"apiKey","name":"X-Key"}],
+                    "toolsMeta":{"ping":{"enabled":true}},
+                    "extensions":{"example.com/tier":"gold"}}"#
+                    .to_string(),
+            ),
+            resource_specification: None,
+            endpoint_specification: None,
+        };
+        let reg = form.into_registration().unwrap();
+        assert_eq!(reg.name, "demo");
+        assert_eq!(reg.tools.len(), 1);
+        assert_eq!(reg.security_schemes.as_ref().unwrap()[0]["type"], "apiKey");
+        assert_eq!(reg.tools_meta.as_ref().unwrap()["ping"]["enabled"], true);
+        assert_eq!(reg.extensions.as_ref().unwrap()["example.com/tier"], "gold");
+    }
+
+    #[test]
+    fn draft_form_rejects_malformed_tool_specification_extras() {
+        let form = McpDraftForm {
+            namespace_id: None,
+            mcp_name: None,
+            version: None,
+            server_specification: None,
+            tool_specification: Some(r#"{"tools":[],"securitySchemes":"not-a-list"}"#.to_string()),
+            resource_specification: None,
+            endpoint_specification: None,
+        };
+        assert!(form.into_registration().is_err());
+    }
 }

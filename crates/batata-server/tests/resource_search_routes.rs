@@ -178,6 +178,7 @@ async fn search_finds_an_indexed_resource() {
         tags: vec![],
         auto_fetch_tools: true,
         health_check: None,
+        ..Default::default()
     };
     mcp.create_mcp_server(NS, &registration)
         .await

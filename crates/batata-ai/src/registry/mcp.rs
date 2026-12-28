@@ -960,6 +960,7 @@ mod tests {
             tags: vec!["test".to_string()],
             auto_fetch_tools: false,
             health_check: None,
+            ..Default::default()
         }
     }
 

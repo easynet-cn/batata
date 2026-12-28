@@ -810,6 +810,7 @@ fn to_registration(
         tags: Vec::new(),
         auto_fetch_tools: false,
         health_check: None,
+        ..Default::default()
     };
     if let Some(official) = entry.meta.as_ref().and_then(|meta| meta.official.as_ref()) {
         if !official.published_at.is_empty() {

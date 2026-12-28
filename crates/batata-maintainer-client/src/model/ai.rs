@@ -136,6 +136,9 @@ pub struct McpToolSpecification {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// The `security_schemes` field.
     pub security_schemes: Option<Vec<serde_json::Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The `extensions` field.
+    pub extensions: Option<HashMap<String, serde_json::Value>>,
 }
 
 /// MCP endpoint specification

@@ -594,12 +594,38 @@ async fn find_listeners(
     }
 }
 
-#[get("export")]
-async fn export_configs(
+/// Parse upstream `ids` query values (repeated and/or comma-separated).
+///
+/// Upstream `GET /v3/console/cs/config/export2` accepts `ids=1&ids=2` or
+/// `ids=1,2`; `null` entries from the UI are skipped.
+fn parse_export_ids(query: &str) -> Result<Vec<i64>, String> {
+    let pairs: Vec<(String, String)> =
+        serde_urlencoded::from_str(query).map_err(|e| format!("invalid export query: {e}"))?;
+    let mut ids = Vec::new();
+    for (key, value) in pairs {
+        if key != "ids" {
+            continue;
+        }
+        for token in value.split(',') {
+            let token = token.trim();
+            if token.is_empty() || token.eq_ignore_ascii_case("null") {
+                continue;
+            }
+            let id = token
+                .parse::<i64>()
+                .map_err(|_| format!("invalid config id {token:?}"))?;
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+async fn export_configs_impl(
     req: HttpRequest,
     data: web::Data<AppState>,
     params: web::Query<ExportRequest>,
-) -> impl Responder {
+    id_filter: Option<Vec<i64>>,
+) -> HttpResponse {
     secured!(
         Secured::builder(&req, &data, "")
             .action(ActionTypes::Read)
@@ -623,18 +649,35 @@ async fn export_configs(
     });
 
     // Export configs via datasource
-    let zip_data = match data
-        .console_datasource
-        .config_export(
-            &namespace_id,
-            params.group.as_deref(),
-            data_ids,
-            params.app_name.as_deref(),
-        )
-        .await
-    {
-        Ok(z) => z,
-        Err(e) => return HttpResponse::NotFound().body(e.to_string()),
+    let zip_data = match id_filter {
+        Some(ids) if !ids.is_empty() => {
+            match data
+                .console_datasource
+                .config_export_by_ids(
+                    &ids,
+                    &namespace_id,
+                    params.group.as_deref(),
+                    params.app_name.as_deref(),
+                )
+                .await
+            {
+                Ok(z) => z,
+                Err(e) => return HttpResponse::NotFound().body(e.to_string()),
+            }
+        }
+        _ => match data
+            .console_datasource
+            .config_export(
+                &namespace_id,
+                params.group.as_deref(),
+                data_ids,
+                params.app_name.as_deref(),
+            )
+            .await
+        {
+            Ok(z) => z,
+            Err(e) => return HttpResponse::NotFound().body(e.to_string()),
+        },
     };
 
     let filename = format!("batata_config_export_{}.zip", Utc::now().format_compact());
@@ -646,6 +689,29 @@ async fn export_configs(
             format!("attachment; filename=\"{}\"", filename),
         ))
         .body(zip_data)
+}
+
+#[get("export")]
+async fn export_configs(
+    req: HttpRequest,
+    data: web::Data<AppState>,
+    params: web::Query<ExportRequest>,
+) -> HttpResponse {
+    export_configs_impl(req, data, params, None).await
+}
+
+/// Upstream `GET .../export2`: exports configs selected by numeric `ids`.
+#[get("export2")]
+async fn export_configs_v2(
+    req: HttpRequest,
+    data: web::Data<AppState>,
+    params: web::Query<ExportRequest>,
+) -> HttpResponse {
+    let ids = match parse_export_ids(req.query_string()) {
+        Ok(ids) => ids,
+        Err(e) => return HttpResponse::BadRequest().body(e),
+    };
+    export_configs_impl(req, data, params, Some(ids)).await
 }
 
 #[post("import")]
@@ -1029,6 +1095,28 @@ pub fn routes() -> Scope {
         .service(find_listener_by_ip)
         .service(find_listeners)
         .service(export_configs)
+        .service(export_configs_v2)
         .service(import_configs)
         .service(clone_config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_export_ids;
+
+    #[test]
+    fn parse_export_ids_accepts_repeated_and_comma_separated_values() {
+        assert_eq!(
+            parse_export_ids("namespaceId=public&ids=1,2&ids=3&dataId=a.yaml").unwrap(),
+            vec![1, 2, 3]
+        );
+        assert_eq!(parse_export_ids("ids=null&ids=&ids=7").unwrap(), vec![7]);
+        assert!(parse_export_ids("namespaceId=public").unwrap().is_empty());
+    }
+
+    #[test]
+    fn parse_export_ids_rejects_non_numeric_values() {
+        assert!(parse_export_ids("ids=1,abc").is_err());
+        assert!(parse_export_ids("ids=-").is_err());
+    }
 }

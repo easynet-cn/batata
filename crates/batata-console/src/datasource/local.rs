@@ -52,6 +52,24 @@ where
     )
 }
 
+/// Filter configs fetched by numeric ID for `GET .../export2`.
+fn filter_export_by_ids(
+    configs: Vec<batata_persistence::ConfigStorageData>,
+    namespace_id: &str,
+    group: Option<&str>,
+    app_name: Option<&str>,
+) -> Vec<ConfigAllInfo> {
+    configs
+        .into_iter()
+        .filter(|cfg| {
+            cfg.tenant == namespace_id
+                && group.is_none_or(|g| g.is_empty() || cfg.group == g)
+                && app_name.is_none_or(|a| a.is_empty() || cfg.app_name == a)
+        })
+        .map(ConfigAllInfo::from)
+        .collect()
+}
+
 /// Convert a stored gray config into the console DTO.
 ///
 /// Upstream detail DTOs inherit `desc`/`configTags` from `ConfigBasicInfo`;
@@ -356,6 +374,24 @@ impl ConsoleDataSource for LocalDataSource {
 
         let all_infos: Vec<ConfigAllInfo> = configs.into_iter().map(ConfigAllInfo::from).collect();
         batata_config::service::export::create_nacos_export_zip(all_infos)
+    }
+
+    async fn config_export_by_ids(
+        &self,
+        ids: &[i64],
+        namespace_id: &str,
+        group: Option<&str>,
+        app_name: Option<&str>,
+    ) -> anyhow::Result<Vec<u8>> {
+        if ids.is_empty() {
+            return Err(anyhow::anyhow!("No config IDs provided to export"));
+        }
+        let configs = self.persistence.config_find_by_ids(ids).await?;
+        let filtered = filter_export_by_ids(configs, namespace_id, group, app_name);
+        if filtered.is_empty() {
+            return Err(anyhow::anyhow!("No configurations found to export"));
+        }
+        batata_config::service::export::create_nacos_export_zip(filtered)
     }
 
     async fn config_import(
@@ -990,6 +1026,12 @@ impl ConsoleDataSource for LocalDataSource {
             Some(cfg.plugin_enabled("apollo").to_string()),
         );
 
+        state_map.extend(
+            Self::ai_and_copilot_state()
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.map(str::to_string))),
+        );
+
         // Console server port
         state_map.insert(
             SERVER_PORT_STATE.to_string(),
@@ -1249,6 +1291,15 @@ impl ConsoleDataSource for LocalDataSource {
 
 // Private helper methods
 impl LocalDataSource {
+    /// Upstream GA `server/state` flags consumed by console-ui-next to gate AI
+    /// and Copilot navigation. Batata always mounts both scopes.
+    fn ai_and_copilot_state() -> [(&'static str, Option<&'static str>); 2] {
+        [
+            ("ai_enabled", Some("true")),
+            ("copilot_enabled", Some("true")),
+        ]
+    }
+
     /// Import configs via PersistenceService
     async fn import_configs_via_persistence(
         &self,
@@ -1369,5 +1420,51 @@ mod tests {
         let json = serde_json::to_string(&info).unwrap();
         assert_eq!(json.matches("\"desc\"").count(), 1);
         assert_eq!(json.matches("\"configTags\"").count(), 1);
+    }
+
+    #[test]
+    fn export_by_ids_filters_namespace_group_and_app() {
+        let make =
+            |id: i64, tenant: &str, group: &str, app: &str| batata_persistence::ConfigStorageData {
+                id,
+                data_id: format!("data-{id}.yaml"),
+                group: group.to_string(),
+                tenant: tenant.to_string(),
+                app_name: app.to_string(),
+                ..Default::default()
+            };
+        let rows = vec![
+            make(1, "public", "DEFAULT_GROUP", "app-a"),
+            make(2, "public", "OTHER_GROUP", "app-a"),
+            make(3, "public", "DEFAULT_GROUP", "app-b"),
+            make(4, "ns2", "DEFAULT_GROUP", "app-a"),
+        ];
+        let selected = filter_export_by_ids(rows, "public", Some("DEFAULT_GROUP"), None);
+        let ids: Vec<i64> = selected
+            .iter()
+            .map(|c| c.config_info.config_info_base.id)
+            .collect();
+        assert_eq!(ids, vec![1, 3]);
+
+        let selected = filter_export_by_ids(
+            vec![make(1, "public", "DEFAULT_GROUP", "app-a")],
+            "public",
+            Some("DEFAULT_GROUP"),
+            Some("app-b"),
+        );
+        assert!(selected.is_empty());
+    }
+
+    #[test]
+    fn server_state_emits_upstream_ai_flags() {
+        let flags: HashMap<String, Option<String>> = LocalDataSource::ai_and_copilot_state()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.map(str::to_string)))
+            .collect();
+        assert_eq!(flags.get("ai_enabled"), Some(&Some("true".to_string())));
+        assert_eq!(
+            flags.get("copilot_enabled"),
+            Some(&Some("true".to_string()))
+        );
     }
 }

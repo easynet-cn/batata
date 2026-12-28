@@ -48,6 +48,7 @@ fn registration(version: &str) -> McpServerRegistration {
         tags: vec![],
         auto_fetch_tools: true,
         health_check: None,
+        ..Default::default()
     }
 }
 

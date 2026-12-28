@@ -18,7 +18,7 @@ use super::{
 /// Aligned with Nacos McpServerBasicInfo: all fields are nullable in Java (no required fields).
 /// The name may be filled from the form-level `mcpName` parameter when not present in
 /// the serverSpecification JSON.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerRegistration {
     /// Server name (unique identifier) -- may be empty, filled from form mcpName
@@ -84,6 +84,18 @@ pub struct McpServerRegistration {
     /// Health check configuration
     #[serde(default)]
     pub health_check: Option<HealthCheck>,
+
+    /// Upstream `McpToolSpecification.securitySchemes` (forwarded verbatim).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_schemes: Option<Vec<serde_json::Value>>,
+
+    /// Upstream `McpToolSpecification.toolsMeta` (forwarded verbatim).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_meta: Option<HashMap<String, serde_json::Value>>,
+
+    /// Upstream `McpToolSpecification.extensions` (forwarded verbatim).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<HashMap<String, serde_json::Value>>,
 }
 
 fn default_server_type() -> McpServerType {
@@ -993,6 +1005,18 @@ pub struct McpToolSpecification {
     /// Declared tools.
     #[serde(default)]
     pub tools: Vec<McpTool>,
+
+    /// Per-tool invocation metadata (`McpToolSpecification.toolsMeta`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_meta: Option<HashMap<String, serde_json::Value>>,
+
+    /// Declared security schemes (`McpToolSpecification.securitySchemes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_schemes: Option<Vec<serde_json::Value>>,
+
+    /// Vendor extensions (`McpToolSpecification.extensions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<HashMap<String, serde_json::Value>>,
 }
 
 /// MCP resource specification. Aligned with Nacos `McpResourceSpecification`.
@@ -1285,6 +1309,7 @@ mod tests {
                 description: "does a thing".to_string(),
                 input_schema: serde_json::json!({"type": "object"}),
             }],
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&tool_spec).unwrap();
