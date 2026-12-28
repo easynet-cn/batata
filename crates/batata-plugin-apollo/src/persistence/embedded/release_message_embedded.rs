@@ -36,9 +36,8 @@ impl ReleaseMessageEmbedded {
         Self { db, id_gen }
     }
 
-    fn cf(&self) -> anyhow::Result<&rocksdb::ColumnFamily> {
-        self.db
-            .cf_handle(CF_APOLLO_RELEASE_MSG)
+    fn cfh(db: &DB) -> anyhow::Result<&rocksdb::ColumnFamily> {
+        db.cf_handle(CF_APOLLO_RELEASE_MSG)
             .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_RELEASE_MSG))
     }
 
@@ -121,35 +120,12 @@ impl ReleaseMessageEmbedded {
         }
         Ok(count)
     }
-}
 
-#[async_trait]
-impl ReleaseMessagePersistence for ReleaseMessageEmbedded {
-    async fn create(
-        &self,
-        mut message: StoredReleaseMessage,
-    ) -> anyhow::Result<StoredReleaseMessage> {
-        message.id = self.id_gen.next_id();
-        Self::write_raw(&self.db, &message)
-    }
-
-    async fn find_latest_by_message(
-        &self,
-        message: &str,
-    ) -> anyhow::Result<Option<StoredReleaseMessage>> {
-        // O(1): the composite key always holds the newest row for this key.
-        JsonStore::new(self.db.clone(), CF_APOLLO_RELEASE_MSG)
-            .get::<StoredReleaseMessage>(Self::key(message).as_bytes())
-    }
-
-    async fn get_latest(&self) -> anyhow::Result<Option<StoredReleaseMessage>> {
-        Ok(self.list_all().await?.into_iter().max_by_key(|m| m.id))
-    }
-
-    async fn list_all(&self) -> anyhow::Result<Vec<StoredReleaseMessage>> {
-        let cf = self.cf()?;
+    /// Synchronous helper run on the bounded blocking pool.
+    fn list_all_raw(db: &DB) -> anyhow::Result<Vec<StoredReleaseMessage>> {
+        let cf = Self::cfh(db)?;
         let mut results = Vec::new();
-        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+        let iter = db.iterator_cf(cf, rocksdb::IteratorMode::Start);
         for item in iter {
             let (key, value) =
                 item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
@@ -161,36 +137,48 @@ impl ReleaseMessagePersistence for ReleaseMessageEmbedded {
         results.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(results)
     }
+}
+
+#[async_trait]
+impl ReleaseMessagePersistence for ReleaseMessageEmbedded {
+    async fn create(
+        &self,
+        mut message: StoredReleaseMessage,
+    ) -> anyhow::Result<StoredReleaseMessage> {
+        message.id = self.id_gen.next_id();
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::write_raw(&db, &message)).await
+    }
+
+    async fn find_latest_by_message(
+        &self,
+        message: &str,
+    ) -> anyhow::Result<Option<StoredReleaseMessage>> {
+        // O(1): the composite key always holds the newest row for this key.
+        JsonStore::new(self.db.clone(), CF_APOLLO_RELEASE_MSG)
+            .aget::<StoredReleaseMessage>(Self::key(message).into_bytes())
+            .await
+    }
+
+    async fn get_latest(&self) -> anyhow::Result<Option<StoredReleaseMessage>> {
+        Ok(self.list_all().await?.into_iter().max_by_key(|m| m.id))
+    }
+
+    async fn list_all(&self) -> anyhow::Result<Vec<StoredReleaseMessage>> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::list_all_raw(&db)).await
+    }
 
     async fn delete_by_id(&self, id: i64) -> anyhow::Result<()> {
-        JsonStore::new(self.db.clone(), CF_APOLLO_RELEASE_MSG).delete(Self::row_key(id).as_bytes())
+        JsonStore::new(self.db.clone(), CF_APOLLO_RELEASE_MSG)
+            .adelete(Self::row_key(id).into_bytes())
+            .await
     }
 
     async fn delete_old(&self, before_id: i64) -> anyhow::Result<usize> {
-        let cf = self.cf()?;
-        let mut keys_to_delete = Vec::new();
-        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
-        for item in iter {
-            let (key, value) =
-                item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
-            if !key.starts_with(ROW_PREFIX.as_bytes()) {
-                continue;
-            }
-            let msg: StoredReleaseMessage = serde_json::from_slice(&value)?;
-            if msg.id < before_id {
-                keys_to_delete.push(key.to_vec());
-            }
-        }
-        let count = keys_to_delete.len();
-        if count > 0 {
-            let mut batch = rocksdb::WriteBatch::default();
-            for key in &keys_to_delete {
-                batch.delete_cf(cf, key);
-            }
-            self.db
-                .write(batch)
-                .map_err(|e| anyhow::anyhow!("RocksDB batch delete error: {}", e))?;
-        }
-        Ok(count)
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::delete_old_raw(&db, before_id))
+            .await
+            .map_err(anyhow::Error::msg)
     }
 }

@@ -26,9 +26,8 @@ impl InstanceEmbedded {
     }
 
     /// Get column family handle
-    fn cf(&self) -> anyhow::Result<&rocksdb::ColumnFamily> {
-        self.db
-            .cf_handle(CF_APOLLO_INSTANCE)
+    fn cfh(db: &DB) -> anyhow::Result<&rocksdb::ColumnFamily> {
+        db.cf_handle(CF_APOLLO_INSTANCE)
             .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_INSTANCE))
     }
 
@@ -119,41 +118,39 @@ impl InstanceEmbedded {
         }
         Ok(count)
     }
-}
 
-#[async_trait]
-impl InstancePersistence for InstanceEmbedded {
-    async fn upsert(&self, instance: StoredInstance) -> anyhow::Result<StoredInstance> {
-        let cf = self.cf()?;
+    /// Synchronous helpers run on the bounded blocking pool.
+    fn upsert_local_raw(
+        db: &DB,
+        id_gen: &IdGenerator,
+        mut instance: StoredInstance,
+    ) -> anyhow::Result<StoredInstance> {
+        let cf = Self::cfh(db)?;
         let key = Self::key(&instance.app_id, &instance.ip);
-        // Check if exists to preserve id
-        let mut instance = instance;
-        if let Some(data) = self.db.get_cf(cf, key.as_bytes())? {
+        if let Some(data) = db.get_cf(cf, key.as_bytes())? {
             let existing: StoredInstance = bincode::deserialize(&data)?;
             instance.id = existing.id;
             instance.data_change_created_time = existing.data_change_created_time;
         } else {
-            instance.id = self.id_gen.next_id();
+            instance.id = id_gen.next_id();
         }
         instance.data_change_last_time =
             Some(batata_common::datetime::Utc::now().timestamp_millis());
-
         let bytes = bincode::serialize(&instance)?;
-        self.db
-            .put_cf(cf, key.as_bytes(), &bytes)
+        db.put_cf(cf, key.as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
         Ok(instance)
     }
 
-    async fn get_by_app(
-        &self,
+    fn get_by_app_raw(
+        db: &DB,
         app_id: &str,
         cluster_name: Option<&str>,
     ) -> anyhow::Result<Vec<StoredInstance>> {
-        let cf = self.cf()?;
+        let cf = Self::cfh(db)?;
         let prefix = Self::prefix_by_app(app_id);
         let mut results = Vec::new();
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
             let (key, value) =
                 item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
@@ -162,7 +159,6 @@ impl InstancePersistence for InstanceEmbedded {
                 break;
             }
             let instance: StoredInstance = bincode::deserialize(&value)?;
-            // Filter by cluster if provided
             if let Some(cluster) = cluster_name
                 && instance.cluster_name != cluster
             {
@@ -173,49 +169,20 @@ impl InstancePersistence for InstanceEmbedded {
         Ok(results)
     }
 
-    async fn delete_expired(&self, before_timestamp: i64) -> anyhow::Result<usize> {
-        let cf = self.cf()?;
-        let mut keys_to_delete = Vec::new();
-        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
-        for item in iter {
-            let (key, value) =
-                item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
-            let instance: StoredInstance = bincode::deserialize(&value)?;
-            let last_time = instance
-                .data_change_last_time
-                .unwrap_or(instance.data_change_created_time);
-            if last_time < before_timestamp {
-                keys_to_delete.push(key.to_vec());
-            }
-        }
-        let count = keys_to_delete.len();
-        if count > 0 {
-            let mut batch = rocksdb::WriteBatch::default();
-            for key in &keys_to_delete {
-                batch.delete_cf(cf, key);
-            }
-            self.db
-                .write(batch)
-                .map_err(|e| anyhow::anyhow!("RocksDB batch delete error: {}", e))?;
-        }
-        Ok(count)
-    }
-
-    async fn list_all(&self) -> anyhow::Result<Vec<StoredInstance>> {
-        let cf = self.cf()?;
+    fn list_all_raw(db: &DB) -> anyhow::Result<Vec<StoredInstance>> {
+        let cf = Self::cfh(db)?;
         let mut results = Vec::new();
-        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+        let iter = db.iterator_cf(cf, rocksdb::IteratorMode::Start);
         for item in iter {
             let (_, value) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
-            let instance: StoredInstance = bincode::deserialize(&value)?;
-            results.push(instance);
+            results.push(bincode::deserialize(&value)?);
         }
         Ok(results)
     }
 
-    async fn get_instance_by_id(&self, id: i64) -> anyhow::Result<Option<StoredInstance>> {
-        let cf = self.cf()?;
-        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+    fn get_instance_by_id_raw(db: &DB, id: i64) -> anyhow::Result<Option<StoredInstance>> {
+        let cf = Self::cfh(db)?;
+        let iter = db.iterator_cf(cf, rocksdb::IteratorMode::Start);
         for item in iter {
             let (_, value) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
             let instance: StoredInstance = bincode::deserialize(&value)?;
@@ -224,5 +191,50 @@ impl InstancePersistence for InstanceEmbedded {
             }
         }
         Ok(None)
+    }
+}
+
+#[async_trait]
+impl InstancePersistence for InstanceEmbedded {
+    async fn upsert(&self, instance: StoredInstance) -> anyhow::Result<StoredInstance> {
+        let db = self.db.clone();
+        let id_gen = self.id_gen.clone();
+        batata_common::blocking::run_blocking(move || {
+            Self::upsert_local_raw(&db, &id_gen, instance)
+        })
+        .await
+    }
+
+    async fn get_by_app(
+        &self,
+        app_id: &str,
+        cluster_name: Option<&str>,
+    ) -> anyhow::Result<Vec<StoredInstance>> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        let cluster_name = cluster_name.map(str::to_string);
+        batata_common::blocking::run_blocking(move || {
+            Self::get_by_app_raw(&db, &app_id, cluster_name.as_deref())
+        })
+        .await
+    }
+
+    async fn delete_expired(&self, before_timestamp: i64) -> anyhow::Result<usize> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || {
+            Self::delete_expired_raw(&db, before_timestamp)
+        })
+        .await
+        .map_err(anyhow::Error::msg)
+    }
+
+    async fn list_all(&self) -> anyhow::Result<Vec<StoredInstance>> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::list_all_raw(&db)).await
+    }
+
+    async fn get_instance_by_id(&self, id: i64) -> anyhow::Result<Option<StoredInstance>> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::get_instance_by_id_raw(&db, id)).await
     }
 }

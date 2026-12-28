@@ -280,8 +280,13 @@ impl ConsulSessionService {
                 .await
                 .ok()??
         } else {
-            let cf = self.db.cf_handle(CF_CONSUL_SESSIONS)?;
-            self.db.get_cf(cf, session_id.as_bytes()).ok()??
+            let db = self.db.clone();
+            let session_id = session_id.to_string();
+            batata_common::blocking::run_blocking(move || {
+                let cf = db.cf_handle(CF_CONSUL_SESSIONS)?;
+                db.get_cf(cf, session_id.as_bytes()).ok()
+            })
+            .await??
         };
         serde_json::from_slice(&bytes).ok()
     }
@@ -294,14 +299,17 @@ impl ConsulSessionService {
                 .await
                 .unwrap_or_default();
         }
-        let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS) else {
-            return Vec::new();
-        };
-        self.db
-            .iterator_cf(cf, rocksdb::IteratorMode::Start)
-            .flatten()
-            .map(|(k, v)| (k.to_vec(), v.to_vec()))
-            .collect()
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || {
+            let Some(cf) = db.cf_handle(CF_CONSUL_SESSIONS) else {
+                return Vec::new();
+            };
+            db.iterator_cf(cf, rocksdb::IteratorMode::Start)
+                .flatten()
+                .map(|(k, v)| (k.to_vec(), v.to_vec()))
+                .collect()
+        })
+        .await
     }
 
     /// Write a stored session to durable storage.
@@ -322,11 +330,16 @@ impl ConsulSessionService {
             }
             return;
         }
-        if let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS)
-            && let Err(e) = self.db.put_cf(cf, session_id.as_bytes(), &bytes)
-        {
-            error!("Failed to write session '{}': {}", session_id, e);
-        }
+        let db = self.db.clone();
+        let session_id = session_id.to_string();
+        batata_common::blocking::run_blocking(move || {
+            if let Some(cf) = db.cf_handle(CF_CONSUL_SESSIONS)
+                && let Err(e) = db.put_cf(cf, session_id.as_bytes(), &bytes)
+            {
+                error!("Failed to write session '{}': {}", session_id, e);
+            }
+        })
+        .await;
     }
 
     /// Delete a session row through the external store when present, else
@@ -341,11 +354,16 @@ impl ConsulSessionService {
             }
             return;
         }
-        if let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS)
-            && let Err(e) = self.db.delete_cf(cf, session_id.as_bytes())
-        {
-            error!("Failed to delete session '{}': {}", session_id, e);
-        }
+        let db = self.db.clone();
+        let session_id = session_id.to_string();
+        batata_common::blocking::run_blocking(move || {
+            if let Some(cf) = db.cf_handle(CF_CONSUL_SESSIONS)
+                && let Err(e) = db.delete_cf(cf, session_id.as_bytes())
+            {
+                error!("Failed to delete session '{}': {}", session_id, e);
+            }
+        })
+        .await;
     }
 
     // ========================================================================
@@ -709,14 +727,21 @@ impl ConsulSessionService {
                 if let Err(e) = store.write_batch(ops).await {
                     tracing::error!("Failed to clean up expired sessions from store: {}", e);
                 }
-            } else if let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS) {
-                let mut batch = WriteBatch::default();
-                for key in &expired_keys {
-                    batch.delete_cf(cf, key.as_bytes());
-                }
-                if let Err(e) = self.db.write(batch) {
-                    error!("Failed to clean up expired sessions: {}", e);
-                }
+            } else {
+                let db = self.db.clone();
+                let keys = expired_keys.clone();
+                batata_common::blocking::run_blocking(move || {
+                    if let Some(cf) = db.cf_handle(CF_CONSUL_SESSIONS) {
+                        let mut batch = WriteBatch::default();
+                        for key in &keys {
+                            batch.delete_cf(cf, key.as_bytes());
+                        }
+                        if let Err(e) = db.write(batch) {
+                            error!("Failed to clean up expired sessions: {}", e);
+                        }
+                    }
+                })
+                .await;
             }
         }
 
@@ -812,14 +837,21 @@ impl ConsulSessionService {
             if let Err(e) = store.write_batch(ops).await {
                 error!("Failed to cleanup expired sessions: {}", e);
             }
-        } else if let Some(cf) = self.db.cf_handle(CF_CONSUL_SESSIONS) {
-            let mut batch = WriteBatch::default();
-            for key in &expired_keys {
-                batch.delete_cf(cf, key.as_bytes());
-            }
-            if let Err(e) = self.db.write(batch) {
-                error!("Failed to cleanup expired sessions: {}", e);
-            }
+        } else {
+            let db = self.db.clone();
+            let keys = expired_keys.clone();
+            batata_common::blocking::run_blocking(move || {
+                if let Some(cf) = db.cf_handle(CF_CONSUL_SESSIONS) {
+                    let mut batch = WriteBatch::default();
+                    for key in &keys {
+                        batch.delete_cf(cf, key.as_bytes());
+                    }
+                    if let Err(e) = db.write(batch) {
+                        error!("Failed to cleanup expired sessions: {}", e);
+                    }
+                }
+            })
+            .await;
         }
     }
 

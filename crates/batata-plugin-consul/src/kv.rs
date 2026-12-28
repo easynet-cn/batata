@@ -723,9 +723,9 @@ impl ConsulKVService {
         self.publish_kv_key(&notify_key, modify_index);
     }
 
-    /// Write a stored KV entry into a WriteBatch
-    fn batch_put_stored(&self, batch: &mut WriteBatch, key: &str, stored: &StoredKV) {
-        if let Some(cf) = self.db.cf_handle(CF_CONSUL_KV) {
+    /// Write a stored KV entry into a WriteBatch (blocking-pool helper).
+    fn batch_put_stored_static(db: &Arc<DB>, batch: &mut WriteBatch, key: &str, stored: &StoredKV) {
+        if let Some(cf) = db.cf_handle(CF_CONSUL_KV) {
             match serde_json::to_vec(stored) {
                 Ok(bytes) => {
                     batch.put_cf(cf, key.as_bytes(), &bytes);
@@ -760,15 +760,9 @@ impl ConsulKVService {
         }
     }
 
-    /// Scan raw KV rows with `prefix` from the attached store or RocksDB.
-    async fn scan_raw(&self, prefix: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
-        if let Some(store) = self.store.as_ref() {
-            return store
-                .scan(CF_CONSUL_KV, prefix.as_bytes())
-                .await
-                .unwrap_or_default();
-        }
-        let Some(cf) = self.db.cf_handle(CF_CONSUL_KV) else {
+    /// Synchronous prefix iterator over embedded RocksDB (blocking-pool helper).
+    fn scan_raw_blocking(db: &Arc<DB>, prefix: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let Some(cf) = db.cf_handle(CF_CONSUL_KV) else {
             return Vec::new();
         };
         let mode = if prefix.is_empty() {
@@ -777,7 +771,7 @@ impl ConsulKVService {
             rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward)
         };
         let mut rows = Vec::new();
-        for item in self.db.iterator_cf(cf, mode).flatten() {
+        for item in db.iterator_cf(cf, mode).flatten() {
             if !prefix.is_empty() && !item.0.starts_with(prefix.as_bytes()) {
                 break;
             }
@@ -786,12 +780,29 @@ impl ConsulKVService {
         rows
     }
 
+    /// Scan raw KV rows with `prefix` from the attached store or RocksDB.
+    async fn scan_raw(&self, prefix: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if let Some(store) = self.store.as_ref() {
+            return store
+                .scan(CF_CONSUL_KV, prefix.as_bytes())
+                .await
+                .unwrap_or_default();
+        }
+        let db = self.db.clone();
+        let prefix = prefix.to_string();
+        batata_common::blocking::run_blocking(move || Self::scan_raw_blocking(&db, &prefix)).await
+    }
+
     /// Get a single key
     pub async fn get(&self, key: &str) -> Option<KVPair> {
         let bytes = if let Some(store) = self.store.as_ref() {
             store.get(CF_CONSUL_KV, key.as_bytes()).await.ok()??
         } else {
-            return Self::read_stored(&self.db, key).map(|s| s.pair);
+            let db = self.db.clone();
+            let key = key.to_string();
+            let stored =
+                batata_common::blocking::run_blocking(move || Self::read_stored(&db, &key)).await?;
+            return Some(stored.pair);
         };
         serde_json::from_slice::<StoredKV>(&bytes)
             .ok()
@@ -1101,16 +1112,22 @@ impl ConsulKVService {
             }
             return Ok(applied);
         }
-        let mut batch = WriteBatch::default();
-        self.batch_put_stored(&mut batch, key, &stored);
-        if let Some(cf_sessions) = self.db.cf_handle(CF_CONSUL_SESSIONS) {
-            let idx_key = format!("kidx:{}:{}", session_id, key);
-            batch.put_cf(cf_sessions, idx_key.as_bytes(), b"");
-        }
-        self.db
-            .write(batch)
-            .map_err(|e| format!("failed to acquire session on '{}': {}", key, e))?;
-        self.publish_kv_key(key, stored.pair.modify_index);
+        let modify_index = stored.pair.modify_index;
+        let db = self.db.clone();
+        let key_owned = key.to_string();
+        let session_owned = session_id.to_string();
+        batata_common::blocking::run_blocking(move || {
+            let mut batch = WriteBatch::default();
+            Self::batch_put_stored_static(&db, &mut batch, &key_owned, &stored);
+            if let Some(cf_sessions) = db.cf_handle(CF_CONSUL_SESSIONS) {
+                let idx_key = format!("kidx:{}:{}", session_owned, key_owned);
+                batch.put_cf(cf_sessions, idx_key.as_bytes(), b"");
+            }
+            db.write(batch)
+                .map_err(|e| format!("failed to acquire session on '{}': {}", key_owned, e))
+        })
+        .await?;
+        self.publish_kv_key(key, modify_index);
         self.notify.notify_waiters();
         Ok(true)
     }
@@ -1169,16 +1186,22 @@ impl ConsulKVService {
             }
             return Ok(applied);
         }
-        let mut batch = WriteBatch::default();
-        self.batch_put_stored(&mut batch, key, &stored);
-        if let Some(cf_sessions) = self.db.cf_handle(CF_CONSUL_SESSIONS) {
-            let idx_key = format!("kidx:{}:{}", session_id, key);
-            batch.delete_cf(cf_sessions, idx_key.as_bytes());
-        }
-        self.db
-            .write(batch)
-            .map_err(|e| format!("failed to release session on '{}': {}", key, e))?;
-        self.publish_kv_key(key, stored.pair.modify_index);
+        let modify_index = stored.pair.modify_index;
+        let db = self.db.clone();
+        let key_owned = key.to_string();
+        let session_owned = session_id.to_string();
+        batata_common::blocking::run_blocking(move || {
+            let mut batch = WriteBatch::default();
+            Self::batch_put_stored_static(&db, &mut batch, &key_owned, &stored);
+            if let Some(cf_sessions) = db.cf_handle(CF_CONSUL_SESSIONS) {
+                let idx_key = format!("kidx:{}:{}", session_owned, key_owned);
+                batch.delete_cf(cf_sessions, idx_key.as_bytes());
+            }
+            db.write(batch)
+                .map_err(|e| format!("failed to release session on '{}': {}", key_owned, e))
+        })
+        .await?;
+        self.publish_kv_key(key, modify_index);
         self.notify.notify_waiters();
         Ok(true)
     }
@@ -1229,19 +1252,25 @@ impl ConsulKVService {
             self.notify.notify_waiters();
             return Ok(true);
         }
-        let Some(cf) = self.db.cf_handle(CF_CONSUL_KV) else {
-            return Ok(false);
-        };
-        let mut batch = WriteBatch::default();
-        batch.delete_cf(cf, key.as_bytes());
-        if let Some(ref idx_key) = session_index_cleanup
-            && let Some(cf_sessions) = self.db.cf_handle(CF_CONSUL_SESSIONS)
-        {
-            batch.delete_cf(cf_sessions, idx_key.as_bytes());
-        }
-        self.db
-            .write(batch)
-            .map_err(|e| format!("failed to delete KV '{}': {}", key, e))?;
+        let db = self.db.clone();
+        let key_owned = key.to_string();
+        let cleanup = session_index_cleanup.clone();
+        batata_common::blocking::run_blocking(move || -> Result<bool, String> {
+            let Some(cf) = db.cf_handle(CF_CONSUL_KV) else {
+                return Ok(false);
+            };
+            let mut batch = WriteBatch::default();
+            batch.delete_cf(cf, key_owned.as_bytes());
+            if let Some(ref idx_key) = cleanup
+                && let Some(cf_sessions) = db.cf_handle(CF_CONSUL_SESSIONS)
+            {
+                batch.delete_cf(cf_sessions, idx_key.as_bytes());
+            }
+            db.write(batch)
+                .map_err(|e| format!("failed to delete KV '{}': {}", key_owned, e))?;
+            Ok(true)
+        })
+        .await?;
         self.notify.notify_waiters();
         Ok(true)
     }
@@ -1291,20 +1320,25 @@ impl ConsulKVService {
             }
             return Ok(deleted);
         }
-        let Some(cf) = self.db.cf_handle(CF_CONSUL_KV) else {
-            return Ok(false);
-        };
-        let mut batch = WriteBatch::default();
-        batch.delete_cf(cf, key.as_bytes());
-        if let Some(ref session_id) = stored.pair.session
-            && let Some(cf_sessions) = self.db.cf_handle(CF_CONSUL_SESSIONS)
-        {
-            let idx_key = format!("kidx:{}:{}", session_id, key);
-            batch.delete_cf(cf_sessions, idx_key.as_bytes());
-        }
-        self.db
-            .write(batch)
-            .map_err(|e| format!("failed to CAS delete KV '{}': {}", key, e))?;
+        let db = self.db.clone();
+        let key_owned = key.to_string();
+        batata_common::blocking::run_blocking(move || -> Result<bool, String> {
+            let Some(cf) = db.cf_handle(CF_CONSUL_KV) else {
+                return Ok(false);
+            };
+            let mut batch = WriteBatch::default();
+            batch.delete_cf(cf, key_owned.as_bytes());
+            if let Some(ref session_id) = stored.pair.session
+                && let Some(cf_sessions) = db.cf_handle(CF_CONSUL_SESSIONS)
+            {
+                let idx_key = format!("kidx:{}:{}", session_id, key_owned);
+                batch.delete_cf(cf_sessions, idx_key.as_bytes());
+            }
+            db.write(batch)
+                .map_err(|e| format!("failed to CAS delete KV '{}': {}", key_owned, e))?;
+            Ok(true)
+        })
+        .await?;
         self.notify.notify_waiters();
         Ok(true)
     }
@@ -1331,40 +1365,47 @@ impl ConsulKVService {
             }
             return Ok(count);
         }
-        let Some(cf_kv) = self.db.cf_handle(CF_CONSUL_KV) else {
-            return Ok(0);
-        };
-        let mode = if prefix.is_empty() {
-            rocksdb::IteratorMode::Start
-        } else {
-            rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward)
-        };
-        let iter = self.db.iterator_cf(cf_kv, mode);
-        let mut batch = WriteBatch::default();
-        let mut count = 0u32;
-        for item in iter.flatten() {
-            let (key_bytes, value_bytes) = item;
-            let key = match String::from_utf8(key_bytes.to_vec()) {
-                Ok(k) => k,
-                Err(_) => continue,
+        let db = self.db.clone();
+        let prefix_owned = prefix.to_string();
+        let count = batata_common::blocking::run_blocking(move || -> Result<u32, String> {
+            let Some(cf_kv) = db.cf_handle(CF_CONSUL_KV) else {
+                return Ok(0);
             };
-            if !prefix.is_empty() && !key.starts_with(prefix) {
-                break;
+            let mode = if prefix_owned.is_empty() {
+                rocksdb::IteratorMode::Start
+            } else {
+                rocksdb::IteratorMode::From(prefix_owned.as_bytes(), rocksdb::Direction::Forward)
+            };
+            let iter = db.iterator_cf(cf_kv, mode);
+            let mut batch = WriteBatch::default();
+            let mut count = 0u32;
+            for item in iter.flatten() {
+                let (key_bytes, value_bytes) = item;
+                let key = match String::from_utf8(key_bytes.to_vec()) {
+                    Ok(k) => k,
+                    Err(_) => continue,
+                };
+                if !prefix_owned.is_empty() && !key.starts_with(&prefix_owned) {
+                    break;
+                }
+                batch.delete_cf(cf_kv, key.as_bytes());
+                if let Ok(stored) = serde_json::from_slice::<StoredKV>(&value_bytes)
+                    && let Some(ref session_id) = stored.pair.session
+                    && let Some(cf_sessions) = db.cf_handle(CF_CONSUL_SESSIONS)
+                {
+                    let idx_key = format!("kidx:{}:{}", session_id, key);
+                    batch.delete_cf(cf_sessions, idx_key.as_bytes());
+                }
+                count += 1;
             }
-            batch.delete_cf(cf_kv, key.as_bytes());
-            if let Ok(stored) = serde_json::from_slice::<StoredKV>(&value_bytes)
-                && let Some(ref session_id) = stored.pair.session
-                && let Some(cf_sessions) = self.db.cf_handle(CF_CONSUL_SESSIONS)
-            {
-                let idx_key = format!("kidx:{}:{}", session_id, key);
-                batch.delete_cf(cf_sessions, idx_key.as_bytes());
+            if count > 0 {
+                db.write(batch)
+                    .map_err(|e| format!("failed to delete KV prefix '{}': {}", prefix_owned, e))?;
             }
-            count += 1;
-        }
+            Ok(count)
+        })
+        .await?;
         if count > 0 {
-            self.db
-                .write(batch)
-                .map_err(|e| format!("failed to delete KV prefix '{}': {}", prefix, e))?;
             self.notify.notify_waiters();
         }
         Ok(count)
@@ -1510,17 +1551,28 @@ impl ConsulKVService {
             }
             applied
         } else {
-            let mut batch = WriteBatch::default();
-            self.batch_put_stored(&mut batch, key, &stored);
-            if let Some(cf_sessions) = self.db.cf_handle(CF_CONSUL_SESSIONS) {
-                let idx_key = format!("kidx:{}:{}", session_id, key);
-                batch.put_cf(cf_sessions, idx_key.as_bytes(), b"");
-            }
-            if let Err(e) = self.db.write(batch) {
-                error!("Failed to acquire session on '{}': {}", key, e);
+            let modify_index = stored.pair.modify_index;
+            let db = self.db.clone();
+            let key_owned = key.to_string();
+            let session_owned = session_id.to_string();
+            let ok = batata_common::blocking::run_blocking(move || {
+                let mut batch = WriteBatch::default();
+                Self::batch_put_stored_static(&db, &mut batch, &key_owned, &stored);
+                if let Some(cf_sessions) = db.cf_handle(CF_CONSUL_SESSIONS) {
+                    let idx_key = format!("kidx:{}:{}", session_owned, key_owned);
+                    batch.put_cf(cf_sessions, idx_key.as_bytes(), b"");
+                }
+                if let Err(e) = db.write(batch) {
+                    error!("Failed to acquire session on '{}': {}", key_owned, e);
+                    return false;
+                }
+                true
+            })
+            .await;
+            if !ok {
                 return false;
             }
-            self.publish_kv_key(key, stored.pair.modify_index);
+            self.publish_kv_key(key, modify_index);
             self.notify.notify_waiters();
             true
         }
@@ -1619,19 +1671,29 @@ impl ConsulKVService {
             }
             applied
         } else {
-            let mut batch = WriteBatch::default();
-            self.batch_put_stored(&mut batch, key, &stored);
-            if let Some(cf_sessions) = self.db.cf_handle(CF_CONSUL_SESSIONS) {
-                let idx_key = format!("kidx:{}:{}", session_id, key);
-                batch.delete_cf(cf_sessions, idx_key.as_bytes());
-            }
-
-            if let Err(e) = self.db.write(batch) {
-                error!("Failed to release session on '{}': {}", key, e);
+            let modify_index = stored.pair.modify_index;
+            let db = self.db.clone();
+            let key_owned = key.to_string();
+            let session_owned = session_id.to_string();
+            let ok = batata_common::blocking::run_blocking(move || {
+                let mut batch = WriteBatch::default();
+                Self::batch_put_stored_static(&db, &mut batch, &key_owned, &stored);
+                if let Some(cf_sessions) = db.cf_handle(CF_CONSUL_SESSIONS) {
+                    let idx_key = format!("kidx:{}:{}", session_owned, key_owned);
+                    batch.delete_cf(cf_sessions, idx_key.as_bytes());
+                }
+                if let Err(e) = db.write(batch) {
+                    error!("Failed to release session on '{}': {}", key_owned, e);
+                    return false;
+                }
+                true
+            })
+            .await;
+            if !ok {
                 return false;
             }
 
-            self.publish_kv_key(key, stored.pair.modify_index);
+            self.publish_kv_key(key, modify_index);
             self.notify.notify_waiters();
             true
         }
@@ -1756,21 +1818,31 @@ impl ConsulKVService {
                     return;
                 }
             } else {
-                let (Some(cf_kv), Some(cf_sessions)) = (
-                    self.db.cf_handle(CF_CONSUL_KV),
-                    self.db.cf_handle(CF_CONSUL_SESSIONS),
-                ) else {
-                    return;
-                };
-                let mut batch = WriteBatch::default();
-                for (kv_key, json) in &updates {
-                    batch.put_cf(cf_kv, kv_key.as_bytes(), json.as_bytes());
-                }
-                for idx_key in &index_keys_to_delete {
-                    batch.delete_cf(cf_sessions, idx_key.as_bytes());
-                }
-                if let Err(e) = self.db.write(batch) {
-                    error!("Failed to release session '{}': {}", session_id, e);
+                let db = self.db.clone();
+                let session_owned = session_id.to_string();
+                let updates_owned = updates.clone();
+                let delete_owned = index_keys_to_delete.clone();
+                let ok = batata_common::blocking::run_blocking(move || {
+                    let (Some(cf_kv), Some(cf_sessions)) =
+                        (db.cf_handle(CF_CONSUL_KV), db.cf_handle(CF_CONSUL_SESSIONS))
+                    else {
+                        return false;
+                    };
+                    let mut batch = WriteBatch::default();
+                    for (kv_key, json) in &updates_owned {
+                        batch.put_cf(cf_kv, kv_key.as_bytes(), json.as_bytes());
+                    }
+                    for idx_key in &delete_owned {
+                        batch.delete_cf(cf_sessions, idx_key.as_bytes());
+                    }
+                    if let Err(e) = db.write(batch) {
+                        error!("Failed to release session '{}': {}", session_owned, e);
+                        return false;
+                    }
+                    true
+                })
+                .await;
+                if !ok {
                     return;
                 }
             }

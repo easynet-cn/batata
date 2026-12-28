@@ -40,8 +40,9 @@ impl ServiceRegistryPersistence for ServiceRegistryEmbedded {
     async fn heartbeat(&self, service_name: &str, uri: &str, cluster: &str) -> anyhow::Result<()> {
         let store = JsonStore::new(self.db.clone(), CF_APOLLO_SERVICE_REGISTRY);
         let now = batata_common::datetime::Utc::now().timestamp_millis();
-        let mut entry: Option<ServiceRegistryEntry> =
-            store.get(Self::key(service_name, uri).as_bytes())?;
+        let mut entry: Option<ServiceRegistryEntry> = store
+            .aget(Self::key(service_name, uri).into_bytes())
+            .await?;
         match entry.as_mut() {
             Some(e) => {
                 e.cluster = cluster.to_string();
@@ -58,16 +59,19 @@ impl ServiceRegistryPersistence for ServiceRegistryEmbedded {
                 });
             }
         }
-        store.put(
-            Self::key(service_name, uri).as_bytes(),
-            entry.as_ref().unwrap(),
-        )?;
+        store
+            .aput(
+                Self::key(service_name, uri).into_bytes(),
+                entry.as_ref().unwrap().clone(),
+            )
+            .await?;
         Ok(())
     }
 
     async fn deregister(&self, service_name: &str, uri: &str) -> anyhow::Result<()> {
         JsonStore::new(self.db.clone(), CF_APOLLO_SERVICE_REGISTRY)
-            .delete(Self::key(service_name, uri).as_bytes())
+            .adelete(Self::key(service_name, uri).into_bytes())
+            .await
     }
 
     async fn find_alive(
@@ -79,7 +83,8 @@ impl ServiceRegistryPersistence for ServiceRegistryEmbedded {
         let cutoff = batata_common::datetime::Utc::now().timestamp_millis() - window_secs * 1000;
         let prefix = format!("{}{}:", KEY_PREFIX, service_name);
         Ok(store
-            .scan_prefix::<ServiceRegistryEntry>(prefix.as_bytes())?
+            .ascan_prefix::<ServiceRegistryEntry>(prefix.into_bytes())
+            .await?
             .into_iter()
             .filter(|e| e.data_change_last_time > cutoff)
             .collect())

@@ -25,10 +25,6 @@ pub struct RaftConfig {
     /// strictly smaller than `election_timeout_min`.
     pub heartbeat_interval_ms: u64,
 
-    /// Snapshot interval in seconds (default: 1800s = 30 minutes)
-    /// How often to take snapshots for log compaction
-    pub snapshot_interval_secs: u64,
-
     /// Snapshot threshold - number of log entries before triggering snapshot
     pub snapshot_threshold: u64,
 
@@ -63,9 +59,6 @@ pub struct RaftConfig {
     ///
     /// Bounded by the gRPC message limit; see `snapshot_max_message_size`.
     pub snapshot_chunk_size: usize,
-
-    /// Maximum size of a single log entry in bytes (default: 4MB)
-    pub max_entry_size: u64,
 
     /// Snapshot transfer timeout in milliseconds (default: 30000ms)
     /// Used for full snapshot transfer between nodes. Should be > rpc_request_timeout_ms.
@@ -113,6 +106,10 @@ pub struct RaftTiming {
     /// Overall deadline for a local `client_write`; two cycles cover a
     /// leadership change that happens while the write is in flight.
     pub client_write: Duration,
+    /// Per-attempt deadline for a follower's forwarded write RPC to the leader.
+    /// Derived from `client_write` so changing election/RPC timing cannot leave
+    /// a forwarded write hanging longer than the overall write budget.
+    pub forward_rpc: Duration,
 }
 
 /// Upper bound for a single Raft gRPC message, derived from a chunk size.
@@ -149,14 +146,12 @@ impl Default for RaftConfig {
         Self {
             election_timeout_ms: 3000,
             heartbeat_interval_ms: 300,
-            snapshot_interval_secs: 1800,
             snapshot_threshold: 10000,
             rpc_request_timeout_ms: 5000,
             max_payload_entries: 300,
             data_dir: PathBuf::from("./data/protocol/raft"),
             state_machine_dir: None,
             snapshot_chunk_size: DEFAULT_SNAPSHOT_CHUNK_SIZE,
-            max_entry_size: 4 * 1024 * 1024, // 4MB
             snapshot_transfer_timeout_ms: 30000,
             forward_max_retries: 3,
             forward_initial_delay_ms: 200,
@@ -173,14 +168,12 @@ impl RaftConfig {
     pub fn new(
         election_timeout_ms: u64,
         heartbeat_interval_ms: u64,
-        snapshot_interval_secs: u64,
         snapshot_threshold: u64,
         data_dir: PathBuf,
     ) -> Self {
         Self {
             election_timeout_ms,
             heartbeat_interval_ms,
-            snapshot_interval_secs,
             snapshot_threshold,
             data_dir,
             ..Default::default()
@@ -268,13 +261,15 @@ impl RaftConfig {
         let election_min = Duration::from_millis(self.election_timeout_ms);
         let election_max = Duration::from_millis(self.election_timeout_ms.saturating_mul(2));
         let election_cycle = election_max.saturating_add(self.rpc_timeout());
+        let client_write = election_cycle.saturating_mul(2);
         RaftTiming {
             election_timeout_min: election_min,
             election_timeout_max: election_max,
             election_cycle,
             leaderless_wait: election_cycle,
             apply_wait: election_cycle,
-            client_write: election_cycle.saturating_mul(2),
+            forward_rpc: client_write,
+            client_write,
         }
     }
 
@@ -372,6 +367,11 @@ impl RaftConfig {
         if timing.client_write <= timing.leaderless_wait {
             return Err("client_write deadline must exceed the leaderless wait".into());
         }
+        if timing.forward_rpc < timing.election_cycle || timing.forward_rpc > timing.client_write {
+            return Err(
+                "forward_rpc must cover an election cycle and stay within client_write".into(),
+            );
+        }
         Ok(())
     }
 
@@ -435,11 +435,10 @@ mod tests {
         let config = RaftConfig::default();
         assert_eq!(config.election_timeout_ms, 3000);
         assert_eq!(config.heartbeat_interval_ms, 300);
-        assert_eq!(config.snapshot_interval_secs, 1800);
         assert_eq!(config.snapshot_threshold, 10000);
         assert_eq!(config.rpc_request_timeout_ms, 5000);
         assert_eq!(config.max_payload_entries, 300);
-        assert_eq!(config.max_entry_size, 4 * 1024 * 1024);
+        assert_eq!(config.snapshot_chunk_size, DEFAULT_SNAPSHOT_CHUNK_SIZE);
         assert_eq!(config.snapshot_transfer_timeout_ms, 30000);
     }
 
@@ -724,12 +723,29 @@ mod tests {
 
     #[test]
     fn test_new_config() {
-        let config = RaftConfig::new(3000, 500, 900, 5000, PathBuf::from("/data/raft"));
+        let config = RaftConfig::new(3000, 500, 5000, PathBuf::from("/data/raft"));
         assert_eq!(config.election_timeout_ms, 3000);
         assert_eq!(config.heartbeat_interval_ms, 500);
-        assert_eq!(config.snapshot_interval_secs, 900);
+        assert_eq!(config.rpc_request_timeout_ms, 5000);
         assert_eq!(config.snapshot_threshold, 5000);
         assert_eq!(config.data_dir, PathBuf::from("/data/raft"));
+    }
+
+    #[test]
+    fn test_forward_rpc_is_derived_from_config() {
+        let config = RaftConfig::default();
+        let timing = config.timing();
+        // Default E=3000, R=5000 -> cycle=11s, client_write=22s.
+        assert_eq!(timing.forward_rpc, timing.client_write);
+        assert_eq!(timing.forward_rpc, Duration::from_secs(22));
+        assert!(config.validate().is_ok());
+
+        let mut custom = config.clone();
+        custom.election_timeout_ms = 1000;
+        custom.rpc_request_timeout_ms = 5000;
+        let custom_timing = custom.timing();
+        assert_eq!(custom_timing.forward_rpc, Duration::from_secs(14));
+        assert!(custom.validate().is_ok());
     }
 
     #[test]

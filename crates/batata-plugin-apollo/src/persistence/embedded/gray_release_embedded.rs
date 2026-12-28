@@ -26,9 +26,8 @@ impl GrayReleaseEmbedded {
     }
 
     /// Get column family handle
-    fn cf(&self) -> anyhow::Result<&rocksdb::ColumnFamily> {
-        self.db
-            .cf_handle(CF_APOLLO_GRAY_RULE)
+    fn cfh(db: &DB) -> anyhow::Result<&rocksdb::ColumnFamily> {
+        db.cf_handle(CF_APOLLO_GRAY_RULE)
             .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_GRAY_RULE))
     }
 
@@ -107,28 +106,19 @@ impl GrayReleaseEmbedded {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl GrayReleasePersistence for GrayReleaseEmbedded {
-    async fn create(&self, rule: StoredGrayReleaseRule) -> anyhow::Result<StoredGrayReleaseRule> {
-        let mut rule = rule;
-        rule.id = self.id_gen.next_id();
-        Self::write_raw(&self.db, &rule)
-    }
-
-    async fn get_by_namespace(
-        &self,
+    /// Synchronous helpers run on the bounded blocking pool.
+    fn get_by_namespace_raw(
+        db: &DB,
         app_id: &str,
         cluster_name: &str,
         namespace_name: &str,
     ) -> anyhow::Result<Option<StoredGrayReleaseRule>> {
-        let cf = self.cf()?;
+        let cf = Self::cfh(db)?;
         let key = Self::key(app_id, cluster_name, namespace_name);
-        match self.db.get_cf(cf, key.as_bytes())? {
+        match db.get_cf(cf, key.as_bytes())? {
             Some(data) => {
                 let rule: StoredGrayReleaseRule = bincode::deserialize(&data)?;
-                // Only return non-deleted
                 if !rule.is_deleted {
                     Ok(Some(rule))
                 } else {
@@ -139,38 +129,29 @@ impl GrayReleasePersistence for GrayReleaseEmbedded {
         }
     }
 
-    async fn update_rules(
-        &self,
+    fn update_rules_raw(
+        db: &DB,
         id: i64,
         rules: String,
         release_id: i64,
     ) -> anyhow::Result<StoredGrayReleaseRule> {
-        let cf = self.cf()?;
-        // Get existing rule
+        let cf = Self::cfh(db)?;
         let key_id = Self::key_by_id(id);
-        let data = self
-            .db
+        let data = db
             .get_cf(cf, key_id.as_bytes())?
             .ok_or_else(|| anyhow::anyhow!("Gray release rule '{}' not found", id))?;
         let mut rule: StoredGrayReleaseRule = bincode::deserialize(&data)?;
-
-        // Update fields
         rule.rules = rules;
         rule.release_id = release_id;
         rule.data_change_last_time = Some(batata_common::datetime::Utc::now().timestamp_millis());
-
-        Self::write_raw(&self.db, &rule)
+        Self::write_raw(db, &rule)
     }
 
-    async fn delete(&self, id: i64) -> anyhow::Result<()> {
-        Self::delete_raw(&self.db, id)
-    }
-
-    async fn list_by_app(&self, app_id: &str) -> anyhow::Result<Vec<StoredGrayReleaseRule>> {
-        let cf = self.cf()?;
+    fn list_by_app_raw(db: &DB, app_id: &str) -> anyhow::Result<Vec<StoredGrayReleaseRule>> {
+        let cf = Self::cfh(db)?;
         let prefix = Self::prefix_by_app(app_id);
         let mut results = Vec::new();
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
             let (key, value) =
                 item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
@@ -179,11 +160,60 @@ impl GrayReleasePersistence for GrayReleaseEmbedded {
                 break;
             }
             let rule: StoredGrayReleaseRule = bincode::deserialize(&value)?;
-            // Only return non-deleted
             if !rule.is_deleted {
                 results.push(rule);
             }
         }
         Ok(results)
+    }
+}
+
+#[async_trait]
+impl GrayReleasePersistence for GrayReleaseEmbedded {
+    async fn create(&self, rule: StoredGrayReleaseRule) -> anyhow::Result<StoredGrayReleaseRule> {
+        let mut rule = rule;
+        rule.id = self.id_gen.next_id();
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::write_raw(&db, &rule)).await
+    }
+
+    async fn get_by_namespace(
+        &self,
+        app_id: &str,
+        cluster_name: &str,
+        namespace_name: &str,
+    ) -> anyhow::Result<Option<StoredGrayReleaseRule>> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        let cluster_name = cluster_name.to_string();
+        let namespace_name = namespace_name.to_string();
+        batata_common::blocking::run_blocking(move || {
+            Self::get_by_namespace_raw(&db, &app_id, &cluster_name, &namespace_name)
+        })
+        .await
+    }
+
+    async fn update_rules(
+        &self,
+        id: i64,
+        rules: String,
+        release_id: i64,
+    ) -> anyhow::Result<StoredGrayReleaseRule> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || {
+            Self::update_rules_raw(&db, id, rules, release_id)
+        })
+        .await
+    }
+
+    async fn delete(&self, id: i64) -> anyhow::Result<()> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::delete_raw(&db, id)).await
+    }
+
+    async fn list_by_app(&self, app_id: &str) -> anyhow::Result<Vec<StoredGrayReleaseRule>> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        batata_common::blocking::run_blocking(move || Self::list_by_app_raw(&db, &app_id)).await
     }
 }

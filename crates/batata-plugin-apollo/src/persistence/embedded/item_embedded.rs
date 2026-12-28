@@ -26,9 +26,8 @@ impl ItemEmbedded {
     }
 
     /// Get column family handle
-    fn cf(&self) -> anyhow::Result<&rocksdb::ColumnFamily> {
-        self.db
-            .cf_handle(CF_APOLLO_ITEM)
+    fn cfh(db: &DB) -> anyhow::Result<&rocksdb::ColumnFamily> {
+        db.cf_handle(CF_APOLLO_ITEM)
             .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_ITEM))
     }
 
@@ -108,23 +107,14 @@ impl ItemEmbedded {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl ItemPersistence for ItemEmbedded {
-    async fn create(&self, item: StoredItem) -> anyhow::Result<StoredItem> {
-        let mut item = item;
-        item.id = self.id_gen.next_id();
-        Self::write_raw(&self.db, &item)
-    }
-
-    async fn get_by_key(&self, namespace_id: i64, key: &str) -> anyhow::Result<Option<StoredItem>> {
-        let cf = self.cf()?;
+    /// Synchronous helpers run on the bounded blocking pool.
+    fn get_by_key_raw(db: &DB, namespace_id: i64, key: &str) -> anyhow::Result<Option<StoredItem>> {
+        let cf = Self::cfh(db)?;
         let comp_key = Self::key(namespace_id, key);
-        match self.db.get_cf(cf, comp_key.as_bytes())? {
+        match db.get_cf(cf, comp_key.as_bytes())? {
             Some(data) => {
                 let item: StoredItem = bincode::deserialize(&data)?;
-                // Only return non-deleted
                 if !item.is_deleted {
                     Ok(Some(item))
                 } else {
@@ -135,13 +125,12 @@ impl ItemPersistence for ItemEmbedded {
         }
     }
 
-    async fn get_by_id(&self, id: i64) -> anyhow::Result<Option<StoredItem>> {
-        let cf = self.cf()?;
+    fn get_by_id_raw(db: &DB, id: i64) -> anyhow::Result<Option<StoredItem>> {
+        let cf = Self::cfh(db)?;
         let key = Self::key_by_id(id);
-        match self.db.get_cf(cf, key.as_bytes())? {
+        match db.get_cf(cf, key.as_bytes())? {
             Some(data) => {
                 let item: StoredItem = bincode::deserialize(&data)?;
-                // Only return non-deleted
                 if !item.is_deleted {
                     Ok(Some(item))
                 } else {
@@ -152,11 +141,11 @@ impl ItemPersistence for ItemEmbedded {
         }
     }
 
-    async fn list_by_namespace(&self, namespace_id: i64) -> anyhow::Result<Vec<StoredItem>> {
-        let cf = self.cf()?;
+    fn list_by_namespace_raw(db: &DB, namespace_id: i64) -> anyhow::Result<Vec<StoredItem>> {
+        let cf = Self::cfh(db)?;
         let prefix = Self::prefix_by_namespace(namespace_id);
         let mut results = Vec::new();
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
             let (key, value) =
                 item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
@@ -165,7 +154,6 @@ impl ItemPersistence for ItemEmbedded {
                 break;
             }
             let stored: StoredItem = bincode::deserialize(&value)?;
-            // Only return non-deleted
             if !stored.is_deleted {
                 results.push(stored);
             }
@@ -173,54 +161,42 @@ impl ItemPersistence for ItemEmbedded {
         Ok(results)
     }
 
-    async fn update(&self, item: StoredItem) -> anyhow::Result<StoredItem> {
-        let cf = self.cf()?;
-        // Check existence
+    fn update_raw(db: &DB, item: StoredItem) -> anyhow::Result<StoredItem> {
+        let cf = Self::cfh(db)?;
         let key_id = Self::key_by_id(item.id);
-        if self.db.get_cf(cf, key_id.as_bytes())?.is_none() {
+        if db.get_cf(cf, key_id.as_bytes())?.is_none() {
             anyhow::bail!("Item '{}' not found", item.id);
         }
         let bytes = bincode::serialize(&item)?;
-
-        // Update all keys
-        self.db
-            .put_cf(cf, key_id.as_bytes(), &bytes)
+        db.put_cf(cf, key_id.as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
-
         let key_comp = Self::key(item.namespace_id, &item.key);
-        self.db
-            .put_cf(cf, key_comp.as_bytes(), &bytes)
+        db.put_cf(cf, key_comp.as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
-
         let index_key = Self::index_key(item.namespace_id, item.id);
-        self.db
-            .put_cf(cf, index_key.as_bytes(), &bytes)
+        db.put_cf(cf, index_key.as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
-
         Ok(item)
     }
 
-    async fn delete(&self, id: i64) -> anyhow::Result<()> {
-        Self::delete_raw(&self.db, id)
-    }
-
-    async fn batch_create(&self, items: Vec<StoredItem>) -> anyhow::Result<Vec<StoredItem>> {
-        let cf = self.cf()?;
+    fn batch_create_raw(
+        db: &DB,
+        id_gen: &IdGenerator,
+        items: Vec<StoredItem>,
+    ) -> anyhow::Result<Vec<StoredItem>> {
+        let cf = Self::cfh(db)?;
         let mut batch = rocksdb::WriteBatch::default();
         let mut result_items = Vec::with_capacity(items.len());
         for item in items {
             let mut item = item;
-            item.id = self.id_gen.next_id();
+            item.id = id_gen.next_id();
             let bytes = bincode::serialize(&item)?;
-            // Store by id
             batch.put_cf(cf, Self::key_by_id(item.id).as_bytes(), &bytes);
-            // Store by namespace and key
             batch.put_cf(
                 cf,
                 Self::key(item.namespace_id, &item.key).as_bytes(),
                 &bytes,
             );
-            // Store reverse index
             batch.put_cf(
                 cf,
                 Self::index_key(item.namespace_id, item.id).as_bytes(),
@@ -228,16 +204,15 @@ impl ItemPersistence for ItemEmbedded {
             );
             result_items.push(item);
         }
-        self.db
-            .write(batch)
+        db.write(batch)
             .map_err(|e| anyhow::anyhow!("RocksDB batch write error: {}", e))?;
         Ok(result_items)
     }
 
-    async fn find_namespace_ids_by_item_key(&self, key: &str) -> anyhow::Result<Vec<i64>> {
-        let cf = self.cf()?;
+    fn find_namespace_ids_by_item_key_raw(db: &DB, key: &str) -> anyhow::Result<Vec<i64>> {
+        let cf = Self::cfh(db)?;
         let mut ids = std::collections::HashSet::new();
-        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+        let iter = db.iterator_cf(cf, rocksdb::IteratorMode::Start);
         for item in iter {
             let (_, value) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
             let it: StoredItem = bincode::deserialize(&value)?;
@@ -248,10 +223,11 @@ impl ItemPersistence for ItemEmbedded {
         Ok(ids.into_iter().collect())
     }
 
-    async fn list_deleted_items(&self, namespace_id: i64) -> anyhow::Result<Vec<StoredItem>> {
+    fn list_deleted_items_raw(db: &DB, namespace_id: i64) -> anyhow::Result<Vec<StoredItem>> {
+        let cf = Self::cfh(db)?;
         let prefix = Self::prefix_by_namespace(namespace_id);
         let mut results = Vec::new();
-        let iter = self.db.prefix_iterator_cf(self.cf()?, prefix.as_bytes());
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
             let (key, value) =
                 item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
@@ -265,5 +241,69 @@ impl ItemPersistence for ItemEmbedded {
             }
         }
         Ok(results)
+    }
+}
+
+#[async_trait]
+impl ItemPersistence for ItemEmbedded {
+    async fn create(&self, item: StoredItem) -> anyhow::Result<StoredItem> {
+        let mut item = item;
+        item.id = self.id_gen.next_id();
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::write_raw(&db, &item)).await
+    }
+
+    async fn get_by_key(&self, namespace_id: i64, key: &str) -> anyhow::Result<Option<StoredItem>> {
+        let db = self.db.clone();
+        let key = key.to_string();
+        batata_common::blocking::run_blocking(move || Self::get_by_key_raw(&db, namespace_id, &key))
+            .await
+    }
+
+    async fn get_by_id(&self, id: i64) -> anyhow::Result<Option<StoredItem>> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::get_by_id_raw(&db, id)).await
+    }
+
+    async fn list_by_namespace(&self, namespace_id: i64) -> anyhow::Result<Vec<StoredItem>> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || {
+            Self::list_by_namespace_raw(&db, namespace_id)
+        })
+        .await
+    }
+
+    async fn update(&self, item: StoredItem) -> anyhow::Result<StoredItem> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::update_raw(&db, item)).await
+    }
+
+    async fn delete(&self, id: i64) -> anyhow::Result<()> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::delete_raw(&db, id)).await
+    }
+
+    async fn batch_create(&self, items: Vec<StoredItem>) -> anyhow::Result<Vec<StoredItem>> {
+        let db = self.db.clone();
+        let id_gen = self.id_gen.clone();
+        batata_common::blocking::run_blocking(move || Self::batch_create_raw(&db, &id_gen, items))
+            .await
+    }
+
+    async fn find_namespace_ids_by_item_key(&self, key: &str) -> anyhow::Result<Vec<i64>> {
+        let db = self.db.clone();
+        let key = key.to_string();
+        batata_common::blocking::run_blocking(move || {
+            Self::find_namespace_ids_by_item_key_raw(&db, &key)
+        })
+        .await
+    }
+
+    async fn list_deleted_items(&self, namespace_id: i64) -> anyhow::Result<Vec<StoredItem>> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || {
+            Self::list_deleted_items_raw(&db, namespace_id)
+        })
+        .await
     }
 }

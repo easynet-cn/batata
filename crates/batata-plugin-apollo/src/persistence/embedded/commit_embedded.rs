@@ -25,9 +25,8 @@ impl CommitEmbedded {
     }
 
     /// Get column family handle
-    fn cf(&self) -> anyhow::Result<&rocksdb::ColumnFamily> {
-        self.db
-            .cf_handle(CF_APOLLO_COMMIT)
+    fn cfh(db: &DB) -> anyhow::Result<&rocksdb::ColumnFamily> {
+        db.cf_handle(CF_APOLLO_COMMIT)
             .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_COMMIT))
     }
 
@@ -78,23 +77,14 @@ impl CommitEmbedded {
 
         Ok(commit.clone())
     }
-}
 
-#[async_trait]
-impl CommitPersistence for CommitEmbedded {
-    async fn create(&self, commit: StoredCommit) -> anyhow::Result<StoredCommit> {
-        let mut commit = commit;
-        commit.id = self.id_gen.next_id();
-        Self::write_raw(&self.db, &commit)
-    }
-
-    async fn get_by_id(&self, id: i64) -> anyhow::Result<Option<StoredCommit>> {
-        let cf = self.cf()?;
+    /// Synchronous helpers run on the bounded blocking pool.
+    fn get_by_id_raw(db: &DB, id: i64) -> anyhow::Result<Option<StoredCommit>> {
+        let cf = Self::cfh(db)?;
         let key = Self::key_by_id(id);
-        match self.db.get_cf(cf, key.as_bytes())? {
+        match db.get_cf(cf, key.as_bytes())? {
             Some(data) => {
                 let commit: StoredCommit = bincode::deserialize(&data)?;
-                // Only return non-deleted
                 if !commit.is_deleted {
                     Ok(Some(commit))
                 } else {
@@ -105,16 +95,16 @@ impl CommitPersistence for CommitEmbedded {
         }
     }
 
-    async fn list_by_namespace(
-        &self,
+    fn list_by_namespace_raw(
+        db: &DB,
         app_id: &str,
         cluster_name: &str,
         namespace_name: &str,
     ) -> anyhow::Result<Vec<StoredCommit>> {
-        let cf = self.cf()?;
+        let cf = Self::cfh(db)?;
         let prefix = Self::prefix_by_namespace(app_id, cluster_name, namespace_name);
         let mut results = Vec::new();
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
             let (key, value) =
                 item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
@@ -123,14 +113,60 @@ impl CommitPersistence for CommitEmbedded {
                 break;
             }
             let commit: StoredCommit = bincode::deserialize(&value)?;
-            // Only return non-deleted
             if !commit.is_deleted {
                 results.push(commit);
             }
         }
-        // Sort by id descending (most recent first)
         results.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(results)
+    }
+
+    fn update_raw(db: &DB, commit: StoredCommit) -> anyhow::Result<StoredCommit> {
+        let cf = Self::cfh(db)?;
+        let bytes = bincode::serialize(&commit)?;
+        let key_id = Self::key_by_id(commit.id);
+        db.put_cf(cf, key_id.as_bytes(), &bytes)
+            .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
+        let index_key = Self::index_key(
+            &commit.app_id,
+            &commit.cluster_name,
+            &commit.namespace_name,
+            commit.id,
+        );
+        db.put_cf(cf, index_key.as_bytes(), &bytes)
+            .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
+        Ok(commit)
+    }
+}
+
+#[async_trait]
+impl CommitPersistence for CommitEmbedded {
+    async fn create(&self, commit: StoredCommit) -> anyhow::Result<StoredCommit> {
+        let mut commit = commit;
+        commit.id = self.id_gen.next_id();
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::write_raw(&db, &commit)).await
+    }
+
+    async fn get_by_id(&self, id: i64) -> anyhow::Result<Option<StoredCommit>> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::get_by_id_raw(&db, id)).await
+    }
+
+    async fn list_by_namespace(
+        &self,
+        app_id: &str,
+        cluster_name: &str,
+        namespace_name: &str,
+    ) -> anyhow::Result<Vec<StoredCommit>> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        let cluster_name = cluster_name.to_string();
+        let namespace_name = namespace_name.to_string();
+        batata_common::blocking::run_blocking(move || {
+            Self::list_by_namespace_raw(&db, &app_id, &cluster_name, &namespace_name)
+        })
+        .await
     }
 
     async fn get_latest(
@@ -146,26 +182,7 @@ impl CommitPersistence for CommitEmbedded {
     }
 
     async fn update(&self, commit: StoredCommit) -> anyhow::Result<StoredCommit> {
-        let cf = self.cf()?;
-        let bytes = bincode::serialize(&commit)?;
-
-        // Update by id
-        let key_id = Self::key_by_id(commit.id);
-        self.db
-            .put_cf(cf, key_id.as_bytes(), &bytes)
-            .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
-
-        // Update index
-        let index_key = Self::index_key(
-            &commit.app_id,
-            &commit.cluster_name,
-            &commit.namespace_name,
-            commit.id,
-        );
-        self.db
-            .put_cf(cf, index_key.as_bytes(), &bytes)
-            .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
-
-        Ok(commit)
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::update_raw(&db, commit)).await
     }
 }

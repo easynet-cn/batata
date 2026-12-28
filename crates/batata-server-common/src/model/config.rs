@@ -83,6 +83,12 @@ const MAX_DB_POOL_TIMEOUT_SECS: i64 = 86_400;
 /// A connection pool with tens of thousands of connections is never useful and
 /// exhausts the database's own connection limit.
 const MAX_DB_POOL_CONNECTIONS: i64 = 10_000;
+/// Practical upper bound for per-CF memtable and shared block cache sizes
+/// (64 GiB). Larger MiB values are almost certainly a misplaced byte value and
+/// would overflow the `usize` byte arithmetic in `RocksDbConfig`.
+const MAX_ROCKSDB_MB: i64 = 65_536;
+const MAX_ROCKSDB_WRITE_BUFFERS: i64 = 256;
+const MAX_ROCKSDB_BACKGROUND_JOBS: i64 = 1_024;
 
 /// Validate a half-open/range constraint and return a structured error.
 fn check_range(
@@ -197,6 +203,82 @@ fn validate_typed_config(
         ("batata.db.pool.max_lifetime", pool.max_lifetime),
     ] {
         check_range(key, value, 0, MAX_DB_POOL_TIMEOUT_SECS)?;
+    }
+
+    validate_rocksdb_config(&typed.rocksdb)?;
+    Ok(())
+}
+
+/// Validate RocksDB fields that are converted with `as usize/i32` and multiplied
+/// by 1024*1024 at startup. A negative or oversized value used to wrap into a
+/// huge allocation or a panic; fail fast with the offending key instead.
+fn validate_rocksdb_config(
+    rocks: &typed_config::RocksdbConfig,
+) -> Result<(), ConfigValidationError> {
+    for (key, value, min) in [
+        ("batata.rocksdb.write_buffer_mb", rocks.write_buffer_mb, 1),
+        ("batata.rocksdb.block_cache_mb", rocks.block_cache_mb, 1),
+        (
+            "batata.rocksdb.history_write_buffer_mb",
+            rocks.history_write_buffer_mb,
+            0,
+        ),
+    ] {
+        check_range(key, value, min, MAX_ROCKSDB_MB)?;
+        value
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| invalid(key, "size in bytes overflows i64"))?;
+    }
+    check_range(
+        "batata.rocksdb.max_write_buffers",
+        rocks.max_write_buffers,
+        1,
+        MAX_ROCKSDB_WRITE_BUFFERS,
+    )?;
+    check_range(
+        "batata.rocksdb.max_background_jobs",
+        rocks.max_background_jobs,
+        1,
+        MAX_ROCKSDB_BACKGROUND_JOBS,
+    )?;
+    if !rocks.bloom_filter_bits.is_finite() || !(0.0..=64.0).contains(&rocks.bloom_filter_bits) {
+        return Err(invalid(
+            "batata.rocksdb.bloom_filter_bits",
+            format!(
+                "must be finite and in 0.0..=64.0, got {}",
+                rocks.bloom_filter_bits
+            ),
+        ));
+    }
+    if !rocks.data_block_hash_ratio.is_finite()
+        || !(0.0..=1.0).contains(&rocks.data_block_hash_ratio)
+    {
+        return Err(invalid(
+            "batata.rocksdb.data_block_hash_ratio",
+            format!(
+                "must be finite and in 0.0..=1.0, got {}",
+                rocks.data_block_hash_ratio
+            ),
+        ));
+    }
+    for (key, value) in [
+        ("batata.rocksdb.compression", &rocks.compression),
+        (
+            "batata.rocksdb.bottommost_compression",
+            &rocks.bottommost_compression,
+        ),
+    ] {
+        if let Some(name) = value
+            && !matches!(
+                name.to_lowercase().as_str(),
+                "zstd" | "lz4" | "snappy" | "none"
+            )
+        {
+            return Err(invalid(
+                key,
+                format!("unknown compression algorithm {name:?}"),
+            ));
+        }
     }
     Ok(())
 }
@@ -2287,22 +2369,18 @@ impl RocksDbConfig {
         let mut db_opts = rocksdb::Options::default();
         db_opts.create_if_missing(true);
         db_opts.create_missing_column_families(true);
-        db_opts.set_write_buffer_size(self.write_buffer_mb * 1024 * 1024);
+        db_opts.set_write_buffer_size(self.write_buffer_mb.saturating_mul(1024 * 1024));
         db_opts.set_max_write_buffer_number(self.max_write_buffers);
         db_opts.set_compression_type(Self::parse_compression(&self.compression));
         db_opts
             .set_bottommost_compression_type(Self::parse_compression(&self.bottommost_compression));
+        // Do not call `increase_parallelism` here: in RocksDB 11.x it assigns
+        // `max_background_jobs = total_threads` directly, silently overwriting
+        // `batata.rocksdb.max_background_jobs` with CPU/2.
         db_opts.set_max_background_jobs(self.max_background_jobs);
         if self.level_compaction_dynamic {
             db_opts.set_level_compaction_dynamic_level_bytes(true);
         }
-        db_opts.increase_parallelism(std::cmp::max(
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4) as i32
-                / 2,
-            2,
-        ));
         if self.enable_statistics {
             db_opts.enable_statistics();
         }
@@ -2326,7 +2404,7 @@ impl RocksDbConfig {
         } else {
             self.write_buffer_mb
         };
-        cf_opts.set_write_buffer_size(buf_mb * 1024 * 1024);
+        cf_opts.set_write_buffer_size(buf_mb.saturating_mul(1024 * 1024));
         // History is append-only: use zstd for all levels (better compression ratio)
         cf_opts.set_compression_type(rocksdb::DBCompressionType::Zstd);
         cf_opts
@@ -2347,14 +2425,14 @@ impl RocksDbConfig {
 
     /// Create a shared LRU block cache for all column families.
     pub fn create_shared_block_cache(&self) -> rocksdb::Cache {
-        rocksdb::Cache::new_lru_cache(self.block_cache_mb * 1024 * 1024)
+        rocksdb::Cache::new_lru_cache(self.block_cache_mb.saturating_mul(1024 * 1024))
     }
 
     /// Create column family Options with block cache, bloom filter, and optimizations.
     /// Uses a shared block cache to avoid multiple 256MB allocations across CFs.
     pub fn to_cf_options_with_cache(&self, shared_cache: &rocksdb::Cache) -> rocksdb::Options {
         let mut cf_opts = rocksdb::Options::default();
-        cf_opts.set_write_buffer_size(self.write_buffer_mb * 1024 * 1024);
+        cf_opts.set_write_buffer_size(self.write_buffer_mb.saturating_mul(1024 * 1024));
         cf_opts.set_compression_type(Self::parse_compression(&self.compression));
         cf_opts
             .set_bottommost_compression_type(Self::parse_compression(&self.bottommost_compression));
@@ -3597,6 +3675,128 @@ mod tests {
         assert_eq!(cfg.rocksdb_write_buffer_mb(), 256);
         assert_eq!(cfg.rocksdb_compression(), "zstd");
         assert!(cfg.rocksdb_enable_statistics());
+    }
+
+    #[test]
+    fn test_typed_rocksdb_max_background_jobs_takes_effect() {
+        // RocksDB prints the effective value in its LOG header; asserting on
+        // the opened DB catches `increase_parallelism` silently overwriting
+        // the configured value with CPU/2.
+        let cfg = build_config(vec![("batata.rocksdb.max_background_jobs", 1_i64.into())]);
+        let opts = cfg.rocksdb_config().to_db_options();
+        let dir = tempfile::tempdir().unwrap();
+        let db = rocksdb::DB::open(&opts, dir.path()).unwrap();
+        drop(db);
+        let log = std::fs::read_to_string(dir.path().join("LOG")).unwrap();
+        assert!(
+            log.contains("Options.max_background_jobs: 1"),
+            "configured max_background_jobs was overwritten: {log}"
+        );
+    }
+
+    #[test]
+    fn test_rocksdb_invalid_values_are_structured_errors() {
+        let int_cases: &[(&str, i64)] = &[
+            ("batata.rocksdb.write_buffer_mb", -1),
+            ("batata.rocksdb.write_buffer_mb", MAX_ROCKSDB_MB + 1),
+            ("batata.rocksdb.block_cache_mb", -1),
+            ("batata.rocksdb.block_cache_mb", MAX_ROCKSDB_MB + 1),
+            ("batata.rocksdb.history_write_buffer_mb", -1),
+            ("batata.rocksdb.history_write_buffer_mb", MAX_ROCKSDB_MB + 1),
+            ("batata.rocksdb.max_write_buffers", 0),
+            (
+                "batata.rocksdb.max_write_buffers",
+                MAX_ROCKSDB_WRITE_BUFFERS + 1,
+            ),
+            ("batata.rocksdb.max_background_jobs", 0),
+            (
+                "batata.rocksdb.max_background_jobs",
+                MAX_ROCKSDB_BACKGROUND_JOBS + 1,
+            ),
+        ];
+        for (key, value) in int_cases {
+            let config = Config::builder()
+                .set_override("batata.server.main.port", 8848_i64)
+                .unwrap()
+                .set_override(key, *value)
+                .unwrap()
+                .build()
+                .unwrap();
+            let err = load_typed_config(&config).unwrap_err();
+            assert!(err.to_string().contains(key), "{key}={value}: {err}");
+            assert!(err.to_string().contains(&value.to_string()), "{err}");
+        }
+
+        for (key, value) in [
+            ("batata.rocksdb.bloom_filter_bits", -1.0_f64),
+            ("batata.rocksdb.bloom_filter_bits", 65.0_f64),
+            ("batata.rocksdb.data_block_hash_ratio", -0.1_f64),
+            ("batata.rocksdb.data_block_hash_ratio", 1.1_f64),
+        ] {
+            let config = Config::builder()
+                .set_override("batata.server.main.port", 8848_i64)
+                .unwrap()
+                .set_override(key, value)
+                .unwrap()
+                .build()
+                .unwrap();
+            let err = load_typed_config(&config).unwrap_err();
+            assert!(err.to_string().contains(key), "{key}={value}: {err}");
+        }
+
+        for key in [
+            "batata.rocksdb.compression",
+            "batata.rocksdb.bottommost_compression",
+        ] {
+            let config = Config::builder()
+                .set_override("batata.server.main.port", 8848_i64)
+                .unwrap()
+                .set_override(key, "brotli")
+                .unwrap()
+                .build()
+                .unwrap();
+            let err = load_typed_config(&config).unwrap_err();
+            assert!(err.to_string().contains(key), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_rocksdb_boundary_values_are_accepted() {
+        let cases: &[(&str, config::Value)] = &[
+            ("batata.rocksdb.write_buffer_mb", 1_i64.into()),
+            ("batata.rocksdb.write_buffer_mb", MAX_ROCKSDB_MB.into()),
+            ("batata.rocksdb.block_cache_mb", 1_i64.into()),
+            ("batata.rocksdb.block_cache_mb", MAX_ROCKSDB_MB.into()),
+            ("batata.rocksdb.history_write_buffer_mb", 0_i64.into()),
+            (
+                "batata.rocksdb.history_write_buffer_mb",
+                MAX_ROCKSDB_MB.into(),
+            ),
+            ("batata.rocksdb.max_write_buffers", 1_i64.into()),
+            (
+                "batata.rocksdb.max_write_buffers",
+                MAX_ROCKSDB_WRITE_BUFFERS.into(),
+            ),
+            ("batata.rocksdb.max_background_jobs", 1_i64.into()),
+            (
+                "batata.rocksdb.max_background_jobs",
+                MAX_ROCKSDB_BACKGROUND_JOBS.into(),
+            ),
+            ("batata.rocksdb.bloom_filter_bits", 0.0_f64.into()),
+            ("batata.rocksdb.bloom_filter_bits", 64.0_f64.into()),
+            ("batata.rocksdb.data_block_hash_ratio", 0.0_f64.into()),
+            ("batata.rocksdb.data_block_hash_ratio", 1.0_f64.into()),
+        ];
+        for (key, value) in cases {
+            let config = Config::builder()
+                .set_override("batata.server.main.port", 8848_i64)
+                .unwrap()
+                .set_override(key, value.clone())
+                .unwrap()
+                .build()
+                .unwrap();
+            load_typed_config(&config).unwrap_or_else(|e| panic!("{key} should be accepted: {e}"));
+        }
     }
 
     // ========================================================================

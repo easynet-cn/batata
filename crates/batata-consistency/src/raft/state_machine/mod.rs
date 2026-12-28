@@ -883,13 +883,9 @@ impl RocksStateMachine {
             opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
             opts.set_bottommost_compression_type(rocksdb::DBCompressionType::Zstd);
             opts.set_level_compaction_dynamic_level_bytes(true);
-            opts.increase_parallelism(std::cmp::max(
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4) as i32
-                    / 2,
-                2,
-            ));
+            // `increase_parallelism` assigns max_background_jobs (and mutates
+            // the default env's LOW thread count), so set the explicit value
+            // only to keep this default deterministic.
             opts.set_max_background_jobs(4);
             opts
         });

@@ -23,9 +23,8 @@ impl ClusterEmbedded {
         Self { db, id_gen }
     }
 
-    fn cf(&self) -> anyhow::Result<&rocksdb::ColumnFamily> {
-        self.db
-            .cf_handle(CF_APOLLO_CLUSTER)
+    fn cfh(db: &DB) -> anyhow::Result<&rocksdb::ColumnFamily> {
+        db.cf_handle(CF_APOLLO_CLUSTER)
             .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_CLUSTER))
     }
 
@@ -84,21 +83,12 @@ impl ClusterEmbedded {
             None => anyhow::bail!("Cluster not found: id={}", id),
         }
     }
-}
 
-#[async_trait]
-impl ClusterPersistence for ClusterEmbedded {
-    async fn create(&self, mut cluster: StoredCluster) -> anyhow::Result<StoredCluster> {
-        // Upstream Cluster.Id is a DB auto-increment consumed by
-        // ParentClusterId; without it branch relationships cannot work.
-        cluster.id = self.id_gen.next_id();
-        Self::write_raw(&self.db, &cluster)
-    }
-
-    async fn get(&self, app_id: &str, cluster_name: &str) -> anyhow::Result<Option<StoredCluster>> {
-        let cf = self.cf()?;
+    /// Synchronous helpers run on the bounded blocking pool.
+    fn get_raw(db: &DB, app_id: &str, cluster_name: &str) -> anyhow::Result<Option<StoredCluster>> {
+        let cf = Self::cfh(db)?;
         let key = Self::key(app_id, cluster_name);
-        match self.db.get_cf(cf, key.as_bytes())? {
+        match db.get_cf(cf, key.as_bytes())? {
             Some(data) => {
                 let cluster: StoredCluster = bincode::deserialize(&data)?;
                 if !cluster.is_deleted {
@@ -111,11 +101,11 @@ impl ClusterPersistence for ClusterEmbedded {
         }
     }
 
-    async fn list(&self, app_id: &str) -> anyhow::Result<Vec<StoredCluster>> {
-        let cf = self.cf()?;
+    fn list_raw(db: &DB, app_id: &str) -> anyhow::Result<Vec<StoredCluster>> {
+        let cf = Self::cfh(db)?;
         let mut results = Vec::new();
         let prefix = format!("cluster:{}:", app_id);
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
             let (key, value) =
                 item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
@@ -134,34 +124,72 @@ impl ClusterPersistence for ClusterEmbedded {
         Ok(results)
     }
 
-    async fn update(&self, cluster: StoredCluster) -> anyhow::Result<StoredCluster> {
-        let cf = self.cf()?;
+    fn update_raw(db: &DB, cluster: StoredCluster) -> anyhow::Result<StoredCluster> {
+        let cf = Self::cfh(db)?;
         let key = Self::key(&cluster.app_id, &cluster.name);
-        if self.db.get_cf(cf, key.as_bytes())?.is_none() {
+        if db.get_cf(cf, key.as_bytes())?.is_none() {
             anyhow::bail!("Cluster not found: {}/{}", cluster.app_id, cluster.name);
         }
         let bytes = bincode::serialize(&cluster)?;
-        self.db
-            .put_cf(cf, key.as_bytes(), &bytes)
+        db.put_cf(cf, key.as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
         Ok(cluster)
     }
 
-    async fn delete(&self, app_id: &str, cluster_name: &str) -> anyhow::Result<()> {
-        let cf = self.cf()?;
+    fn delete_raw_by_key(db: &DB, app_id: &str, cluster_name: &str) -> anyhow::Result<()> {
+        let cf = Self::cfh(db)?;
         let key = Self::key(app_id, cluster_name);
-        match self.db.get_cf(cf, key.as_bytes())? {
+        match db.get_cf(cf, key.as_bytes())? {
             Some(data) => {
                 let mut cluster: StoredCluster = bincode::deserialize(&data)?;
                 cluster.is_deleted = true;
                 cluster.deleted_at = batata_common::datetime::Utc::now().timestamp_millis();
                 let bytes = bincode::serialize(&cluster)?;
-                self.db
-                    .put_cf(cf, key.as_bytes(), &bytes)
+                db.put_cf(cf, key.as_bytes(), &bytes)
                     .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
                 Ok(())
             }
             None => anyhow::bail!("Cluster not found: {}/{}", app_id, cluster_name),
         }
+    }
+}
+
+#[async_trait]
+impl ClusterPersistence for ClusterEmbedded {
+    async fn create(&self, mut cluster: StoredCluster) -> anyhow::Result<StoredCluster> {
+        // Upstream Cluster.Id is a DB auto-increment consumed by
+        // ParentClusterId; without it branch relationships cannot work.
+        cluster.id = self.id_gen.next_id();
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::write_raw(&db, &cluster)).await
+    }
+
+    async fn get(&self, app_id: &str, cluster_name: &str) -> anyhow::Result<Option<StoredCluster>> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        let cluster_name = cluster_name.to_string();
+        batata_common::blocking::run_blocking(move || Self::get_raw(&db, &app_id, &cluster_name))
+            .await
+    }
+
+    async fn list(&self, app_id: &str) -> anyhow::Result<Vec<StoredCluster>> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        batata_common::blocking::run_blocking(move || Self::list_raw(&db, &app_id)).await
+    }
+
+    async fn update(&self, cluster: StoredCluster) -> anyhow::Result<StoredCluster> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::update_raw(&db, cluster)).await
+    }
+
+    async fn delete(&self, app_id: &str, cluster_name: &str) -> anyhow::Result<()> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        let cluster_name = cluster_name.to_string();
+        batata_common::blocking::run_blocking(move || {
+            Self::delete_raw_by_key(&db, &app_id, &cluster_name)
+        })
+        .await
     }
 }

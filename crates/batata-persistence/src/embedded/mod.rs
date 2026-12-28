@@ -385,6 +385,147 @@ impl EmbeddedPersistService {
     }
 }
 
+/// Scan helpers executed on the bounded blocking pool so heavy RocksDB
+/// iterations never stall single-threaded Actix HTTP workers.
+impl EmbeddedPersistService {
+    fn config_history_get_previous_raw(
+        db: &rocksdb::DB,
+        prefix: &str,
+        current_nid: i64,
+    ) -> anyhow::Result<Option<ConfigHistoryStorageData>> {
+        let cf = db
+            .cf_handle(CF_CONFIG_HISTORY)
+            .ok_or_else(|| anyhow::anyhow!("Column family {} not found", CF_CONFIG_HISTORY))?;
+        let mut best: Option<serde_json::Value> = None;
+        let mut best_id: i64 = 0;
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
+        for item in iter {
+            let (key, value) =
+                item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
+            let key_str = String::from_utf8_lossy(&key);
+            if !key_str.starts_with(prefix) {
+                break;
+            }
+            let stored: batata_consistency::raft::state_machine::StoredConfigHistory =
+                bincode::deserialize(&value)?;
+            let id = stored.id as i64;
+            if id < current_nid && id > best_id {
+                best_id = id;
+                best = Some(serde_json::to_value(&stored)?);
+            }
+        }
+        Ok(best.as_ref().map(Self::json_to_history))
+    }
+
+    fn config_history_search_with_filters_raw(
+        db: &rocksdb::DB,
+        prefix: &str,
+        op_type: Option<&str>,
+        src_user: Option<&str>,
+        start_time: Option<i64>,
+        end_time: Option<i64>,
+        page_no: u64,
+        page_size: u64,
+    ) -> anyhow::Result<Page<ConfigHistoryStorageData>> {
+        let cf = db
+            .cf_handle(CF_CONFIG_HISTORY)
+            .ok_or_else(|| anyhow::anyhow!("Column family {} not found", CF_CONFIG_HISTORY))?;
+        let (offset, page_size) = clamp_page(page_no, page_size);
+        let limit = offset.saturating_add(page_size) as usize;
+        let mut window: std::collections::BTreeMap<
+            i64,
+            batata_consistency::raft::state_machine::StoredConfigHistory,
+        > = std::collections::BTreeMap::new();
+        let mut total = 0u64;
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
+        for item in iter {
+            let (key, value) =
+                item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
+            let key_str = String::from_utf8_lossy(&key);
+            if !key_str.starts_with(prefix) {
+                break;
+            }
+            let stored: batata_consistency::raft::state_machine::StoredConfigHistory =
+                bincode::deserialize(&value)?;
+            if let Some(op) = op_type
+                && stored.op_type != op
+            {
+                continue;
+            }
+            if let Some(user) = src_user {
+                let entry_user = stored.src_user.as_deref().unwrap_or("");
+                if !entry_user.contains(user) {
+                    continue;
+                }
+            }
+            if let Some(start) = start_time
+                && stored.modified_time < start
+            {
+                continue;
+            }
+            if let Some(end) = end_time
+                && stored.modified_time > end
+            {
+                continue;
+            }
+            total += 1;
+            window.insert(stored.id, stored);
+            if window.len() > limit {
+                let _ = window.pop_first();
+            }
+        }
+        let page_items: Vec<ConfigHistoryStorageData> = window
+            .into_iter()
+            .rev()
+            .skip(offset as usize)
+            .take(page_size as usize)
+            .map(|(_, stored)| Self::typed_to_history(&stored))
+            .collect();
+        Ok(Page::new(total, page_no, page_size, page_items))
+    }
+
+    fn config_find_by_namespace_raw(
+        db: &rocksdb::DB,
+        prefix: &str,
+    ) -> anyhow::Result<Vec<ConfigStorageData>> {
+        let cf = db
+            .cf_handle(CF_CONFIG)
+            .ok_or_else(|| anyhow::anyhow!("Column family {} not found", CF_CONFIG))?;
+        let mut results = Vec::new();
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
+        for item in iter {
+            let (key, value) =
+                item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
+            let key_str = String::from_utf8_lossy(&key);
+            if !key_str.starts_with(prefix) {
+                break;
+            }
+            let stored: batata_consistency::raft::state_machine::StoredConfig =
+                bincode::deserialize(&value)?;
+            let json = serde_json::to_value(&stored)?;
+            results.push(Self::json_to_config(&json));
+        }
+        Ok(results)
+    }
+
+    fn user_search_raw(db: &rocksdb::DB, username: &str) -> anyhow::Result<Vec<String>> {
+        let cf = db
+            .cf_handle(CF_USERS)
+            .ok_or_else(|| anyhow::anyhow!("Column family {} not found", CF_USERS))?;
+        let mut results = Vec::new();
+        let iter = db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+        for item in iter {
+            let (_, value) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
+            let stored: batata_consistency::raft::state_machine::StoredUser =
+                bincode::deserialize(&value)?;
+            if username.is_empty() || stored.username.contains(username) {
+                results.push(stored.username);
+            }
+        }
+        Ok(results)
+    }
+}
+
 #[async_trait]
 impl ConfigPersistence for EmbeddedPersistService {
     async fn config_find_one(
@@ -864,29 +1005,11 @@ impl ConfigPersistence for EmbeddedPersistService {
         current_nid: i64,
     ) -> anyhow::Result<Option<ConfigHistoryStorageData>> {
         let prefix = Self::config_scan_prefix(namespace_id, group, data_id);
-        let cf = self.cf(CF_CONFIG_HISTORY)?;
-
-        let mut best: Option<serde_json::Value> = None;
-        let mut best_id: i64 = 0;
-
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
-        for item in iter {
-            let (key, value) =
-                item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
-            let key_str = String::from_utf8_lossy(&key);
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
-            let stored: batata_consistency::raft::state_machine::StoredConfigHistory =
-                bincode::deserialize(&value)?;
-            let id = stored.id as i64;
-            if id < current_nid && id > best_id {
-                best_id = id;
-                best = Some(serde_json::to_value(&stored)?);
-            }
-        }
-
-        Ok(best.as_ref().map(Self::json_to_history))
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || {
+            Self::config_history_get_previous_raw(&db, &prefix, current_nid)
+        })
+        .await
     }
 
     async fn config_history_search_with_filters(
@@ -904,73 +1027,22 @@ impl ConfigPersistence for EmbeddedPersistService {
         // Build prefix for history entries matching data_id/group/namespace.
         // Empty leading segments fall back to a scan-all prefix.
         let prefix = RocksStateMachine::config_history_prefix(namespace_id, group, data_id);
-        let cf = self.cf(CF_CONFIG_HISTORY)?;
-
-        let (offset, page_size) = clamp_page(page_no, page_size);
-        // Keep only the newest `limit` entries (largest ids) instead of
-        // materializing the whole history in a Vec. The scan is still needed to
-        // count `total` and apply filters, but storage is bounded to the page
-        // window. BTreeMap keys by id, so `pop_first` evicts the oldest entry.
-        let limit = offset.saturating_add(page_size) as usize;
-        let mut window: std::collections::BTreeMap<
-            i64,
-            batata_consistency::raft::state_machine::StoredConfigHistory,
-        > = std::collections::BTreeMap::new();
-        let mut total = 0u64;
-
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
-        for item in iter {
-            let (key, value) =
-                item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
-            let key_str = String::from_utf8_lossy(&key);
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
-            let stored: batata_consistency::raft::state_machine::StoredConfigHistory =
-                bincode::deserialize(&value)?;
-
-            // Apply filters on typed fields
-            if let Some(op) = op_type
-                && stored.op_type != op
-            {
-                continue;
-            }
-            if let Some(user) = src_user {
-                let entry_user = stored.src_user.as_deref().unwrap_or("");
-                if !entry_user.contains(user) {
-                    continue;
-                }
-            }
-            if let Some(start) = start_time
-                && stored.modified_time < start
-            {
-                continue;
-            }
-            if let Some(end) = end_time
-                && stored.modified_time > end
-            {
-                continue;
-            }
-
-            total += 1;
-            window.insert(stored.id, stored);
-            if window.len() > limit {
-                let _ = window.pop_first();
-            }
-        }
-
-        // BTreeMap iterates in ascending id order; reverse for newest-first and
-        // slice out exactly the requested page. Build responses straight from
-        // the typed records (no serde round-trip, no unwrap_or_default).
-        let page_items: Vec<ConfigHistoryStorageData> = window
-            .into_iter()
-            .rev()
-            .skip(offset as usize)
-            .take(page_size as usize)
-            .map(|(_, stored)| Self::typed_to_history(&stored))
-            .collect();
-
-        Ok(Page::new(total, page_no, page_size, page_items))
+        let db = self.db.clone();
+        let op_type = op_type.map(str::to_string);
+        let src_user = src_user.map(str::to_string);
+        batata_common::blocking::run_blocking(move || {
+            Self::config_history_search_with_filters_raw(
+                &db,
+                &prefix,
+                op_type.as_deref(),
+                src_user.as_deref(),
+                start_time,
+                end_time,
+                page_no,
+                page_size,
+            )
+        })
+        .await
     }
 
     async fn config_find_by_namespace(
@@ -978,24 +1050,11 @@ impl ConfigPersistence for EmbeddedPersistService {
         namespace_id: &str,
     ) -> anyhow::Result<Vec<ConfigStorageData>> {
         let prefix = Self::config_scan_prefix(namespace_id, "", "");
-        let cf = self.cf(CF_CONFIG)?;
-        let mut results = Vec::new();
-
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
-        for item in iter {
-            let (key, value) =
-                item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
-            let key_str = String::from_utf8_lossy(&key);
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
-            let stored: batata_consistency::raft::state_machine::StoredConfig =
-                bincode::deserialize(&value)?;
-            let json = serde_json::to_value(&stored)?;
-            results.push(Self::json_to_config(&json));
-        }
-
-        Ok(results)
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || {
+            Self::config_find_by_namespace_raw(&db, &prefix)
+        })
+        .await
     }
 
     async fn config_find_for_export(
@@ -1270,20 +1329,9 @@ impl AuthPersistence for EmbeddedPersistService {
     }
 
     async fn user_search(&self, username: &str) -> anyhow::Result<Vec<String>> {
-        let cf = self.cf(CF_USERS)?;
-        let mut results = Vec::new();
-
-        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
-        for item in iter {
-            let (_, value) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
-            let stored: batata_consistency::raft::state_machine::StoredUser =
-                bincode::deserialize(&value)?;
-            if username.is_empty() || stored.username.contains(username) {
-                results.push(stored.username);
-            }
-        }
-
-        Ok(results)
+        let db = self.db.clone();
+        let username = username.to_string();
+        batata_common::blocking::run_blocking(move || Self::user_search_raw(&db, &username)).await
     }
 
     async fn role_find_by_username(&self, username: &str) -> anyhow::Result<Vec<RoleInfo>> {

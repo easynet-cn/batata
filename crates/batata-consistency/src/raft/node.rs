@@ -311,6 +311,13 @@ pub struct RaftNode {
     test_client_write_deadline: std::sync::RwLock<Option<Duration>>,
 }
 
+/// Per-attempt RPC deadline for forwarding a write to the leader.
+/// Derived from `RaftConfig` so a timing change cannot leave a forwarded write
+/// hanging longer than the overall `client_write` budget.
+fn forward_rpc_timeout(config: &super::config::RaftConfig) -> Duration {
+    config.timing().forward_rpc
+}
+
 impl RaftNode {
     /// Create a new Raft node
     pub async fn new(
@@ -590,45 +597,49 @@ impl RaftNode {
             return Ok(0);
         };
 
-        let cf = self
-            .db
-            .cf_handle(super::state_machine::CF_INSTANCES)
-            .ok_or_else(|| "CF_INSTANCES not found".to_string())?;
-        let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
-        let mut count = 0usize;
-        for item in iter {
-            let (_k, v) = match item {
-                Ok(kv) => kv,
-                Err(e) => {
-                    tracing::warn!("Failed to read instance during replay: {}", e);
-                    continue;
-                }
-            };
-            // bincode-encoded StoredInstance written by apply_instance_register.
-            // Persistent storage format is intentionally unversioned —
-            // RocksDB data dirs must be wiped on upgrade.
-            let stored: super::state_machine::StoredInstance = match bincode::deserialize(&v) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!("Failed to decode StoredInstance during replay: {}", e);
-                    continue;
-                }
-            };
-            hook.on_register(
-                &stored.namespace_id,
-                &stored.group_name,
-                &stored.service_name,
-                &stored.instance_id,
-                &stored.ip,
-                stored.port,
-                stored.weight,
-                stored.healthy,
-                stored.enabled,
-                &stored.metadata,
-                &stored.cluster_name,
-            );
-            count += 1;
-        }
+        let db = self.db.clone();
+        let count = batata_common::blocking::run_blocking(move || -> Result<usize, String> {
+            let cf = db
+                .cf_handle(super::state_machine::CF_INSTANCES)
+                .ok_or_else(|| "CF_INSTANCES not found".to_string())?;
+            let iter = db.iterator_cf(cf, rocksdb::IteratorMode::Start);
+            let mut count = 0usize;
+            for item in iter {
+                let (_k, v) = match item {
+                    Ok(kv) => kv,
+                    Err(e) => {
+                        tracing::warn!("Failed to read instance during replay: {}", e);
+                        continue;
+                    }
+                };
+                // bincode-encoded StoredInstance written by apply_instance_register.
+                // Persistent storage format is intentionally unversioned —
+                // RocksDB data dirs must be wiped on upgrade.
+                let stored: super::state_machine::StoredInstance = match bincode::deserialize(&v) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!("Failed to decode StoredInstance during replay: {}", e);
+                        continue;
+                    }
+                };
+                hook.on_register(
+                    &stored.namespace_id,
+                    &stored.group_name,
+                    &stored.service_name,
+                    &stored.instance_id,
+                    &stored.ip,
+                    stored.port,
+                    stored.weight,
+                    stored.healthy,
+                    stored.enabled,
+                    &stored.metadata,
+                    &stored.cluster_name,
+                );
+                count += 1;
+            }
+            Ok(count)
+        })
+        .await?;
         tracing::info!(
             "Replayed {} persistent instances from CF_INSTANCES to NamingService",
             count
@@ -1042,13 +1053,14 @@ impl RaftNode {
         let write_fut = client.write(ClientWriteRequest {
             data: request_bytes.to_vec(),
         });
-        let response = match tokio::time::timeout(Duration::from_secs(30), write_fut).await {
+        let forward_rpc = forward_rpc_timeout(&self.config);
+        let response = match tokio::time::timeout(forward_rpc, write_fut).await {
             Ok(Ok(resp)) => resp.into_inner(),
             Ok(Err(e)) => return Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>),
             Err(_) => {
-                return Err("forward write to leader timed out after 30s"
-                    .to_string()
-                    .into());
+                return Err(
+                    format!("forward write to leader timed out after {:?}", forward_rpc).into(),
+                );
             }
         };
 
@@ -2068,5 +2080,16 @@ mod tests {
             scanner.contains("set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip)"),
             "scanner ticker must not burst after a slow scan"
         );
+    }
+
+    #[test]
+    fn forward_rpc_timeout_follows_raft_config() {
+        let mut config = super::super::config::RaftConfig::default();
+        // Default E=3000, R=5000 -> cycle=11s, client_write=22s.
+        assert_eq!(forward_rpc_timeout(&config), Duration::from_secs(22));
+        config.election_timeout_ms = 1000;
+        config.rpc_request_timeout_ms = 5000;
+        assert_eq!(forward_rpc_timeout(&config), Duration::from_secs(14));
+        assert_ne!(forward_rpc_timeout(&config), Duration::from_secs(30));
     }
 }

@@ -25,9 +25,8 @@ impl NamespaceEmbedded {
     }
 
     /// Get column family handle
-    fn cf(&self) -> anyhow::Result<&rocksdb::ColumnFamily> {
-        self.db
-            .cf_handle(CF_APOLLO_NAMESPACE)
+    fn cfh(db: &DB) -> anyhow::Result<&rocksdb::ColumnFamily> {
+        db.cf_handle(CF_APOLLO_NAMESPACE)
             .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_NAMESPACE))
     }
 
@@ -93,23 +92,15 @@ impl NamespaceEmbedded {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl NamespacePersistence for NamespaceEmbedded {
-    async fn create(&self, namespace: StoredNamespace) -> anyhow::Result<StoredNamespace> {
-        let mut namespace = namespace;
-        namespace.id = self.id_gen.next_id();
-        Self::write_raw(&self.db, &namespace)
-    }
-
-    async fn get(&self, id: i64) -> anyhow::Result<Option<StoredNamespace>> {
-        let cf = self.cf()?;
+    /// Synchronous helpers below run on the bounded blocking pool so long
+    /// iterators and disk reads never stall Actix single-threaded workers.
+    fn get_raw(db: &DB, id: i64) -> anyhow::Result<Option<StoredNamespace>> {
+        let cf = Self::cfh(db)?;
         let key = Self::key_by_id(id);
-        match self.db.get_cf(cf, key.as_bytes())? {
+        match db.get_cf(cf, key.as_bytes())? {
             Some(data) => {
                 let ns: StoredNamespace = bincode::deserialize(&data)?;
-                // Only return non-deleted
                 if !ns.is_deleted {
                     Ok(Some(ns))
                 } else {
@@ -120,18 +111,17 @@ impl NamespacePersistence for NamespaceEmbedded {
         }
     }
 
-    async fn get_by_app_cluster(
-        &self,
+    fn get_by_comp_raw(
+        db: &DB,
         app_id: &str,
         cluster_name: &str,
         namespace_name: &str,
     ) -> anyhow::Result<Option<StoredNamespace>> {
-        let cf = self.cf()?;
+        let cf = Self::cfh(db)?;
         let key = Self::key(app_id, cluster_name, namespace_name);
-        match self.db.get_cf(cf, key.as_bytes())? {
+        match db.get_cf(cf, key.as_bytes())? {
             Some(data) => {
                 let ns: StoredNamespace = bincode::deserialize(&data)?;
-                // Only return non-deleted
                 if !ns.is_deleted {
                     Ok(Some(ns))
                 } else {
@@ -142,11 +132,11 @@ impl NamespacePersistence for NamespaceEmbedded {
         }
     }
 
-    async fn list_by_app(&self, app_id: &str) -> anyhow::Result<Vec<StoredNamespace>> {
-        let cf = self.cf()?;
+    fn list_by_app_raw(db: &DB, app_id: &str) -> anyhow::Result<Vec<StoredNamespace>> {
+        let cf = Self::cfh(db)?;
         let prefix = Self::prefix_by_app(app_id);
         let mut results = Vec::new();
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
             let (key, value) =
                 item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
@@ -156,7 +146,6 @@ impl NamespacePersistence for NamespaceEmbedded {
                 break;
             }
             let ns: StoredNamespace = bincode::deserialize(&value)?;
-            // Only return non-deleted
             if !ns.is_deleted {
                 results.push(ns);
             }
@@ -164,11 +153,11 @@ impl NamespacePersistence for NamespaceEmbedded {
         Ok(results)
     }
 
-    async fn list_all(&self) -> anyhow::Result<Vec<StoredNamespace>> {
-        let cf = self.cf()?;
+    fn list_all_raw(db: &DB) -> anyhow::Result<Vec<StoredNamespace>> {
+        let cf = Self::cfh(db)?;
         let mut seen: std::collections::HashMap<i64, StoredNamespace> =
             std::collections::HashMap::new();
-        for item in self.db.iterator_cf(cf, rocksdb::IteratorMode::Start) {
+        for item in db.iterator_cf(cf, rocksdb::IteratorMode::Start) {
             let (_, value) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
             let ns: StoredNamespace = bincode::deserialize(&value)?;
             seen.insert(ns.id, ns);
@@ -176,33 +165,74 @@ impl NamespacePersistence for NamespaceEmbedded {
         Ok(seen.into_values().filter(|n| !n.is_deleted).collect())
     }
 
-    async fn update(&self, namespace: StoredNamespace) -> anyhow::Result<StoredNamespace> {
-        let cf = self.cf()?;
-        // Check existence by id
+    fn update_raw(db: &DB, namespace: StoredNamespace) -> anyhow::Result<StoredNamespace> {
+        let cf = Self::cfh(db)?;
         let key_id = Self::key_by_id(namespace.id);
-        if self.db.get_cf(cf, key_id.as_bytes())?.is_none() {
+        if db.get_cf(cf, key_id.as_bytes())?.is_none() {
             anyhow::bail!("Namespace '{}' not found", namespace.id);
         }
         let bytes = bincode::serialize(&namespace)?;
-
-        // Update both keys
-        self.db
-            .put_cf(cf, key_id.as_bytes(), &bytes)
+        db.put_cf(cf, key_id.as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
-
         let key_comp = Self::key(
             &namespace.app_id,
             &namespace.cluster_name,
             &namespace.namespace_name,
         );
-        self.db
-            .put_cf(cf, key_comp.as_bytes(), &bytes)
+        db.put_cf(cf, key_comp.as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
-
         Ok(namespace)
+    }
+}
+
+#[async_trait]
+impl NamespacePersistence for NamespaceEmbedded {
+    async fn create(&self, namespace: StoredNamespace) -> anyhow::Result<StoredNamespace> {
+        let mut namespace = namespace;
+        namespace.id = self.id_gen.next_id();
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::write_raw(&db, &namespace)).await
+    }
+
+    async fn get(&self, id: i64) -> anyhow::Result<Option<StoredNamespace>> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::get_raw(&db, id)).await
+    }
+
+    async fn get_by_app_cluster(
+        &self,
+        app_id: &str,
+        cluster_name: &str,
+        namespace_name: &str,
+    ) -> anyhow::Result<Option<StoredNamespace>> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        let cluster_name = cluster_name.to_string();
+        let namespace_name = namespace_name.to_string();
+        batata_common::blocking::run_blocking(move || {
+            Self::get_by_comp_raw(&db, &app_id, &cluster_name, &namespace_name)
+        })
+        .await
+    }
+
+    async fn list_by_app(&self, app_id: &str) -> anyhow::Result<Vec<StoredNamespace>> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        batata_common::blocking::run_blocking(move || Self::list_by_app_raw(&db, &app_id)).await
+    }
+
+    async fn list_all(&self) -> anyhow::Result<Vec<StoredNamespace>> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::list_all_raw(&db)).await
+    }
+
+    async fn update(&self, namespace: StoredNamespace) -> anyhow::Result<StoredNamespace> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::update_raw(&db, namespace)).await
     }
 
     async fn delete(&self, id: i64) -> anyhow::Result<()> {
-        Self::delete_raw(&self.db, id)
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::delete_raw(&db, id)).await
     }
 }

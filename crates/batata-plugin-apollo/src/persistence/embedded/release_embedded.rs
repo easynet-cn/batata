@@ -25,9 +25,8 @@ impl ReleaseEmbedded {
     }
 
     /// Get column family handle
-    fn cf(&self) -> anyhow::Result<&rocksdb::ColumnFamily> {
-        self.db
-            .cf_handle(CF_APOLLO_RELEASE)
+    fn cfh(db: &DB) -> anyhow::Result<&rocksdb::ColumnFamily> {
+        db.cf_handle(CF_APOLLO_RELEASE)
             .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_RELEASE))
     }
 
@@ -212,23 +211,14 @@ impl ReleaseEmbedded {
         }
         Ok(())
     }
-}
 
-#[async_trait]
-impl ReleasePersistence for ReleaseEmbedded {
-    async fn create(&self, release: StoredRelease) -> anyhow::Result<StoredRelease> {
-        let mut release = release;
-        release.id = self.id_gen.next_id();
-        Self::write_raw(&self.db, &release)
-    }
-
-    async fn get_by_id(&self, id: i64) -> anyhow::Result<Option<StoredRelease>> {
-        let cf = self.cf()?;
+    /// Synchronous helpers run on the bounded blocking pool.
+    fn get_by_id_raw(db: &DB, id: i64) -> anyhow::Result<Option<StoredRelease>> {
+        let cf = Self::cfh(db)?;
         let key = Self::key_by_id(id);
-        match self.db.get_cf(cf, key.as_bytes())? {
+        match db.get_cf(cf, key.as_bytes())? {
             Some(data) => {
                 let release: StoredRelease = bincode::deserialize(&data)?;
-                // Only return non-deleted and non-abandoned
                 if !release.is_deleted && !release.is_abandoned {
                     Ok(Some(release))
                 } else {
@@ -239,18 +229,17 @@ impl ReleasePersistence for ReleaseEmbedded {
         }
     }
 
-    async fn get_latest(
-        &self,
+    fn get_latest_raw(
+        db: &DB,
         app_id: &str,
         cluster_name: &str,
         namespace_name: &str,
     ) -> anyhow::Result<Option<StoredRelease>> {
-        let cf = self.cf()?;
+        let cf = Self::cfh(db)?;
         let key_latest = Self::key_latest(app_id, cluster_name, namespace_name);
-        match self.db.get_cf(cf, key_latest.as_bytes())? {
+        match db.get_cf(cf, key_latest.as_bytes())? {
             Some(data) => {
                 let release: StoredRelease = bincode::deserialize(&data)?;
-                // Only return non-deleted and non-abandoned
                 if !release.is_deleted && !release.is_abandoned {
                     Ok(Some(release))
                 } else {
@@ -261,16 +250,17 @@ impl ReleasePersistence for ReleaseEmbedded {
         }
     }
 
-    async fn list_by_namespace(
-        &self,
+    fn list_by_namespace_raw(
+        db: &DB,
         app_id: &str,
         cluster_name: &str,
         namespace_name: &str,
+        include_abandoned: bool,
     ) -> anyhow::Result<Vec<StoredRelease>> {
-        let cf = self.cf()?;
+        let cf = Self::cfh(db)?;
         let prefix = Self::prefix_by_namespace(app_id, cluster_name, namespace_name);
         let mut results = Vec::new();
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
             let (key, value) =
                 item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
@@ -279,62 +269,40 @@ impl ReleasePersistence for ReleaseEmbedded {
                 break;
             }
             let release: StoredRelease = bincode::deserialize(&value)?;
-            // Only return non-deleted and non-abandoned
-            if !release.is_deleted && !release.is_abandoned {
-                results.push(release);
+            if release.is_deleted || (!include_abandoned && release.is_abandoned) {
+                continue;
             }
+            results.push(release);
         }
-        // Sort by id descending (most recent first)
         results.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(results)
     }
 
-    async fn delete(&self, id: i64) -> anyhow::Result<()> {
-        Self::delete_raw(&self.db, id)
-    }
-
-    async fn update(&self, release: StoredRelease) -> anyhow::Result<StoredRelease> {
-        let cf = self.cf()?;
+    fn update_raw(db: &DB, release: StoredRelease) -> anyhow::Result<StoredRelease> {
+        let cf = Self::cfh(db)?;
         let bytes = bincode::serialize(&release)?;
-
-        // Rewrite the row and its namespace index.
-        self.db
-            .put_cf(cf, Self::key_by_id(release.id).as_bytes(), &bytes)
+        db.put_cf(cf, Self::key_by_id(release.id).as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
-        self.db
-            .put_cf(
-                cf,
-                Self::index_key(
-                    &release.app_id,
-                    &release.cluster_name,
-                    &release.namespace_name,
-                    release.id,
-                )
-                .as_bytes(),
-                &bytes,
+        db.put_cf(
+            cf,
+            Self::index_key(
+                &release.app_id,
+                &release.cluster_name,
+                &release.namespace_name,
+                release.id,
             )
-            .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
-
-        // Keep the latest pointer consistent with `findLatestActiveRelease`.
-        Self::refresh_latest(&self.db, cf, &release)?;
-
+            .as_bytes(),
+            &bytes,
+        )
+        .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
+        Self::refresh_latest(db, cf, &release)?;
         Ok(release)
     }
 
-    async fn list_active(
-        &self,
-        app_id: &str,
-        cluster_name: &str,
-        namespace_name: &str,
-    ) -> anyhow::Result<Vec<StoredRelease>> {
-        // list_by_namespace already filters abandoned/deleted.
-        ReleasePersistence::list_by_namespace(self, app_id, cluster_name, namespace_name).await
-    }
-
-    async fn get_by_release_id(&self, release_id: i64) -> anyhow::Result<Option<StoredRelease>> {
-        let cf = self.cf()?;
+    fn get_by_release_id_raw(db: &DB, release_id: i64) -> anyhow::Result<Option<StoredRelease>> {
+        let cf = Self::cfh(db)?;
         let prefix = "release:";
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
             let (key, value) =
                 item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
@@ -351,6 +319,78 @@ impl ReleasePersistence for ReleaseEmbedded {
         }
         Ok(None)
     }
+}
+
+#[async_trait]
+impl ReleasePersistence for ReleaseEmbedded {
+    async fn create(&self, release: StoredRelease) -> anyhow::Result<StoredRelease> {
+        let mut release = release;
+        release.id = self.id_gen.next_id();
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::write_raw(&db, &release)).await
+    }
+
+    async fn get_by_id(&self, id: i64) -> anyhow::Result<Option<StoredRelease>> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::get_by_id_raw(&db, id)).await
+    }
+
+    async fn get_latest(
+        &self,
+        app_id: &str,
+        cluster_name: &str,
+        namespace_name: &str,
+    ) -> anyhow::Result<Option<StoredRelease>> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        let cluster_name = cluster_name.to_string();
+        let namespace_name = namespace_name.to_string();
+        batata_common::blocking::run_blocking(move || {
+            Self::get_latest_raw(&db, &app_id, &cluster_name, &namespace_name)
+        })
+        .await
+    }
+
+    async fn list_by_namespace(
+        &self,
+        app_id: &str,
+        cluster_name: &str,
+        namespace_name: &str,
+    ) -> anyhow::Result<Vec<StoredRelease>> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        let cluster_name = cluster_name.to_string();
+        let namespace_name = namespace_name.to_string();
+        batata_common::blocking::run_blocking(move || {
+            Self::list_by_namespace_raw(&db, &app_id, &cluster_name, &namespace_name, false)
+        })
+        .await
+    }
+
+    async fn delete(&self, id: i64) -> anyhow::Result<()> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::delete_raw(&db, id)).await
+    }
+
+    async fn update(&self, release: StoredRelease) -> anyhow::Result<StoredRelease> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::update_raw(&db, release)).await
+    }
+
+    async fn list_active(
+        &self,
+        app_id: &str,
+        cluster_name: &str,
+        namespace_name: &str,
+    ) -> anyhow::Result<Vec<StoredRelease>> {
+        ReleasePersistence::list_by_namespace(self, app_id, cluster_name, namespace_name).await
+    }
+
+    async fn get_by_release_id(&self, release_id: i64) -> anyhow::Result<Option<StoredRelease>> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::get_by_release_id_raw(&db, release_id))
+            .await
+    }
 
     async fn list_all_by_namespace(
         &self,
@@ -358,24 +398,13 @@ impl ReleasePersistence for ReleaseEmbedded {
         cluster_name: &str,
         namespace_name: &str,
     ) -> anyhow::Result<Vec<StoredRelease>> {
-        let cf = self.cf()?;
-        let prefix = Self::prefix_by_namespace(app_id, cluster_name, namespace_name);
-        let mut results = Vec::new();
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
-        for item in iter {
-            let (key, value) =
-                item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
-            let key_str = String::from_utf8_lossy(&key);
-            if !key_str.starts_with(&prefix) {
-                break;
-            }
-            let release: StoredRelease = bincode::deserialize(&value)?;
-            if !release.is_deleted {
-                results.push(release);
-            }
-        }
-        // Newest id first.
-        results.sort_by(|a, b| b.id.cmp(&a.id));
-        Ok(results)
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        let cluster_name = cluster_name.to_string();
+        let namespace_name = namespace_name.to_string();
+        batata_common::blocking::run_blocking(move || {
+            Self::list_by_namespace_raw(&db, &app_id, &cluster_name, &namespace_name, true)
+        })
+        .await
     }
 }

@@ -23,9 +23,8 @@ impl AppEmbedded {
     }
 
     /// Get column family handle
-    fn cf(&self) -> anyhow::Result<&rocksdb::ColumnFamily> {
-        self.db
-            .cf_handle(CF_APOLLO_APP)
+    fn cfh(db: &DB) -> anyhow::Result<&rocksdb::ColumnFamily> {
+        db.cf_handle(CF_APOLLO_APP)
             .ok_or_else(|| anyhow::anyhow!("Column family '{}' not found", CF_APOLLO_APP))
     }
 
@@ -60,40 +59,25 @@ impl AppEmbedded {
             .map_err(|e| anyhow::anyhow!("RocksDB delete error: {}", e))?;
         Ok(())
     }
-}
 
-#[async_trait]
-impl AppPersistence for AppEmbedded {
-    async fn create(&self, app: StoredApp) -> anyhow::Result<StoredApp> {
-        let cf = self.cf()?;
-        let key = Self::key(&app.app_id);
-        let bytes = bincode::serialize(&app)?;
-        self.db
-            .put_cf(cf, key.as_bytes(), &bytes)
-            .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
-        Ok(app)
-    }
-
-    async fn get(&self, app_id: &str) -> anyhow::Result<Option<StoredApp>> {
-        let cf = self.cf()?;
+    /// Synchronous helpers run on the bounded blocking pool to avoid stalling
+    /// Actix single-threaded HTTP workers on RocksDB I/O.
+    fn get_raw(db: &DB, app_id: &str) -> anyhow::Result<Option<StoredApp>> {
+        let cf = Self::cfh(db)?;
         let key = Self::key(app_id);
-        match self.db.get_cf(cf, key.as_bytes())? {
-            Some(data) => {
-                let app: StoredApp = bincode::deserialize(&data)?;
-                Ok(Some(app))
-            }
+        match db.get_cf(cf, key.as_bytes())? {
+            Some(data) => Ok(Some(bincode::deserialize(&data)?)),
             None => Ok(None),
         }
     }
 
-    async fn get_by_ids(&self, app_ids: &[String]) -> anyhow::Result<Vec<StoredApp>> {
-        let cf = self.cf()?;
+    fn get_by_ids_raw(db: &DB, app_ids: &[String]) -> anyhow::Result<Vec<StoredApp>> {
+        let cf = Self::cfh(db)?;
         let mut results = Vec::with_capacity(app_ids.len());
         for app_id in app_ids {
             let key = Self::key(app_id);
-            if let Some(data) = self.db.get_cf(cf, key.as_bytes())? {
+            if let Some(data) = db.get_cf(cf, key.as_bytes())? {
                 let app: StoredApp = bincode::deserialize(&data)?;
-                // Only return non-deleted apps
                 if !app.is_deleted {
                     results.push(app);
                 }
@@ -102,11 +86,11 @@ impl AppPersistence for AppEmbedded {
         Ok(results)
     }
 
-    async fn list(&self) -> anyhow::Result<Vec<StoredApp>> {
-        let cf = self.cf()?;
+    fn list_raw(db: &DB) -> anyhow::Result<Vec<StoredApp>> {
+        let cf = Self::cfh(db)?;
         let mut results = Vec::new();
         let prefix = "app:";
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
+        let iter = db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
             let (key, value) =
                 item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
@@ -114,7 +98,6 @@ impl AppPersistence for AppEmbedded {
                 continue;
             }
             let app: StoredApp = bincode::deserialize(&value)?;
-            // Only return non-deleted apps
             if !app.is_deleted {
                 results.push(app);
             }
@@ -122,26 +105,51 @@ impl AppPersistence for AppEmbedded {
         Ok(results)
     }
 
-    async fn update(&self, app: StoredApp) -> anyhow::Result<StoredApp> {
-        let cf = self.cf()?;
+    fn update_raw(db: &DB, app: StoredApp) -> anyhow::Result<StoredApp> {
+        let cf = Self::cfh(db)?;
         let key = Self::key(&app.app_id);
-        // Check existence
-        if self.db.get_cf(cf, key.as_bytes())?.is_none() {
+        if db.get_cf(cf, key.as_bytes())?.is_none() {
             anyhow::bail!("App '{}' not found", app.app_id);
         }
         let bytes = bincode::serialize(&app)?;
-        self.db
-            .put_cf(cf, key.as_bytes(), &bytes)
+        db.put_cf(cf, key.as_bytes(), &bytes)
             .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
         Ok(app)
     }
+}
+
+#[async_trait]
+impl AppPersistence for AppEmbedded {
+    async fn create(&self, app: StoredApp) -> anyhow::Result<StoredApp> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::write_raw(&db, &app)).await
+    }
+
+    async fn get(&self, app_id: &str) -> anyhow::Result<Option<StoredApp>> {
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        batata_common::blocking::run_blocking(move || Self::get_raw(&db, &app_id)).await
+    }
+
+    async fn get_by_ids(&self, app_ids: &[String]) -> anyhow::Result<Vec<StoredApp>> {
+        let db = self.db.clone();
+        let app_ids = app_ids.to_vec();
+        batata_common::blocking::run_blocking(move || Self::get_by_ids_raw(&db, &app_ids)).await
+    }
+
+    async fn list(&self) -> anyhow::Result<Vec<StoredApp>> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::list_raw(&db)).await
+    }
+
+    async fn update(&self, app: StoredApp) -> anyhow::Result<StoredApp> {
+        let db = self.db.clone();
+        batata_common::blocking::run_blocking(move || Self::update_raw(&db, app)).await
+    }
 
     async fn delete(&self, app_id: &str) -> anyhow::Result<()> {
-        let cf = self.cf()?;
-        let key = Self::key(app_id);
-        self.db
-            .delete_cf(cf, key.as_bytes())
-            .map_err(|e| anyhow::anyhow!("RocksDB delete error: {}", e))?;
-        Ok(())
+        let db = self.db.clone();
+        let app_id = app_id.to_string();
+        batata_common::blocking::run_blocking(move || Self::delete_raw(&db, &app_id)).await
     }
 }

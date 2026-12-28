@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 /// A typed view over one RocksDB column family storing JSON values.
+#[derive(Clone)]
 pub struct JsonStore {
     db: Arc<DB>,
     cf: &'static str,
@@ -80,5 +81,41 @@ impl JsonStore {
             out.push(serde_json::from_slice(&v)?);
         }
         Ok(out)
+    }
+
+    /// Offloaded `get` for async callers (bounded blocking pool).
+    pub async fn aget<T: DeserializeOwned + Send + 'static>(
+        &self,
+        key: Vec<u8>,
+    ) -> Result<Option<T>> {
+        let store = self.clone();
+        batata_common::blocking::run_blocking(move || store.get(&key)).await
+    }
+
+    /// Offloaded `put` for async callers.
+    pub async fn aput<T: Serialize + Send + 'static>(&self, key: Vec<u8>, value: T) -> Result<()> {
+        let store = self.clone();
+        batata_common::blocking::run_blocking(move || store.put(&key, &value)).await
+    }
+
+    /// Offloaded `delete` for async callers.
+    pub async fn adelete(&self, key: Vec<u8>) -> Result<()> {
+        let store = self.clone();
+        batata_common::blocking::run_blocking(move || store.delete(&key)).await
+    }
+
+    /// Offloaded `scan_all` for async callers; full-CF iteration can be slow.
+    pub async fn ascan_all<T: DeserializeOwned + Send + 'static>(&self) -> Result<Vec<T>> {
+        let store = self.clone();
+        batata_common::blocking::run_blocking(move || store.scan_all()).await
+    }
+
+    /// Offloaded `scan_prefix` for async callers.
+    pub async fn ascan_prefix<T: DeserializeOwned + Send + 'static>(
+        &self,
+        prefix: Vec<u8>,
+    ) -> Result<Vec<T>> {
+        let store = self.clone();
+        batata_common::blocking::run_blocking(move || store.scan_prefix(&prefix)).await
     }
 }
