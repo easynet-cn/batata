@@ -231,6 +231,25 @@ pub enum RaftRequest {
     /// Publish or update a configuration (boxed to keep enum compact).
     ConfigPublish(Box<ConfigPublishPayload>),
 
+    /// Update only config metadata (description and/or tags) without changing
+    /// content or appending a history record (upstream `updateConfigInfoMetadata`).
+    ConfigMetadataUpdate {
+        /// Configuration data ID.
+        data_id: String,
+        /// Configuration group.
+        group: String,
+        /// Configuration tenant.
+        tenant: String,
+        /// New description when provided.
+        #[serde(default)]
+        desc: Option<String>,
+        /// New comma-separated tags when provided.
+        #[serde(default)]
+        config_tags: Option<String>,
+        /// Leader wall clock at propose time, in milliseconds since epoch.
+        now_ms: i64,
+    },
+
     /// Remove a configuration
     ConfigRemove {
         /// Configuration data ID.
@@ -665,6 +684,7 @@ impl RaftRequest {
     pub fn op_type(&self) -> &'static str {
         match self {
             RaftRequest::ConfigPublish { .. } => "ConfigPublish",
+            RaftRequest::ConfigMetadataUpdate { .. } => "ConfigMetadataUpdate",
             RaftRequest::ConfigRemove { .. } => "ConfigRemove",
             RaftRequest::NamespaceCreate { .. } => "NamespaceCreate",
             RaftRequest::NamespaceUpdate { .. } => "NamespaceUpdate",

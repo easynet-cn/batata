@@ -32,6 +32,7 @@ pub trait ConfigPersistence: Send + Sync {
         tags: Vec<String>,
         types: Vec<String>,
         content: &str,
+        accurate: bool,
     ) -> anyhow::Result<Page<ConfigStorageData>>;
 
     /// Create or update a config, including an optional publish operation
@@ -289,14 +290,16 @@ pub trait ConfigPersistence: Send + Sync {
     /// Find configs by their database IDs (for clone operations)
     async fn config_find_by_ids(&self, ids: &[i64]) -> anyhow::Result<Vec<ConfigStorageData>>;
 
-    /// Update only config metadata (tags and description) without changing content
+    /// Update only config metadata (tags and description) without changing content.
+    /// `None` means the field was omitted and must be left unchanged (upstream
+    /// `ConfigFormV3` null semantics); `Some("")` clears it.
     async fn config_update_metadata(
         &self,
         data_id: &str,
         group: &str,
         namespace_id: &str,
-        config_tags: &str,
-        desc: &str,
+        config_tags: Option<&str>,
+        desc: Option<&str>,
     ) -> anyhow::Result<bool>;
 
     /// Batch find config MD5 hashes for multiple (data_id, group, namespace_id) tuples.

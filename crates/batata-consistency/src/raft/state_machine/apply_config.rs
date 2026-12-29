@@ -601,6 +601,58 @@ impl RocksStateMachine {
     }
 
     // Config tags operations - tags are stored as comma-separated in the config entry
+    /// Update metadata fields in-place without appending a history record,
+    /// matching upstream `updateConfigInfoMetadata` (only non-null fields are
+    /// updated, and `gmt_modified` is refreshed).
+    pub(super) fn apply_config_metadata_update(
+        &self,
+        data_id: &str,
+        group: &str,
+        tenant: &str,
+        desc: Option<&str>,
+        config_tags: Option<&str>,
+        now_ms: i64,
+    ) -> RaftResponse {
+        let key = Self::config_key(data_id, group, tenant);
+        let mut stored: StoredConfig = match self.db.get_cf(self.cf_config(), key.as_bytes()) {
+            Ok(Some(bytes)) => match bincode::deserialize(&bytes) {
+                Ok(s) => s,
+                Err(e) => return RaftResponse::failure(format!("decode error: {}", e)),
+            },
+            _ => {
+                return RaftResponse::failure(format!(
+                    "config is not found for dataId={}, group={}",
+                    data_id, group
+                ));
+            }
+        };
+        if let Some(desc) = desc {
+            stored.desc = Some(desc.to_string());
+        }
+        if let Some(config_tags) = config_tags {
+            stored.config_tags = Some(config_tags.to_string());
+        }
+        stored.modified_time = now_ms;
+
+        let encoded = match bincode::serialize(&stored) {
+            Ok(b) => b,
+            Err(e) => return RaftResponse::failure(format!("encode error: {}", e)),
+        };
+        match self
+            .db
+            .put_cf_opt(self.cf_config(), key.as_bytes(), encoded, &self.write_opts)
+        {
+            Ok(_) => {
+                debug!("Config metadata updated: {}", key);
+                RaftResponse::success()
+            }
+            Err(e) => {
+                error!("Failed to update config metadata: {}", e);
+                RaftResponse::failure(format!("Failed to update config metadata: {}", e))
+            }
+        }
+    }
+
     pub(super) fn apply_config_tags_update(
         &self,
         data_id: &str,

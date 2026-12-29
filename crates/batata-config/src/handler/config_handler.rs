@@ -18,6 +18,21 @@ fn build_group_key(data_id: &str, group: &str, tenant: &str) -> String {
     key
 }
 
+/// Upstream `ConfigOperationService` returns a fixed message for CAS publish
+/// conflicts instead of leaking the raw persistence error.
+fn cas_publish_error_message(err: impl std::fmt::Display, gray: bool) -> String {
+    let text = err.to_string();
+    if text.contains("CAS conflict") {
+        if gray {
+            "Cas publish gray config fail, server md5 may have changed.".to_string()
+        } else {
+            "Cas publish fail, server md5 may have changed.".to_string()
+        }
+    } else {
+        text
+    }
+}
+
 use futures::StreamExt;
 use futures::future::join_all;
 use tokio::sync::Semaphore;
@@ -184,6 +199,9 @@ pub struct MatchedGrayConfig {
     pub raw_expr: String,
     /// Parsed rule priority.
     pub priority: i32,
+    /// Content type reported by upstream `GrayRuleMatchHandler` via
+    /// `CacheItem.getType()` (the formal config's type, default `text`).
+    pub config_type: String,
 }
 
 /// Java-compatible URL encoding (`URLEncoder.encode(value, UTF-8)`).
@@ -265,6 +283,14 @@ pub async fn try_find_matching_gray_config(
                 "Gray config matched: data_id={}, group={}, tenant={}, gray_name={}",
                 data_id, group, tenant, gray.gray_name
             );
+            // Upstream `GrayRuleMatchHandler` sets `response.setConfigType(cacheItem.getType())`,
+            // where `CacheItem.type` comes from the formal config dump.
+            let config_type = match persistence.config_find_one(data_id, group, tenant).await {
+                Ok(Some(formal)) if !formal.config_type.is_empty() => formal.config_type,
+                _ => crate::model::config::ConfigType::default()
+                    .as_str()
+                    .to_string(),
+            };
             return Ok(Some(MatchedGrayConfig {
                 content: gray.content.clone(),
                 md5: gray.md5.clone(),
@@ -274,6 +300,7 @@ pub async fn try_find_matching_gray_config(
                 rule_type: info.rule_type,
                 raw_expr: info.expr,
                 priority: info.priority,
+                config_type,
             }));
         }
     }
@@ -464,6 +491,7 @@ impl PayloadHandler for ConfigQueryHandler {
             response.content = decrypted;
             response.md5 = matched.md5;
             response.encrypted_data_key = matched.encrypted_data_key;
+            response.content_type = matched.config_type;
             response.last_modified = matched.modified_time;
             // Upstream maps only beta and tag rules onto response flags:
             // beta => beta=true; tag => tag=URLEncoded(raw rule expression);
@@ -830,20 +858,6 @@ impl PayloadHandler for ConfigPublishHandler {
             cas_md5 = Some(request.cas_md5.as_str());
         }
 
-        let change_message = match normalize_change_message(raw_change_message.map(str::to_string))
-        {
-            Ok(message) => message,
-            Err(message) => {
-                let mut response = ConfigPublishResponse::new();
-                response.response.request_id = request_id;
-                response.response.result_code = ResponseCode::Fail.code();
-                response.response.error_code = error::PARAMETER_VALIDATE_ERROR.code;
-                response.response.success = false;
-                response.response.message = message;
-                return Ok(response.build_payload());
-            }
-        };
-
         let src_ip = payload
             .metadata
             .as_ref()
@@ -984,7 +998,7 @@ impl PayloadHandler for ConfigPublishHandler {
                     response.response.result_code = ResponseCode::Fail.code();
                     response.response.error_code = error::SERVER_ERROR.code;
                     response.response.success = false;
-                    response.response.message = e.to_string();
+                    response.response.message = cas_publish_error_message(&e, true);
                     return Ok(response.build_payload());
                 }
             }
@@ -1059,11 +1073,28 @@ impl PayloadHandler for ConfigPublishHandler {
                     response.response.result_code = ResponseCode::Fail.code();
                     response.response.error_code = error::SERVER_ERROR.code;
                     response.response.success = false;
-                    response.response.message = e.to_string();
+                    response.response.message = cas_publish_error_message(&e, true);
                     return Ok(response.build_payload());
                 }
             }
         }
+
+        // Upstream `ConfigOperationService.publishConfig` calls
+        // `validateChangeMessage()` only on the formal publish branch; beta/tag
+        // gray publishes do not validate it.
+        let change_message = match normalize_change_message(raw_change_message.map(str::to_string))
+        {
+            Ok(message) => message,
+            Err(message) => {
+                let mut response = ConfigPublishResponse::new();
+                response.response.request_id = request_id;
+                response.response.result_code = ResponseCode::Fail.code();
+                response.response.error_code = error::PARAMETER_VALIDATE_ERROR.code;
+                response.response.success = false;
+                response.response.message = message;
+                return Ok(response.build_payload());
+            }
+        };
 
         // Normal (formal) config publish
         match persistence
@@ -1173,7 +1204,7 @@ impl PayloadHandler for ConfigPublishHandler {
                 response.response.result_code = ResponseCode::Fail.code();
                 response.response.error_code = error::SERVER_ERROR.code;
                 response.response.success = false;
-                response.response.message = e.to_string();
+                response.response.message = cas_publish_error_message(&e, false);
 
                 Ok(response.build_payload())
             }
@@ -2777,5 +2808,18 @@ mod tests {
             validate_grpc_tag_v1(&"a".repeat(17)),
             Err((500, "too long tag, over 16".to_string()))
         );
+    }
+
+    #[test]
+    fn test_cas_publish_error_message_matches_upstream() {
+        assert_eq!(
+            cas_publish_error_message("CAS conflict: expected md5=a, actual md5=b", false),
+            "Cas publish fail, server md5 may have changed."
+        );
+        assert_eq!(
+            cas_publish_error_message("CAS conflict: config does not exist", true),
+            "Cas publish gray config fail, server md5 may have changed."
+        );
+        assert_eq!(cas_publish_error_message("disk full", false), "disk full");
     }
 }

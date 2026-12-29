@@ -128,6 +128,7 @@ fn convert_config_history_detail_info(
         encrypted_data_key: v.encrypted_data_key,
         gray_name: v.gray_name,
         ext_info: v.ext_info,
+        schema: v.schema,
         change_message: v.change_message,
     }
 }
@@ -519,9 +520,11 @@ impl ConsoleDataSource for RemoteDataSource {
         tags: Vec<String>,
         types: Vec<String>,
         content: &str,
+        accurate: bool,
     ) -> anyhow::Result<Page<ConfigBasicInfo>> {
         let tags_str = tags.join(",");
         let types_str = types.join(",");
+        let search = if accurate { "accurate" } else { "blur" };
 
         let page = self
             .client
@@ -535,6 +538,7 @@ impl ConsoleDataSource for RemoteDataSource {
                 &tags_str,
                 &types_str,
                 content,
+                search,
             )
             .await?;
         Ok(convert_page(page, convert_config_basic_info))
@@ -1294,6 +1298,7 @@ mod tests {
             encrypted_data_key: "k".into(),
             gray_name: "g".into(),
             ext_info: "{}".into(),
+            schema: "v1".into(),
             change_message: Some("fix auth".into()),
         };
         let dst = convert_config_history_detail_info(src.clone());
@@ -1302,6 +1307,7 @@ mod tests {
         assert_eq!(dst.encrypted_data_key, "k");
         assert_eq!(dst.gray_name, "g");
         assert_eq!(dst.ext_info, "{}");
+        assert_eq!(dst.schema, "v1");
         assert_eq!(dst.change_message.as_deref(), Some("fix auth"));
     }
 
@@ -1434,6 +1440,7 @@ mod tests {
                 group: "G".into(),
                 reason: "dup".into(),
             }],
+            skip_data: vec![],
         };
         let dst = convert_import_result(src.clone());
         assert_eq!(dst.success_count, 5);

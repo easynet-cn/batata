@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use actix_web::{HttpRequest, Responder, get, web};
+use actix_web::{HttpRequest, HttpResponse, Responder, get, web};
 use serde::Deserialize;
 
 use batata_server_common::{
@@ -17,7 +17,7 @@ use crate::api::config_model::ConfigListenerInfo;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ListenerQuery {
+pub(super) struct ListenerQuery {
     #[serde(default)]
     data_id: Option<String>,
     #[serde(default)]
@@ -54,6 +54,15 @@ async fn get_listener_state(
             .build()
     );
 
+    listener_state_response(&data, &params).await
+}
+
+/// Shared implementation for `/v3/admin/cs/listener` and the upstream
+/// `/v3/admin/cs/config/listener` route in `ConfigControllerV3#getListeners`.
+pub(super) async fn listener_state_response(
+    data: &AppState,
+    params: &ListenerQuery,
+) -> HttpResponse {
     let data_id = params.data_id.as_deref().unwrap_or("");
     let group = params.group_name.as_deref().unwrap_or("DEFAULT_GROUP");
     let namespace = params.namespace_id.as_deref().unwrap_or("");

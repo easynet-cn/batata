@@ -75,10 +75,11 @@ fn filter_export_by_ids(
 /// Upstream detail DTOs inherit `desc`/`configTags` from `ConfigBasicInfo`;
 /// embedded gray records do not store either value yet, so both stay empty.
 fn gray_detail_from_storage(gray: batata_persistence::ConfigGrayStorageData) -> ConfigGrayInfo {
+    let id = gray.stable_id();
     ConfigGrayInfo {
         config_detail_info: ConfigDetailInfo {
             config_basic_info: ConfigBasicInfo {
-                id: 0,
+                id,
                 namespace_id: gray.tenant,
                 group_name: gray.group,
                 data_id: gray.data_id,
@@ -217,6 +218,7 @@ impl ConsoleDataSource for LocalDataSource {
         tags: Vec<String>,
         types: Vec<String>,
         content: &str,
+        accurate: bool,
     ) -> anyhow::Result<Page<ConfigBasicInfo>> {
         let result = self
             .persistence
@@ -230,6 +232,7 @@ impl ConsoleDataSource for LocalDataSource {
                 tags,
                 types,
                 content,
+                accurate,
             )
             .await?;
 

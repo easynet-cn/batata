@@ -217,6 +217,7 @@ impl ConfigPersistence for DistributedPersistService {
         tags: Vec<String>,
         types: Vec<String>,
         content: &str,
+        accurate: bool,
     ) -> anyhow::Result<Page<ConfigStorageData>> {
         let (items, total) = self.reader.search_configs(
             namespace_id,
@@ -228,6 +229,7 @@ impl ConfigPersistence for DistributedPersistService {
             content,
             page_no,
             page_size,
+            accurate,
         )?;
 
         let page_items = items
@@ -259,15 +261,18 @@ impl ConfigPersistence for DistributedPersistService {
         // Compute MD5 once here — passed through Raft to state machine and history
         let md5_val = Self::compute_md5(content);
 
-        // Build ext_info JSON consistent with SQL and embedded modes
-        let mut ext_info = serde_json::json!({
-            "config_tags": config_tags,
-            "desc": desc,
-            "use": r#use,
-            "effect": effect,
-            "type": r#type,
-            "schema": schema,
-        });
+        // Build ext_info JSON consistent with SQL and embedded modes.
+        let mut ext_info: serde_json::Value =
+            serde_json::from_str(&crate::model::build_formal_ext_info(
+                r#type,
+                config_tags,
+                effect,
+                src_user,
+                desc,
+                r#use,
+                schema,
+            ))
+            .unwrap_or_default();
         if let Some(message) = change_message {
             ext_info["change_message"] = serde_json::Value::String(message.to_string());
         }
@@ -334,15 +339,15 @@ impl ConfigPersistence for DistributedPersistService {
 
         // Build history info from existing config (if present)
         let history = existing.as_ref().map(|ex| {
-            let ext_info = serde_json::json!({
-                "config_tags": ex["config_tags"].as_str().unwrap_or(""),
-                "desc": ex["desc"].as_str().unwrap_or(""),
-                "use": ex["use"].as_str().unwrap_or(""),
-                "effect": ex["effect"].as_str().unwrap_or(""),
-                "type": ex["config_type"].as_str().unwrap_or(""),
-                "schema": ex["schema"].as_str().unwrap_or(""),
-            })
-            .to_string();
+            let ext_info = crate::model::build_formal_ext_info(
+                ex["config_type"].as_str().unwrap_or(""),
+                ex["config_tags"].as_str().unwrap_or(""),
+                ex["effect"].as_str().unwrap_or(""),
+                ex["src_user"].as_str().unwrap_or(""),
+                ex["desc"].as_str().unwrap_or(""),
+                ex["use"].as_str().unwrap_or(""),
+                ex["schema"].as_str().unwrap_or(""),
+            );
 
             Box::new(batata_consistency::raft::request::ConfigDeleteHistoryInfo {
                 content: ex["content"].as_str().unwrap_or("").to_string(),
@@ -639,37 +644,27 @@ impl ConfigPersistence for DistributedPersistService {
         data_id: &str,
         group: &str,
         namespace_id: &str,
-        config_tags: &str,
-        desc: &str,
+        config_tags: Option<&str>,
+        desc: Option<&str>,
     ) -> anyhow::Result<bool> {
-        // Get existing config
-        let existing = self.reader.get_config(data_id, group, namespace_id)?;
-        if let Some(json) = existing {
-            let mut config = EmbeddedPersistService::json_to_config(&json);
-            config.config_tags = config_tags.to_string();
-            config.desc = desc.to_string();
-            // Re-save with updated metadata
-            self.config_create_or_update(
+        let Some(_) = self.reader.get_config(data_id, group, namespace_id)? else {
+            return Err(anyhow::anyhow!(
+                "config is not found for dataId={}, group={}",
                 data_id,
-                group,
-                namespace_id,
-                &config.content,
-                &config.app_name,
-                &config.src_user,
-                &config.src_ip,
-                config_tags,
-                desc,
-                &config.r#use,
-                &config.effect,
-                &config.config_type,
-                &config.schema,
-                &config.encrypted_data_key,
-                None,
-            )
-            .await
-        } else {
-            Ok(false)
-        }
+                group
+            ));
+        };
+        let request = RaftRequest::ConfigMetadataUpdate {
+            data_id: data_id.to_string(),
+            group: group.to_string(),
+            tenant: namespace_id.to_string(),
+            desc: desc.map(str::to_string),
+            config_tags: config_tags.map(str::to_string),
+            now_ms: batata_common::datetime::Utc::now().timestamp_millis(),
+        };
+        self.raft_write(request).await?;
+        self.invalidate_config_cache(data_id, group, namespace_id);
+        Ok(true)
     }
 }
 

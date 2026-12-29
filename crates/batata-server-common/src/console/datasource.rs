@@ -77,6 +77,7 @@ pub trait ConsoleDataSource: Send + Sync {
         tags: Vec<String>,
         types: Vec<String>,
         content: &str,
+        accurate: bool,
     ) -> anyhow::Result<Page<ConfigBasicInfo>>;
 
     /// Create or update a config

@@ -83,13 +83,17 @@ pub struct ConfigHistoryBasicInfo {
     #[serde(flatten)]
     /// The `config_basic_info` field.
     pub config_basic_info: ConfigBasicInfo,
-    /// The `src_ip` field.
+    /// The `src_ip` field (null when unset upstream).
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub src_ip: String,
-    /// The `src_user` field.
+    /// The `src_user` field (null when unset upstream).
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub src_user: String,
-    /// The `op_type` field.
+    /// The `op_type` field (null when unset upstream).
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub op_type: String,
-    /// The `publish_type` field.
+    /// The `publish_type` field (null when unset upstream).
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub publish_type: String,
 }
 
@@ -101,15 +105,25 @@ pub struct ConfigHistoryDetailInfo {
     /// The `config_history_basic_info` field.
     pub config_history_basic_info: ConfigHistoryBasicInfo,
     /// The `content` field.
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub content: String,
     /// The `encrypted_data_key` field.
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub encrypted_data_key: String,
     /// The `gray_name` field.
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub gray_name: String,
     /// The `ext_info` field.
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub ext_info: String,
+    /// Schema text from `ext_info["c_schema"]` (Nacos 3.3.1).
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
+    pub schema: String,
     /// Optional publish operation message (Nacos 3.3.1).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub change_message: Option<String>,
 }
 
@@ -275,7 +289,11 @@ mod tests {
 
 #[cfg(test)]
 mod upstream_null_field_contract_tests {
-    use super::{ConfigBasicInfo, ConfigDetailInfo};
+    use super::{
+        ConfigBasicInfo, ConfigDetailInfo, ConfigHistoryBasicInfo, ConfigHistoryDetailInfo,
+    };
+    use crate::model::common::ApiResponse;
+    use batata_client::Page;
 
     #[test]
     fn detail_info_accepts_upstream_null_fields() {
@@ -289,5 +307,33 @@ mod upstream_null_field_contract_tests {
         let basic: ConfigBasicInfo = serde_json::from_str(upstream).unwrap();
         assert_eq!(basic.desc, "");
         assert_eq!(basic.app_name, "");
+    }
+
+    #[test]
+    fn history_detail_accepts_upstream_null_fields() {
+        let upstream = r#"{"id":"12","namespaceId":"public","groupName":"DEFAULT_GROUP","dataId":"app.yaml","md5":"abc","type":null,"appName":"","createTime":0,"modifyTime":1,"desc":null,"configTags":null,"srcIp":null,"srcUser":null,"opType":null,"publishType":null,"content":null,"encryptedDataKey":null,"grayName":null,"extInfo":null,"schema":null,"changeMessage":null}"#;
+        let decoded: ConfigHistoryDetailInfo = serde_json::from_str(upstream)
+            .expect("upstream history JSON with nulls must deserialize");
+        assert_eq!(decoded.config_history_basic_info.src_ip, "");
+        assert_eq!(decoded.config_history_basic_info.src_user, "");
+        assert_eq!(decoded.config_history_basic_info.op_type, "");
+        assert_eq!(decoded.config_history_basic_info.publish_type, "");
+        assert_eq!(decoded.ext_info, "");
+        assert_eq!(decoded.schema, "");
+        assert!(decoded.change_message.is_none());
+    }
+
+    #[test]
+    fn history_list_page_accepts_upstream_nulls() {
+        let upstream = r#"{"code":0,"message":"success","data":{"totalCount":1,"pageNumber":1,"pagesAvailable":1,"pageItems":[{"id":"117870759423961865","namespaceId":"public","groupName":"DEFAULT_GROUP","dataId":"diag-hist.yaml","md5":"3872c9ae3f427af0be0ead09d07ae2cf","type":null,"appName":"","createTime":1798565054685,"modifyTime":1798565054685,"desc":null,"configTags":null,"srcIp":"127.0.0.1","srcUser":"nacos","opType":"I","publishType":"formal"}]}}"#;
+        let decoded: ApiResponse<Page<ConfigHistoryBasicInfo>> =
+            serde_json::from_str(upstream).expect("upstream history list must deserialize");
+        assert_eq!(decoded.data.page_items.len(), 1);
+        assert_eq!(
+            decoded.data.page_items[0].config_basic_info.id,
+            117870759423961865
+        );
+        assert_eq!(decoded.data.page_items[0].src_user, "nacos");
+        assert_eq!(decoded.data.page_items[0].config_basic_info.r#type, "");
     }
 }

@@ -45,21 +45,28 @@ pub struct NacosExportItem {
     pub content: String,
 }
 
-/// Import operation result summary
+/// Import / clone operation result summary.
+///
+/// Upstream `batchInsertOrUpdate` returns a map with `succCount`, `skipCount`,
+/// and optional `failData` / `skipData` lists of `{dataId, group}` entries.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportResult {
     /// The number of successfully imported configs.
-    pub success_count: u32,
+    #[serde(default, alias = "successCount")]
+    pub succ_count: u32,
     /// The number of skipped configs.
+    #[serde(default)]
     pub skip_count: u32,
-    /// The number of failed configs.
-    pub fail_count: u32,
-    /// Details of the failed items.
+    /// Details of the failed items (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fail_data: Vec<ImportFailItem>,
+    /// Details of the skipped items (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skip_data: Vec<ImportFailItem>,
 }
 
-/// Details of a failed import item
+/// Details of a failed or skipped import item
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportFailItem {
@@ -67,7 +74,8 @@ pub struct ImportFailItem {
     pub data_id: String,
     /// The group of the failed config.
     pub group: String,
-    /// The failure reason.
+    /// Internal diagnostic reason; omitted on the upstream-compatible wire.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
 }
 
@@ -147,6 +155,9 @@ pub struct ImportRequest {
     pub namespace_id: String,
     /// The conflict resolution policy: `ABORT`, `SKIP` or `OVERWRITE`.
     pub policy: Option<String>,
+    /// Optional operator name; blank values fall back to the authenticated user.
+    #[serde(default)]
+    pub src_user: Option<String>,
 }
 
 impl ImportRequest {
@@ -249,6 +260,7 @@ mod tests {
         let req = ImportRequest {
             namespace_id: "public".to_string(),
             policy: Some("SKIP".to_string()),
+            src_user: None,
         };
         assert_eq!(req.get_policy(), SameConfigPolicy::Skip);
 

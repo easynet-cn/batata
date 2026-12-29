@@ -281,6 +281,7 @@ impl RocksDbReader {
         content_pattern: &str,
         page_no: u64,
         page_size: u64,
+        accurate: bool,
     ) -> anyhow::Result<(Vec<serde_json::Value>, u64)> {
         let cf = self.cf_handle(CF_CONFIG)?;
         let (offset, page_size) = clamp_page(page_no, page_size);
@@ -317,10 +318,22 @@ impl RocksDbReader {
             };
 
             // Apply filters inline (typed fields — no Value indexing)
-            if !data_id_pattern.is_empty() && !glob_match(data_id_pattern, &stored.data_id) {
+            if !data_id_pattern.is_empty()
+                && (if accurate {
+                    data_id_pattern != stored.data_id
+                } else {
+                    !glob_match(data_id_pattern, &stored.data_id)
+                })
+            {
                 continue;
             }
-            if !group_pattern.is_empty() && !glob_match(group_pattern, &stored.group) {
+            if !group_pattern.is_empty()
+                && (if accurate {
+                    group_pattern != stored.group
+                } else {
+                    !glob_match(group_pattern, &stored.group)
+                })
+            {
                 continue;
             }
             if !app_name.is_empty() {
@@ -335,13 +348,20 @@ impl RocksDbReader {
                     continue;
                 }
             }
-            if !types.is_empty() {
+            // Upstream `findConfigInfo4Page` (accurate) ignores `types`.
+            if !accurate && !types.is_empty() {
                 let config_type = stored.config_type.as_deref().unwrap_or("");
                 if !types.iter().any(|t| t == config_type) {
                     continue;
                 }
             }
-            if !content_pattern.is_empty() && !stored.content.contains(content_pattern) {
+            if !content_pattern.is_empty()
+                && (if accurate {
+                    content_pattern != stored.content
+                } else {
+                    !stored.content.contains(content_pattern)
+                })
+            {
                 continue;
             }
 
@@ -1465,7 +1485,7 @@ mod tests {
         let reader = RocksDbReader::new(db);
 
         let (page, total) = reader
-            .search_configs("public", "", "", "", &[], &[], "", 1, u64::MAX)
+            .search_configs("public", "", "", "", &[], &[], "", 1, u64::MAX, false)
             .unwrap();
         assert_eq!(total, SEED);
         assert_eq!(page.len() as u64, MAX_PAGE_SIZE);
@@ -1480,7 +1500,18 @@ mod tests {
         let reader = RocksDbReader::new(db);
 
         let (page, total) = reader
-            .search_configs("public", "", "", "", &[], &[], "", u64::MAX, u64::MAX)
+            .search_configs(
+                "public",
+                "",
+                "",
+                "",
+                &[],
+                &[],
+                "",
+                u64::MAX,
+                u64::MAX,
+                false,
+            )
             .unwrap();
         assert_eq!(total, 3);
         assert!(page.is_empty(), "the saturated offset is past the last row");

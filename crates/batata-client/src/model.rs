@@ -364,7 +364,13 @@ pub struct ConfigHistoryDetailInfo {
     )]
     /// Extended info.
     pub ext_info: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
+    /// Schema text from `ext_info["c_schema"]` (Nacos 3.3.1).
+    pub schema: String,
+    #[serde(default)]
     /// Optional publish operation message (Nacos 3.3.1).
     pub change_message: Option<String>,
     #[serde(
@@ -765,9 +771,13 @@ pub struct CloneResult {
     pub failed: usize,
 }
 
-/// Import operation result summary
+/// Import / clone operation result summary.
+///
+/// Upstream Nacos returns `succCount`, `skipCount`, `failData` and `skipData`;
+/// public field names stay backwards-compatible for SDK consumers while
+/// deserialization accepts both the upstream and legacy Batata wire shapes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "ImportResultWire")]
 pub struct ImportResult {
     /// Number of successfully imported items.
     pub success_count: u32,
@@ -777,6 +787,35 @@ pub struct ImportResult {
     pub fail_count: u32,
     /// Details of failed items.
     pub fail_data: Vec<ImportFailItem>,
+    /// Details of skipped items.
+    pub skip_data: Vec<ImportFailItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportResultWire {
+    #[serde(default, alias = "succCount")]
+    success_count: u32,
+    #[serde(default)]
+    skip_count: u32,
+    #[serde(default)]
+    fail_count: Option<u32>,
+    #[serde(default)]
+    fail_data: Vec<ImportFailItem>,
+    #[serde(default)]
+    skip_data: Vec<ImportFailItem>,
+}
+
+impl From<ImportResultWire> for ImportResult {
+    fn from(wire: ImportResultWire) -> Self {
+        Self {
+            success_count: wire.success_count,
+            skip_count: wire.skip_count,
+            fail_count: wire.fail_count.unwrap_or(wire.fail_data.len() as u32),
+            fail_data: wire.fail_data,
+            skip_data: wire.skip_data,
+        }
+    }
 }
 
 /// Details of a failed import item
@@ -788,7 +827,8 @@ pub struct ImportFailItem {
     #[serde(alias = "groupName")]
     /// Group name.
     pub group: String,
-    /// Failure reason.
+    /// Failure reason (omitted on upstream `failData` / `skipData` entries).
+    #[serde(default)]
     pub reason: String,
 }
 
@@ -873,6 +913,27 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy.id, 9);
+    }
+
+    #[test]
+    fn import_result_accepts_upstream_wire_shape() {
+        let upstream = serde_json::json!({
+            "succCount": 2,
+            "skipCount": 1,
+            "failData": [{"dataId": "a.yml", "group": "G"}],
+            "skipData": [{"dataId": "b.yml", "group": "G"}]
+        });
+        let decoded: ImportResult = serde_json::from_value(upstream).unwrap();
+        assert_eq!(decoded.success_count, 2);
+        assert_eq!(decoded.skip_count, 1);
+        assert_eq!(decoded.fail_count, 1);
+        assert_eq!(decoded.fail_data[0].data_id, "a.yml");
+        assert_eq!(decoded.skip_data[0].data_id, "b.yml");
+
+        let legacy = serde_json::json!({"successCount": 3, "failCount": 0});
+        let decoded: ImportResult = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.success_count, 3);
+        assert_eq!(decoded.fail_count, 0);
     }
 }
 

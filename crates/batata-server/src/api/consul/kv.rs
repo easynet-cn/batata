@@ -12,11 +12,20 @@ use actix_web::{HttpRequest, HttpResponse, web};
 use super::acl::{AclService, ResourceType};
 use super::model::ConsulError;
 use crate::{
-    config::export_model::{
-        ConsulExportRequest, ConsulImportRequest, ConsulKVExportItem, ImportResult,
-    },
+    config::export_model::{ConsulExportRequest, ConsulImportRequest, ConsulKVExportItem},
     model::common::AppState,
 };
+use serde::{Deserialize, Serialize};
+
+/// Consul-specific import summary (keeps the existing Consul wire shape).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConsulImportResult {
+    success_count: u32,
+    skip_count: u32,
+    fail_count: u32,
+    fail_data: Vec<crate::config::export_model::ImportFailItem>,
+}
 use batata_config::service::import as config_import;
 
 /// Maximum number of configs allowed in a single Consul KV export.
@@ -121,7 +130,7 @@ pub async fn import_kv(
     let items = body.into_inner();
 
     if items.is_empty() {
-        return HttpResponse::Ok().json(ImportResult::default());
+        return HttpResponse::Ok().json(ConsulImportResult::default());
     }
 
     // Serialize items back to JSON for parsing
@@ -166,10 +175,10 @@ async fn import_with_persistence(
     target_namespace_id: &str,
     src_user: &str,
     src_ip: &str,
-) -> anyhow::Result<ImportResult> {
+) -> anyhow::Result<ConsulImportResult> {
     use crate::config::export_model::ImportFailItem;
 
-    let mut result = ImportResult::default();
+    let mut result = ConsulImportResult::default();
 
     for item in items {
         let namespace_id = if item.namespace_id.is_empty() {

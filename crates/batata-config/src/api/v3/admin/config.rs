@@ -53,13 +53,37 @@ struct ListConfigParam {
     #[serde(default = "default_page_size_i64")]
     pub page_size: i64,
     #[serde(default = "default_search")]
-    pub _search: String,
+    pub search: String,
     #[serde(default)]
     pub config_detail: String,
 }
 
 fn default_search() -> String {
     "blur".to_string()
+}
+
+/// Resolve the effective `desc` for a publish request.
+///
+/// Upstream `updateConfigInfoAtomic` only updates `c_desc` when `desc != null`,
+/// so an omitted `desc` must keep the existing description, while an explicit
+/// empty string clears it.
+async fn resolve_publish_desc(
+    persistence: &dyn batata_persistence::traits::PersistenceService,
+    data_id: &str,
+    group: &str,
+    namespace_id: &str,
+    supplied: Option<&str>,
+) -> String {
+    match supplied {
+        Some(desc) => desc.to_string(),
+        None => persistence
+            .config_find_one(data_id, group, namespace_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|config| config.desc)
+            .unwrap_or_default(),
+    }
 }
 
 /// `PageForm` defaults from upstream (`pageNo = 1`, `pageSize = 100`).
@@ -164,10 +188,21 @@ async fn list_configs(
         namespace_id = DEFAULT_NAMESPACE_ID.to_string();
     }
 
-    // Strip wildcard '*' characters used by blur search mode
-    // (nacos maintainer-client wraps patterns with * for blur search, e.g. "*pattern*")
-    let data_id = params.config_form.data_id.replace('*', "");
-    let group_name = params.config_form.group_name.replace('*', "");
+    // Upstream `ConfigControllerV3#list` selects exact equality when
+    // `search=accurate`, otherwise LIKE/blur search. Only blur mode strips '*'
+    // (nacos maintainer-client wraps patterns with * for blur search).
+    let accurate = params.search == "accurate";
+    let (data_id, group_name) = if accurate {
+        (
+            params.config_form.data_id.clone(),
+            params.config_form.group_name.clone(),
+        )
+    } else {
+        (
+            params.config_form.data_id.replace('*', ""),
+            params.config_form.group_name.replace('*', ""),
+        )
+    };
 
     let tags: Vec<String> = if !params.config_form.config_tags.is_empty() {
         params
@@ -207,6 +242,7 @@ async fn list_configs(
             tags,
             types,
             &params.config_detail,
+            accurate,
         )
         .await
     {
@@ -291,18 +327,12 @@ async fn create_config(
         .unwrap_or_default()
         .to_string();
 
-    let src_user = match req.extensions().get::<IdentityContext>() {
-        Some(ctx) => config_form
-            .src_user
-            .take()
-            .unwrap_or_else(|| ctx.username.clone()),
-        None => config_form.src_user.take().unwrap_or_default(),
-    };
+    let src_user = resolve_src_user(&req, config_form.src_user.take());
     let src_ip = request_src_ip(&req);
 
     if let Err(resp) = validate_config_advance_info(
         &config_form.config_tags,
-        &config_form.desc,
+        config_form.desc.as_deref().unwrap_or(""),
         config_form.r#use.as_deref().unwrap_or(""),
         config_form.effect.as_deref().unwrap_or(""),
         &config_form.r#type,
@@ -462,6 +492,15 @@ async fn create_config(
         Err(message) => return admin_param_validate(message),
     };
 
+    let desc = resolve_publish_desc(
+        persistence,
+        &config_form.data_id,
+        &config_form.group_name,
+        &config_form.namespace_id,
+        config_form.desc.as_deref(),
+    )
+    .await;
+
     let result = persistence
         .config_create_or_update_with_change_message(
             &config_form.data_id,
@@ -472,7 +511,7 @@ async fn create_config(
             &src_user,
             &src_ip,
             &config_form.config_tags,
-            &config_form.desc,
+            &desc,
             config_form.r#use.as_deref().unwrap_or(""),
             config_form.effect.as_deref().unwrap_or(""),
             &config_form.r#type,
@@ -563,18 +602,21 @@ async fn update_config(
         .unwrap_or_default()
         .to_string();
 
-    let src_user = match req.extensions().get::<IdentityContext>() {
-        Some(ctx) => config_form
-            .src_user
-            .take()
-            .unwrap_or_else(|| ctx.username.clone()),
-        None => config_form.src_user.take().unwrap_or_default(),
-    };
+    let src_user = resolve_src_user(&req, config_form.src_user.take());
     let src_ip = req
         .connection_info()
         .realip_remote_addr()
         .unwrap_or_default()
         .to_owned();
+
+    let desc = resolve_publish_desc(
+        data.persistence(),
+        &config_form.data_id,
+        &config_form.group_name,
+        &config_form.namespace_id,
+        config_form.desc.as_deref(),
+    )
+    .await;
 
     let result = data
         .persistence()
@@ -587,7 +629,7 @@ async fn update_config(
             &src_user,
             &src_ip,
             &config_form.config_tags,
-            &config_form.desc,
+            &desc,
             &config_form.r#use.unwrap_or_default(),
             &config_form.effect.unwrap_or_default(),
             &config_form.r#type,
@@ -598,14 +640,16 @@ async fn update_config(
         )
         .await;
 
-    if result.is_ok() {
-        notifier.notify_publish(
-            &config_form.namespace_id,
-            &config_form.group_name,
-            &config_form.data_id,
-            &config_form.config_tags,
-        );
+    if let Err(e) = result {
+        return admin_server_error(e.to_string());
     }
+
+    notifier.notify_publish(
+        &config_form.namespace_id,
+        &config_form.group_name,
+        &config_form.data_id,
+        &config_form.config_tags,
+    );
 
     model::common::Result::<bool>::http_success(true)
 }
@@ -753,11 +797,7 @@ async fn import_config(
 
     let policy = params.get_policy();
 
-    let src_user = req
-        .extensions()
-        .get::<IdentityContext>()
-        .map(|ctx| ctx.username.clone())
-        .unwrap_or_default();
+    let src_user = resolve_src_user(&req, params.src_user.clone());
     let src_ip = req
         .connection_info()
         .realip_remote_addr()
@@ -954,23 +994,45 @@ async fn export_config(
     }
 
     let persistence = data.persistence();
-    let storage_configs = match persistence
-        .config_find_for_export(
-            &namespace_id,
-            params.group.as_deref(),
-            data_ids,
-            params.app_name.as_deref(),
-        )
-        .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            return model::common::Result::<String>::http_response(
-                500,
-                error::SERVER_ERROR.code,
-                e.to_string(),
-                String::new(),
-            );
+    // Upstream `findAllConfigInfo4Export`: when `ids` is supplied, it takes
+    // precedence over dataId/group/appName filters and only restricts by
+    // namespaceId.
+    let export_ids: Vec<i64> =
+        parse_batch_delete_ids(&query_param_values(req.query_string(), "ids"));
+    let storage_configs = if !export_ids.is_empty() {
+        match persistence.config_find_by_ids(&export_ids).await {
+            Ok(configs) => configs
+                .into_iter()
+                .filter(|config| config.tenant == namespace_id)
+                .collect(),
+            Err(e) => {
+                return model::common::Result::<String>::http_response(
+                    500,
+                    error::SERVER_ERROR.code,
+                    e.to_string(),
+                    String::new(),
+                );
+            }
+        }
+    } else {
+        match persistence
+            .config_find_for_export(
+                &namespace_id,
+                params.group.as_deref(),
+                data_ids,
+                params.app_name.as_deref(),
+            )
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return model::common::Result::<String>::http_response(
+                    500,
+                    error::SERVER_ERROR.code,
+                    e.to_string(),
+                    String::new(),
+                );
+            }
         }
     };
 
@@ -994,7 +1056,7 @@ async fn export_config(
         }
     };
 
-    let filename = format!("batata_config_export_{}.zip", Utc::now().format_compact());
+    let filename = format!("nacos_config_export_{}.zip", Utc::now().format_compact());
 
     // Execute ConfigChangePluginV2 After hook for Export
     if let Some(plugin_mgr) = data.try_plugin_manager() {
@@ -1015,7 +1077,7 @@ async fn export_config(
         .content_type("application/zip")
         .insert_header((
             "Content-Disposition",
-            format!("attachment; filename=\"{}\"", filename),
+            format!("attachment;filename={}", filename),
         ))
         .body(zip_data)
 }
@@ -1033,7 +1095,7 @@ async fn import_with_persistence(
 
     let mut result = ImportResult::default();
 
-    for item in items {
+    for (index, item) in items.iter().enumerate() {
         let namespace_id = if item.namespace_id.is_empty() {
             target_namespace_id.to_string()
         } else {
@@ -1049,16 +1111,30 @@ async fn import_with_persistence(
         if exists {
             match policy {
                 SameConfigPolicy::Abort => {
-                    result.fail_count += 1;
                     result.fail_data.push(ImportFailItem {
                         data_id: item.data_id.clone(),
                         group: item.group.clone(),
-                        reason: "Configuration already exists".to_string(),
+                        reason: String::new(),
                     });
+                    // Upstream ABORT records every subsequent item in skipData
+                    // and increments skipCount.
+                    for skipped in &items[(index + 1)..] {
+                        result.skip_data.push(ImportFailItem {
+                            data_id: skipped.data_id.clone(),
+                            group: skipped.group.clone(),
+                            reason: String::new(),
+                        });
+                        result.skip_count += 1;
+                    }
                     return Ok(result);
                 }
                 SameConfigPolicy::Skip => {
                     result.skip_count += 1;
+                    result.skip_data.push(ImportFailItem {
+                        data_id: item.data_id.clone(),
+                        group: item.group.clone(),
+                        reason: String::new(),
+                    });
                     continue;
                 }
                 SameConfigPolicy::Overwrite => {
@@ -1089,14 +1165,14 @@ async fn import_with_persistence(
             .await
         {
             Ok(_) => {
-                result.success_count += 1;
+                result.succ_count += 1;
             }
             Err(e) => {
-                result.fail_count += 1;
+                tracing::warn!(error = %e, data_id = %item.data_id, "Failed to import config");
                 result.fail_data.push(ImportFailItem {
                     data_id: item.data_id.clone(),
                     group: item.group.clone(),
-                    reason: e.to_string(),
+                    reason: String::new(),
                 });
             }
         }
@@ -1115,6 +1191,16 @@ fn java_len(value: &str) -> usize {
 
 fn is_blank(value: &str) -> bool {
     value.trim().is_empty()
+}
+
+/// Java `String.split(",")` semantics (limit 0): trailing empty segments are
+/// discarded, so `"a,b,"` has two elements rather than three.
+fn java_split_comma(value: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = value.split(',').collect();
+    while parts.last().is_some_and(|part| part.is_empty()) {
+        parts.pop();
+    }
+    parts
 }
 
 fn normalize_namespace(raw: &str) -> String {
@@ -1310,7 +1396,7 @@ fn validate_config_advance_info(
     schema: &str,
 ) -> std::result::Result<(), HttpResponse> {
     if !config_tags.is_empty() {
-        let tags: Vec<&str> = config_tags.split(',').collect();
+        let tags = java_split_comma(config_tags);
         if tags.len() > 5 {
             return Err(admin_param_validate("too much config_tags, over 5"));
         }
@@ -1403,6 +1489,16 @@ fn request_src_user_from_identity(req: &HttpRequest) -> String {
         .get::<IdentityContext>()
         .map(|ctx| ctx.username.clone())
         .unwrap_or_default()
+}
+
+/// Resolve `srcUser` with upstream `StringUtils.isBlank` semantics: a blank
+/// explicit value falls back to the authenticated identity (Nacos
+/// `ConfigControllerV3#publishConfig` / `#publishGray`).
+fn resolve_src_user(req: &HttpRequest, supplied: Option<String>) -> String {
+    match supplied {
+        Some(value) if !is_blank(&value) => value,
+        _ => request_src_user_from_identity(req),
+    }
 }
 
 fn request_src_ip(req: &HttpRequest) -> String {
@@ -1533,7 +1629,7 @@ fn to_config_gray_info(gray: &ConfigGrayStorageData) -> ConfigGrayInfo {
     ConfigGrayInfo {
         config_detail_info: ConfigDetailInfo {
             config_basic_info: ConfigBasicInfo {
-                id: 0,
+                id: gray.stable_id(),
                 namespace_id: gray.tenant.clone(),
                 group_name: gray.group.clone(),
                 data_id: gray.data_id.clone(),
@@ -1861,11 +1957,7 @@ async fn publish_beta_config(
         form.group_name.clone()
     };
 
-    let src_user = if form.src_user.is_empty() {
-        request_src_user_from_identity(&req)
-    } else {
-        form.src_user.clone()
-    };
+    let src_user = resolve_src_user(&req, Some(form.src_user.clone()));
     let src_ip = request_src_ip(&req);
 
     let max_gray_count = data.configuration.config_gray_max_version_count();
@@ -2145,11 +2237,7 @@ async fn publish_gray_config(
         Err(resp) => return resp,
     }
 
-    let src_user = if form.src_user.is_empty() {
-        request_src_user_from_identity(&req)
-    } else {
-        form.src_user.clone()
-    };
+    let src_user = resolve_src_user(&req, Some(form.src_user.clone()));
     let src_ip = request_src_ip(&req);
     let enc_svc = crate::service::encryption::get_encryption_provider(&data);
     let (enc_content, enc_key) = if form.encrypted_data_key.trim().is_empty() {
@@ -2209,11 +2297,7 @@ async fn publish_gray_config_extension(
     } else {
         form.group_name.clone()
     };
-    let src_user = if form.src_user.is_empty() {
-        request_src_user_from_identity(&req)
-    } else {
-        form.src_user.clone()
-    };
+    let src_user = resolve_src_user(&req, Some(form.src_user.clone()));
     let src_ip = request_src_ip(&req);
 
     let (gray_name, gray_type, rule_exp, priority) = if !form.beta_ips.is_empty() {
@@ -2384,10 +2468,37 @@ async fn stop_gray_config(
     model::common::Result::<bool>::http_success(true)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BatchDeleteParam {
-    pub ids: String,
+/// Collect all occurrences of a query parameter (upstream Spring `List<Long>`
+/// accepts both `ids=1,2` and repeated `ids=1&ids=2`).
+fn query_param_values(query: &str, key: &str) -> Vec<String> {
+    url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(name, _)| name == key)
+        .map(|(_, value)| value.into_owned())
+        .collect()
+}
+
+/// First occurrence of a query parameter.
+fn query_param_single(query: &str, key: &str) -> Option<String> {
+    query_param_values(query, key).into_iter().next()
+}
+
+fn parse_batch_delete_ids(values: &[String]) -> Vec<i64> {
+    // Upstream uses repeated `ids` or comma-separated `ids`; the Batata Rust
+    // maintainer client historically sent a JSON array `ids=[1,2]`. Accept all
+    // three forms so SDK clients keep working on the upstream-aligned route.
+    if values.len() == 1 {
+        let raw = values[0].trim();
+        if raw.starts_with('[') && raw.ends_with(']') {
+            if let Ok(parsed) = serde_json::from_str::<Vec<i64>>(raw) {
+                return parsed;
+            }
+        }
+    }
+    values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .filter_map(|s| s.trim().trim_matches(['[', ']']).parse::<i64>().ok())
+        .collect()
 }
 
 /// DELETE /v3/admin/cs/config/batch
@@ -2395,7 +2506,7 @@ struct BatchDeleteParam {
 async fn batch_delete_config(
     req: HttpRequest,
     data: web::Data<AppState>,
-    params: web::Query<BatchDeleteParam>,
+    notifier: web::Data<Arc<ConfigChangeNotifier>>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "")
@@ -2405,11 +2516,7 @@ async fn batch_delete_config(
             .build()
     );
 
-    let ids: Vec<i64> = params
-        .ids
-        .split(',')
-        .filter_map(|s| s.trim().parse::<i64>().ok())
-        .collect();
+    let ids = parse_batch_delete_ids(&query_param_values(req.query_string(), "ids"));
 
     if ids.is_empty() {
         return model::common::Result::<String>::http_response(
@@ -2420,6 +2527,11 @@ async fn batch_delete_config(
         );
     }
 
+    let namespace_id = normalize_namespace(
+        query_param_single(req.query_string(), "namespaceId")
+            .as_deref()
+            .unwrap_or(""),
+    );
     let client_ip = req
         .connection_info()
         .realip_remote_addr()
@@ -2431,22 +2543,52 @@ async fn batch_delete_config(
         .map(|ctx| ctx.username.clone())
         .unwrap_or_default();
 
-    match data
-        .persistence()
-        .config_batch_delete(&ids, &client_ip, &src_user)
-        .await
-    {
-        Ok(_) => model::common::Result::<bool>::http_success(true),
-        Err(e) => {
-            tracing::error!(error = %e, "Failed to batch delete configs");
-            model::common::Result::<String>::http_response(
-                500,
-                error::SERVER_ERROR.code,
-                e.to_string(),
-                String::new(),
-            )
+    let persistence = data.persistence();
+    // Upstream `ConfigControllerV3#deleteConfigs`: for each id, look up the
+    // config, skip when absent or when its tenant differs from the requested
+    // namespace, then delete through `configOperationService.deleteConfig`.
+    for id in ids {
+        match persistence.config_find_by_ids(&[id]).await {
+            Ok(configs) => {
+                for config in configs {
+                    if config.tenant != namespace_id {
+                        continue;
+                    }
+                    if let Err(e) = persistence
+                        .config_delete(
+                            &config.data_id,
+                            &config.group,
+                            &config.tenant,
+                            "",
+                            &client_ip,
+                            &src_user,
+                        )
+                        .await
+                    {
+                        tracing::error!(error = %e, id, "Failed to batch delete config");
+                        return model::common::Result::<String>::http_response(
+                            500,
+                            error::SERVER_ERROR.code,
+                            e.to_string(),
+                            String::new(),
+                        );
+                    }
+                    notifier.notify_change(&config.tenant, &config.group, &config.data_id);
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, id, "Failed to find config for batch delete");
+                return model::common::Result::<String>::http_response(
+                    500,
+                    error::SERVER_ERROR.code,
+                    e.to_string(),
+                    String::new(),
+                );
+            }
         }
     }
+
+    model::common::Result::<bool>::http_success(true)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2455,8 +2597,10 @@ struct MetadataForm {
     pub data_id: String,
     pub group_name: String,
     pub namespace_id: String,
-    pub config_tags: String,
-    pub desc: String,
+    /// Upstream `ConfigForm` fields are nullable: omitted means no update,
+    /// `""` explicitly clears the field.
+    pub config_tags: Option<String>,
+    pub desc: Option<String>,
 }
 
 /// PUT /v3/admin/cs/config/metadata
@@ -2491,14 +2635,37 @@ async fn update_metadata(
 
     let namespace_id = normalize_namespace(&form.namespace_id);
 
+    // Upstream `updateConfigInfoMetadata` throws NacosException(NOT_FOUND)
+    // when the target config is missing, which the global handler turns into
+    // HTTP 404 with code 500 (SERVER_ERROR) and the not-found detail.
+    match data
+        .persistence()
+        .config_find_one(&form.data_id, &form.group_name, &namespace_id)
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return model::common::Result::<String>::http_response(
+                404,
+                error::SERVER_ERROR.code,
+                error::SERVER_ERROR.message.to_string(),
+                format!(
+                    "config is not found for dataId={}, group={}",
+                    form.data_id, form.group_name
+                ),
+            );
+        }
+        Err(e) => return admin_server_error(e.to_string()),
+    }
+
     match data
         .persistence()
         .config_update_metadata(
             &form.data_id,
             &form.group_name,
             &namespace_id,
-            &form.config_tags,
-            &form.desc,
+            form.config_tags.as_deref(),
+            form.desc.as_deref(),
         )
         .await
     {
@@ -2522,6 +2689,8 @@ async fn update_metadata(
 #[serde(rename_all = "camelCase")]
 struct CloneParam {
     pub namespace_id: String,
+    #[serde(default)]
+    pub source_namespace_id: Option<String>,
     #[serde(default = "default_clone_policy")]
     pub policy: String,
     #[serde(default)]
@@ -2562,13 +2731,31 @@ async fn clone_config(
     if namespace_id.is_empty() {
         namespace_id = DEFAULT_NAMESPACE_ID.to_string();
     }
+    let mut source_namespace_id = params
+        .source_namespace_id
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if source_namespace_id.is_empty() {
+        source_namespace_id = namespace_id.clone();
+    }
 
-    let src_user = params.src_user.clone().unwrap_or_else(|| {
-        req.extensions()
-            .get::<IdentityContext>()
-            .map(|ctx| ctx.username.clone())
-            .unwrap_or_default()
-    });
+    let persistence = data.persistence();
+    for ns in [&source_namespace_id, &namespace_id] {
+        if ns != DEFAULT_NAMESPACE_ID && !persistence.namespace_check(ns).await.unwrap_or(false) {
+            // Upstream `ConfigCloneService` returns HTTP 200 with a failure
+            // Result whose data carries `succCount: 0`.
+            return model::common::Result::<serde_json::Value>::http_response(
+                200,
+                error::NAMESPACE_NOT_EXIST.code,
+                error::NAMESPACE_NOT_EXIST.message.to_string(),
+                serde_json::json!({"succCount": 0}),
+            );
+        }
+    }
+
+    let src_user = resolve_src_user(&req, params.src_user.clone());
     let src_ip = req
         .connection_info()
         .realip_remote_addr()
@@ -2580,26 +2767,30 @@ async fn clone_config(
     let id_map: HashMap<i64, &ConfigCloneInfo> =
         clone_infos.iter().map(|c| (c.config_id, c)).collect();
 
-    // Fetch source configs by IDs
-    let persistence = data.persistence();
-    let source_configs = match persistence.config_find_by_ids(&ids).await {
-        Ok(c) => c,
-        Err(e) => {
-            return model::common::Result::<String>::http_response(
-                500,
-                error::SERVER_ERROR.code,
-                e.to_string(),
-                String::new(),
-            );
-        }
-    };
+    // Fetch source configs by IDs, restricted to the source namespace
+    // (upstream `findAllConfigInfo4Export(null, null, sourceNamespaceId, null, idList)`).
+    let source_configs: Vec<batata_persistence::ConfigStorageData> =
+        match persistence.config_find_by_ids(&ids).await {
+            Ok(configs) => configs
+                .into_iter()
+                .filter(|config| config.tenant == source_namespace_id)
+                .collect(),
+            Err(e) => {
+                return model::common::Result::<String>::http_response(
+                    500,
+                    error::SERVER_ERROR.code,
+                    e.to_string(),
+                    String::new(),
+                );
+            }
+        };
 
     if source_configs.is_empty() {
-        return model::common::Result::<ImportResult>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
+        return model::common::Result::<serde_json::Value>::http_response(
+            200,
             error::DATA_EMPTY.code,
             error::DATA_EMPTY.message.to_string(),
-            "No configurations found for the given IDs",
+            serde_json::json!({"succCount": 0}),
         );
     }
 
@@ -2670,10 +2861,33 @@ async fn clone_config(
     model::common::Result::<ImportResult>::http_success(result)
 }
 
+/// GET /v3/admin/cs/config/listener
+///
+/// Upstream `ConfigControllerV3#getListeners`: returns the config listener
+/// state (`queryType="config"`, `listenersStatus` map), equivalent to the
+/// `/v3/admin/cs/listener` route.
+#[get("listener")]
+async fn get_config_listeners(
+    req: HttpRequest,
+    data: web::Data<AppState>,
+    params: web::Query<super::listener::ListenerQuery>,
+) -> impl Responder {
+    secured!(
+        Secured::builder(&req, &data, "")
+            .action(ActionTypes::Write)
+            .sign_type(SignType::Config)
+            .api_type(ApiType::AdminApi)
+            .build()
+    );
+
+    super::listener::listener_state_response(&data, &params).await
+}
+
 /// Builds the Actix web `Scope` of routes for this module.
 pub fn routes() -> actix_web::Scope {
     web::scope("/config")
         .service(get_config)
+        .service(get_config_listeners)
         .service(list_configs)
         .service(create_config)
         .service(update_config)
@@ -3160,6 +3374,7 @@ mod tests {
     #[test]
     fn gray_info_dto_matches_upstream_visible_fields() {
         let gray = ConfigGrayStorageData {
+            id: 42,
             data_id: "app.yml".into(),
             group: "DEFAULT_GROUP".into(),
             tenant: "public".into(),
@@ -3177,6 +3392,7 @@ mod tests {
         };
         let info = to_config_gray_info(&gray);
         let value = serde_json::to_value(&info).unwrap();
+        assert_eq!(value["id"], "42");
         assert_eq!(value["dataId"], "app.yml");
         assert_eq!(value["groupName"], "DEFAULT_GROUP");
         assert_eq!(value["namespaceId"], "public");
@@ -3193,6 +3409,57 @@ mod tests {
         // Upstream `ConfigGrayInfo` schema is absent when not provided; Jackson
         // serializes null/absent and upstream IT asserts `!hasNonNull("schema")`.
         assert!(value.get("schema").is_none_or(|v| v.is_null()));
+    }
+
+    #[test]
+    fn upstream_config_tags_split_drops_trailing_empty_segments() {
+        assert_eq!(java_split_comma("a,b,"), vec!["a", "b"]);
+        assert_eq!(java_split_comma("a,,b"), vec!["a", "", "b"]);
+        assert_eq!(java_split_comma("a,b,c,d,e,").len(), 5);
+        assert!(validate_config_advance_info("a,b,c,d,e,", "", "", "", "", "").is_ok());
+        assert!(validate_config_advance_info("a,b,c,d,e,f", "", "", "", "", "").is_err());
+    }
+
+    #[test]
+    fn batch_delete_ids_accepts_repeated_and_csv_params() {
+        assert_eq!(
+            parse_batch_delete_ids(&["1,2".into(), "3".into(), " 4 ".into()]),
+            vec![1, 2, 3, 4]
+        );
+        assert_eq!(parse_batch_delete_ids(&["[11, 12]".into()]), vec![11, 12]);
+        assert!(parse_batch_delete_ids(&["".into()]).is_empty());
+    }
+
+    #[test]
+    fn import_result_uses_upstream_wire_keys() {
+        let result = crate::model::export::ImportResult {
+            succ_count: 2,
+            skip_count: 1,
+            fail_data: vec![crate::model::export::ImportFailItem {
+                data_id: "a.yml".into(),
+                group: "G".into(),
+                reason: String::new(),
+            }],
+            skip_data: vec![crate::model::export::ImportFailItem {
+                data_id: "b.yml".into(),
+                group: "G".into(),
+                reason: String::new(),
+            }],
+        };
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["succCount"], 2);
+        assert_eq!(wire["skipCount"], 1);
+        assert_eq!(wire["failData"][0]["dataId"], "a.yml");
+        assert_eq!(wire["failData"][0]["group"], "G");
+        assert!(wire["failData"][0].get("reason").is_none());
+        assert_eq!(wire["skipData"][0]["dataId"], "b.yml");
+        assert!(wire.get("successCount").is_none());
+        assert!(wire.get("failCount").is_none());
+
+        let empty = crate::model::export::ImportResult::default();
+        let wire = serde_json::to_value(&empty).unwrap();
+        assert!(wire.get("failData").is_none());
+        assert!(wire.get("skipData").is_none());
     }
 
     #[test]

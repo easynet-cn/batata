@@ -53,42 +53,24 @@ fn normalize_tags(config_tags: &str) -> Vec<&str> {
         .collect()
 }
 
-/// Build ext_info JSON from tags and config entity for history records
+/// Build ext_info JSON from tags and config entity for history records.
+///
+/// Uses the shared upstream-keyed builder (`c_desc` / `c_use` / `c_schema`).
 fn build_ext_info(tags: &[config_tags_relation::Model], entity: &config_info::Model) -> String {
-    let mut ext = serde_json::Map::new();
-    if !tags.is_empty() {
-        let tag_str: String = tags
-            .iter()
-            .map(|t| t.tag_name.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        ext.insert(
-            "config_tags".to_string(),
-            serde_json::Value::String(tag_str),
-        );
-    }
-    if let Some(ref desc) = entity.c_desc {
-        ext.insert("desc".to_string(), serde_json::Value::String(desc.clone()));
-    }
-    if let Some(ref use_) = entity.c_use {
-        ext.insert("use".to_string(), serde_json::Value::String(use_.clone()));
-    }
-    if let Some(ref effect) = entity.effect {
-        ext.insert(
-            "effect".to_string(),
-            serde_json::Value::String(effect.clone()),
-        );
-    }
-    if let Some(ref type_) = entity.r#type {
-        ext.insert("type".to_string(), serde_json::Value::String(type_.clone()));
-    }
-    if let Some(ref schema) = entity.c_schema {
-        ext.insert(
-            "schema".to_string(),
-            serde_json::Value::String(schema.clone()),
-        );
-    }
-    serde_json::Value::Object(ext).to_string()
+    let tag_str: String = tags
+        .iter()
+        .map(|t| t.tag_name.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    crate::model::build_formal_ext_info(
+        entity.r#type.as_deref().unwrap_or_default(),
+        &tag_str,
+        entity.effect.as_deref().unwrap_or_default(),
+        entity.src_user.as_deref().unwrap_or_default(),
+        entity.c_desc.as_deref().unwrap_or_default(),
+        entity.c_use.as_deref().unwrap_or_default(),
+        entity.c_schema.as_deref().unwrap_or_default(),
+    )
 }
 
 /// Build gray history `ext_info`, matching upstream
@@ -231,12 +213,15 @@ impl ConfigPersistence for ExternalDbPersistService {
         tags: Vec<String>,
         types: Vec<String>,
         content: &str,
+        accurate: bool,
     ) -> anyhow::Result<Page<ConfigStorageData>> {
         let mut base_select =
             config_info::Entity::find().filter(config_info::Column::TenantId.eq(namespace_id));
 
         if !data_id.is_empty() {
-            if data_id.contains('*') {
+            if accurate {
+                base_select = base_select.filter(config_info::Column::DataId.eq(data_id));
+            } else if data_id.contains('*') {
                 let pattern = escape_sql_like_pattern(data_id);
                 base_select = base_select.filter(config_info::Column::DataId.like(&pattern));
             } else {
@@ -244,7 +229,9 @@ impl ConfigPersistence for ExternalDbPersistService {
             }
         }
         if !group_id.is_empty() {
-            if group_id.contains('*') {
+            if accurate {
+                base_select = base_select.filter(config_info::Column::GroupId.eq(group_id));
+            } else if group_id.contains('*') {
                 let pattern = escape_sql_like_pattern(group_id);
                 base_select = base_select.filter(config_info::Column::GroupId.like(&pattern));
             } else {
@@ -255,9 +242,14 @@ impl ConfigPersistence for ExternalDbPersistService {
             base_select = base_select.filter(config_info::Column::AppName.eq(app_name));
         }
         if !content.is_empty() {
-            base_select = base_select.filter(config_info::Column::Content.contains(content));
+            if accurate {
+                base_select = base_select.filter(config_info::Column::Content.eq(content));
+            } else {
+                base_select = base_select.filter(config_info::Column::Content.contains(content));
+            }
         }
-        if !types.is_empty() {
+        // Upstream `findConfigInfo4Page` (accurate) ignores `types`.
+        if !accurate && !types.is_empty() {
             base_select = base_select.filter(config_info::Column::Type.is_in(&types));
         }
 
@@ -515,7 +507,20 @@ impl ConfigPersistence for ExternalDbPersistService {
                 let result = config_info::Entity::insert(entity).exec(&tx).await?;
                 let new_id = result.last_insert_id;
 
-                // Record creation in history — reuse md5_hash instead of recomputing
+                // Record creation in history — reuse md5_hash instead of recomputing.
+                // Upstream `ConfigExtInfoUtil.getExtInfoFromConfigInfo` stores
+                // `c_desc`, `c_use`, `c_schema`, `type`, `config_tags`, `effect`
+                // (plus `change_message` when supplied) on the I history row.
+                let tag_str = tags.join(",");
+                let mut ext_info = crate::model::build_formal_ext_info(
+                    r#type, &tag_str, effect, src_user, desc, r#use, schema,
+                );
+                if let Some(message) = change_message {
+                    let mut value = serde_json::from_str::<serde_json::Value>(&ext_info)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    value["change_message"] = serde_json::Value::String(message.to_string());
+                    ext_info = value.to_string();
+                }
                 let his = his_config_info::ActiveModel {
                     id: Set(new_id),
                     nid: NotSet,
@@ -533,8 +538,7 @@ impl ConfigPersistence for ExternalDbPersistService {
                     encrypted_data_key: Set(encrypted_data_key.to_string()),
                     publish_type: Set(Some("formal".to_string())),
                     gray_name: Set(None),
-                    ext_info: Set(change_message
-                        .map(|message| serde_json::json!({"change_message": message}).to_string())),
+                    ext_info: Set(Some(ext_info)),
                 };
                 his_config_info::Entity::insert(his).exec(&tx).await?;
 
@@ -650,6 +654,7 @@ impl ConfigPersistence for ExternalDbPersistService {
             .await?;
 
         Ok(result.map(|m| ConfigGrayStorageData {
+            id: m.id,
             data_id: m.data_id,
             group: m.group_id,
             tenant: m.tenant_id.unwrap_or_default(),
@@ -682,6 +687,7 @@ impl ConfigPersistence for ExternalDbPersistService {
             .await?;
 
         Ok(result.map(|m| ConfigGrayStorageData {
+            id: m.id,
             data_id: m.data_id,
             group: m.group_id,
             tenant: m.tenant_id.unwrap_or_default(),
@@ -844,6 +850,7 @@ impl ConfigPersistence for ExternalDbPersistService {
         Ok(results
             .into_iter()
             .map(|m| ConfigGrayStorageData {
+                id: m.id,
                 data_id: m.data_id,
                 group: m.group_id,
                 tenant: m.tenant_id.unwrap_or_default(),
@@ -1321,8 +1328,8 @@ impl ConfigPersistence for ExternalDbPersistService {
         data_id: &str,
         group: &str,
         namespace_id: &str,
-        config_tags: &str,
-        desc: &str,
+        config_tags: Option<&str>,
+        desc: Option<&str>,
     ) -> anyhow::Result<bool> {
         // Upstream `ExternalConfigInfoPersistServiceImpl.updateConfigInfoMetadata`
         // resolves the config first: a missing config is a NOT_FOUND, and every
@@ -1343,46 +1350,56 @@ impl ConfigPersistence for ExternalDbPersistService {
         };
         let config_id = config.id;
 
-        // Update the config_info record
-        let result = config_info::Entity::update_many()
-            .filter(config_info::Column::Id.eq(config_id))
-            .col_expr(config_info::Column::CDesc, Expr::value(desc))
-            .exec(&self.db)
-            .await?;
+        // Update the config_info record only when `desc` was supplied, and
+        // refresh `gmt_modified` like upstream `gmt_modified@NOW()`.
+        let mut rows_affected = 0;
+        if let Some(desc) = desc {
+            let result = config_info::Entity::update_many()
+                .filter(config_info::Column::Id.eq(config_id))
+                .col_expr(config_info::Column::CDesc, Expr::value(desc))
+                .col_expr(
+                    config_info::Column::GmtModified,
+                    Expr::value(batata_common::datetime::Utc::now().naive_utc()),
+                )
+                .exec(&self.db)
+                .await?;
+            rows_affected = result.rows_affected;
+        }
 
-        // Update tags: delete existing tags by config id (upstream
-        // `removeTagByIdAtomic`), then re-insert.
-        config_tags_relation::Entity::delete_many()
-            .filter(config_tags_relation::Column::Id.eq(config_id))
-            .exec(&self.db)
-            .await?;
+        // Update tags only when `config_tags` was supplied (upstream
+        // `removeTagByIdAtomic` + `addConfigTagsRelation`).
+        if let Some(config_tags) = config_tags {
+            config_tags_relation::Entity::delete_many()
+                .filter(config_tags_relation::Column::Id.eq(config_id))
+                .exec(&self.db)
+                .await?;
 
-        // Then insert new tags
-        if !config_tags.is_empty() {
-            let tags = normalize_tags(config_tags);
-            let tag_entities: Vec<config_tags_relation::ActiveModel> = tags
-                .iter()
-                .map(|tag| config_tags_relation::ActiveModel {
-                    id: Set(config_id),
-                    tag_name: Set((*tag).to_string()),
-                    // Upstream passes `StringUtils.EMPTY`, not NULL: the unique
-                    // key is (id, tag_name, tag_type) and NULLs are always
-                    // distinct, which would silently duplicate tag rows.
-                    tag_type: Set(Some(String::new())),
-                    data_id: Set(data_id.to_string()),
-                    group_id: Set(group.to_string()),
-                    tenant_id: Set(Some(namespace_id.to_string())),
-                    ..Default::default()
-                })
-                .collect();
-            if !tag_entities.is_empty() {
-                config_tags_relation::Entity::insert_many(tag_entities)
-                    .exec(&self.db)
-                    .await?;
+            if !config_tags.is_empty() {
+                let tags = normalize_tags(config_tags);
+                let tag_entities: Vec<config_tags_relation::ActiveModel> = tags
+                    .iter()
+                    .map(|tag| config_tags_relation::ActiveModel {
+                        id: Set(config_id),
+                        tag_name: Set((*tag).to_string()),
+                        // Upstream passes `StringUtils.EMPTY`, not NULL: the unique
+                        // key is (id, tag_name, tag_type) and NULLs are always
+                        // distinct, which would silently duplicate tag rows.
+                        tag_type: Set(Some(String::new())),
+                        data_id: Set(data_id.to_string()),
+                        group_id: Set(group.to_string()),
+                        tenant_id: Set(Some(namespace_id.to_string())),
+                        ..Default::default()
+                    })
+                    .collect();
+                if !tag_entities.is_empty() {
+                    config_tags_relation::Entity::insert_many(tag_entities)
+                        .exec(&self.db)
+                        .await?;
+                }
             }
         }
 
-        Ok(result.rows_affected > 0)
+        Ok(rows_affected > 0)
     }
 }
 

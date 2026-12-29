@@ -583,9 +583,18 @@ pub struct CapacityInfo {
     pub max_history_count: i32,
 }
 
+fn is_zero(value: &i64) -> bool {
+    *value == 0
+}
+
 /// Gray config data stored in embedded backends
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConfigGrayStorageData {
+    /// Storage row id, mapped by upstream `ConfigInfoGrayWrapperRowMapper` into
+    /// `ConfigGrayInfo.id`. `#[serde(default)]` keeps legacy RocksDB entries
+    /// decodable.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub id: i64,
     /// Config data ID.
     pub data_id: String,
     /// Config group.
@@ -612,6 +621,67 @@ pub struct ConfigGrayStorageData {
     pub created_time: i64,
     /// Modification time (epoch millis).
     pub modified_time: i64,
+}
+
+/// Build upstream-compatible `history.ext_info` for formal config operations.
+///
+/// Mirrors `ConfigExtInfoUtil.getExtInfoFromAllInfo` and
+/// `ConfigExtInfoUtil.getExtraInfoFromAdvanceInfoMap`: blank values are omitted
+/// and `desc` / `use` / `schema` use the mapped `c_desc` / `c_use` / `c_schema`
+/// keys (which `ConfigHistoryDetailInfo.schema` reads back).
+pub fn build_formal_ext_info(
+    config_type: &str,
+    config_tags: &str,
+    effect: &str,
+    src_user: &str,
+    desc: &str,
+    use_: &str,
+    schema: &str,
+) -> String {
+    let mut ext = serde_json::Map::new();
+    for (key, value) in [
+        ("type", config_type),
+        ("config_tags", config_tags),
+        ("effect", effect),
+        ("src_user", src_user),
+        ("c_desc", desc),
+        ("c_use", use_),
+        ("c_schema", schema),
+    ] {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            ext.insert(
+                key.to_string(),
+                serde_json::Value::String(trimmed.to_string()),
+            );
+        }
+    }
+    serde_json::Value::Object(ext).to_string()
+}
+
+impl ConfigGrayStorageData {
+    /// Returns the stored row id, or a stable positive synthetic id derived
+    /// from the gray key for backends without auto-increment ids.
+    ///
+    /// Upstream `ConfigBasicInfo.id` is documented as an opaque row id whose
+    /// value differs across datasources; a stable non-zero value keeps the
+    /// embedded/Raft backends consistent with that contract.
+    pub fn stable_id(&self) -> i64 {
+        if self.id != 0 {
+            return self.id;
+        }
+        let key = format!(
+            "{}:{}:{}:{}",
+            self.tenant, self.group, self.data_id, self.gray_name
+        );
+        // FNV-1a 64-bit over the key, masked to a positive i64.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        (hash & i64::MAX as u64) as i64
+    }
 }
 
 #[cfg(test)]
@@ -885,6 +955,52 @@ mod tests {
         let deserialized: ConfigStorageData = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.data_id, "app.yaml");
         assert_eq!(deserialized.content, "key: value");
+    }
+
+    #[test]
+    fn test_build_formal_ext_info_uses_upstream_keys() {
+        let ext = build_formal_ext_info(
+            "json",
+            "t1,t2",
+            "ON",
+            "alice",
+            "my desc",
+            "app",
+            "v1-schema",
+        );
+        let value: serde_json::Value = serde_json::from_str(&ext).unwrap();
+        assert_eq!(value["type"], "json");
+        assert_eq!(value["config_tags"], "t1,t2");
+        assert_eq!(value["effect"], "ON");
+        assert_eq!(value["src_user"], "alice");
+        assert_eq!(value["c_desc"], "my desc");
+        assert_eq!(value["c_use"], "app");
+        assert_eq!(value["c_schema"], "v1-schema");
+        assert!(value.get("desc").is_none());
+        assert!(value.get("use").is_none());
+        assert!(value.get("schema").is_none());
+
+        // Blank values are omitted like upstream StringUtils.isNotBlank checks.
+        let empty = build_formal_ext_info("", "", "", "", "  ", "", "");
+        assert_eq!(empty, "{}");
+    }
+
+    #[test]
+    fn test_config_gray_storage_data_stable_id_is_deterministic() {
+        let gray = ConfigGrayStorageData {
+            data_id: "app.yml".into(),
+            group: "DEFAULT_GROUP".into(),
+            tenant: "public".into(),
+            gray_name: "beta".into(),
+            ..Default::default()
+        };
+        assert!(gray.stable_id() > 0);
+        assert_eq!(gray.stable_id(), gray.clone().stable_id());
+        let mut other = gray.clone();
+        other.gray_name = "beta2".into();
+        assert_ne!(gray.stable_id(), other.stable_id());
+        other.id = 77;
+        assert_eq!(other.stable_id(), 77);
     }
 
     #[test]

@@ -27,7 +27,7 @@ struct IpMetrics {
 async fn get_config_count(data: &web::Data<AppState>) -> u64 {
     let persistence = data.persistence();
     match persistence
-        .config_search_page(1, 1, "", "", "", "", vec![], vec![], "")
+        .config_search_page(1, 1, "", "", "", "", vec![], vec![], "", false)
         .await
     {
         Ok(page) => page.total_count,

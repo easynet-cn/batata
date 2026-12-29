@@ -1159,6 +1159,22 @@ impl RocksStateMachine {
                 )
             }
 
+            RaftRequest::ConfigMetadataUpdate {
+                data_id,
+                group,
+                tenant,
+                desc,
+                config_tags,
+                now_ms,
+            } => self.apply_config_metadata_update(
+                &data_id,
+                &group,
+                &tenant,
+                desc.as_deref(),
+                config_tags.as_deref(),
+                now_ms,
+            ),
+
             RaftRequest::ConfigRemove {
                 data_id,
                 group,

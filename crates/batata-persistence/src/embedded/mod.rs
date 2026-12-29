@@ -282,6 +282,7 @@ impl EmbeddedPersistService {
     /// Convert a JSON value from RocksDB into a [`ConfigGrayStorageData`].
     pub fn json_to_gray(v: &serde_json::Value) -> ConfigGrayStorageData {
         ConfigGrayStorageData {
+            id: v["id"].as_i64().unwrap_or(0),
             data_id: v["data_id"].as_str().unwrap_or("").to_string(),
             group: v["group"].as_str().unwrap_or("").to_string(),
             tenant: v["tenant"].as_str().unwrap_or("").to_string(),
@@ -549,6 +550,7 @@ impl ConfigPersistence for EmbeddedPersistService {
         tags: Vec<String>,
         types: Vec<String>,
         content: &str,
+        accurate: bool,
     ) -> anyhow::Result<Page<ConfigStorageData>> {
         let (items, total) = self.reader.search_configs(
             namespace_id,
@@ -560,6 +562,7 @@ impl ConfigPersistence for EmbeddedPersistService {
             content,
             page_no,
             page_size,
+            accurate,
         )?;
 
         let page_items = items.iter().map(Self::json_to_config).collect();
@@ -647,15 +650,18 @@ impl ConfigPersistence for EmbeddedPersistService {
             modified_time: now,
         };
 
-        // Build ext_info JSON with config metadata (consistent with DB mode)
-        let mut ext_info = serde_json::json!({
-            "config_tags": config_tags,
-            "desc": desc,
-            "use": r#use,
-            "effect": effect,
-            "type": r#type,
-            "schema": schema,
-        });
+        // Build ext_info JSON with upstream keys (consistent with DB mode).
+        let mut ext_info: serde_json::Value =
+            serde_json::from_str(&crate::model::build_formal_ext_info(
+                r#type,
+                config_tags,
+                effect,
+                src_user,
+                desc,
+                r#use,
+                schema,
+            ))
+            .unwrap_or_default();
         if let Some(message) = change_message {
             ext_info["change_message"] = serde_json::Value::String(message.to_string());
         }
@@ -740,15 +746,15 @@ impl ConfigPersistence for EmbeddedPersistService {
         };
 
         // Atomic delete + history insert using WriteBatch
-        let ext_info = serde_json::json!({
-            "config_tags": existing["config_tags"].as_str().unwrap_or(""),
-            "desc": existing["desc"].as_str().unwrap_or(""),
-            "use": existing["use"].as_str().unwrap_or(""),
-            "effect": existing["effect"].as_str().unwrap_or(""),
-            "type": existing["config_type"].as_str().unwrap_or(""),
-            "schema": existing["schema"].as_str().unwrap_or(""),
-        })
-        .to_string();
+        let ext_info = crate::model::build_formal_ext_info(
+            existing["config_type"].as_str().unwrap_or(""),
+            existing["config_tags"].as_str().unwrap_or(""),
+            existing["effect"].as_str().unwrap_or(""),
+            existing["src_user"].as_str().unwrap_or(""),
+            existing["desc"].as_str().unwrap_or(""),
+            existing["use"].as_str().unwrap_or(""),
+            existing["schema"].as_str().unwrap_or(""),
+        );
 
         let history_id = Self::generate_history_id();
         let now = batata_common::datetime::Utc::now().timestamp_millis();
@@ -1239,37 +1245,30 @@ impl ConfigPersistence for EmbeddedPersistService {
         data_id: &str,
         group: &str,
         namespace_id: &str,
-        config_tags: &str,
-        desc: &str,
+        config_tags: Option<&str>,
+        desc: Option<&str>,
     ) -> anyhow::Result<bool> {
-        // Get existing config
-        let existing = self.reader.get_config(data_id, group, namespace_id)?;
-        if let Some(json) = existing {
-            let mut config = Self::json_to_config(&json);
-            config.config_tags = config_tags.to_string();
-            config.desc = desc.to_string();
-            // Re-save with updated metadata
-            self.config_create_or_update(
+        // Upstream `updateConfigInfoMetadata`: update only non-null fields,
+        // refresh gmt_modified, and do not append a history record.
+        let Some(mut stored) = self.reader.get_config_typed(data_id, group, namespace_id)? else {
+            return Err(anyhow::anyhow!(
+                "config is not found for dataId={}, group={}",
                 data_id,
-                group,
-                namespace_id,
-                &config.content,
-                &config.app_name,
-                &config.src_user,
-                &config.src_ip,
-                config_tags,
-                desc,
-                &config.r#use,
-                &config.effect,
-                &config.config_type,
-                &config.schema,
-                &config.encrypted_data_key,
-                None,
-            )
-            .await
-        } else {
-            Ok(false)
+                group
+            ));
+        };
+        if let Some(desc) = desc {
+            stored.desc = Some(desc.to_string());
         }
+        if let Some(config_tags) = config_tags {
+            stored.config_tags = Some(config_tags.to_string());
+        }
+        stored.modified_time = batata_common::datetime::Utc::now().timestamp_millis();
+        let cf = self.cf(CF_CONFIG)?;
+        let key = RocksStateMachine::config_key(data_id, group, namespace_id);
+        self.db
+            .put_cf(cf, key.as_bytes(), bincode::serialize(&stored)?)?;
+        Ok(true)
     }
 }
 
@@ -2143,7 +2142,7 @@ mod tests {
 
         // Search all
         let page = svc
-            .config_search_page(1, 10, "public", "", "", "", vec![], vec![], "")
+            .config_search_page(1, 10, "public", "", "", "", vec![], vec![], "", false)
             .await
             .unwrap();
         assert_eq!(page.total_count, 5);
@@ -2151,7 +2150,7 @@ mod tests {
 
         // Search with data_id pattern
         let page = svc
-            .config_search_page(1, 10, "public", "data-3", "", "", vec![], vec![], "")
+            .config_search_page(1, 10, "public", "data-3", "", "", vec![], vec![], "", false)
             .await
             .unwrap();
         assert_eq!(page.total_count, 1);
@@ -2159,7 +2158,7 @@ mod tests {
 
         // Search with pagination
         let page = svc
-            .config_search_page(1, 2, "public", "", "", "", vec![], vec![], "")
+            .config_search_page(1, 2, "public", "", "", "", vec![], vec![], "", false)
             .await
             .unwrap();
         assert_eq!(page.total_count, 5);
@@ -2167,11 +2166,35 @@ mod tests {
 
         // Page 2
         let page2 = svc
-            .config_search_page(2, 2, "public", "", "", "", vec![], vec![], "")
+            .config_search_page(2, 2, "public", "", "", "", vec![], vec![], "", false)
             .await
             .unwrap();
         assert_eq!(page2.total_count, 5);
         assert_eq!(page2.page_items.len(), 2);
+
+        // Accurate search uses exact equality (upstream findConfigInfo4Page).
+        let exact = svc
+            .config_search_page(
+                1,
+                10,
+                "public",
+                "data-3",
+                "",
+                "",
+                vec![],
+                vec!["properties".into()],
+                "",
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.total_count, 1);
+        assert_eq!(exact.page_items[0].data_id, "data-3");
+        let no_match = svc
+            .config_search_page(1, 10, "public", "data-", "", "", vec![], vec![], "", true)
+            .await
+            .unwrap();
+        assert_eq!(no_match.total_count, 0);
     }
 
     #[tokio::test]

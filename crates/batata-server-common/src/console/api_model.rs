@@ -59,17 +59,17 @@ impl From<batata_persistence::ConfigStorageData> for ConfigBasicInfo {
     }
 }
 
-/// `desc` and `configTags` are written into history `ext_info` by the storage
-/// layer; upstream exposes them as inherited `ConfigBasicInfo` fields.
-fn history_extra(ext_info: &str) -> (String, String) {
+/// Read a textual field from history `ext_info`.
+///
+/// Upstream `ConfigExtInfoUtil.getSchemaFromExtInfo` reads `c_schema` (and
+/// `ConfigHistoryDetailInfo.schema` exposes it); `ResponseUtil` never populates
+/// `type`/`desc`/`configTags` on history DTOs, so those remain JSON null.
+fn history_ext_string(ext_info: &str, key: &str) -> String {
     let ext: serde_json::Value = serde_json::from_str(ext_info).unwrap_or_default();
-    let field = |key: &str| {
-        ext.get(key)
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
-    (field("desc"), field("config_tags"))
+    ext.get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -141,18 +141,21 @@ pub struct ConfigHistoryBasicInfo {
     /// The basic config information at the time of the change.
     pub config_basic_info: ConfigBasicInfo,
     /// The IP the operation originated from.
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub src_ip: String,
     /// The user who performed the operation.
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub src_user: String,
     /// The operation type (e.g. insert, update, delete).
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub op_type: String,
     /// The publish type (formal or gray).
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub publish_type: String,
 }
 
 impl From<batata_persistence::ConfigHistoryStorageData> for ConfigHistoryBasicInfo {
     fn from(value: batata_persistence::ConfigHistoryStorageData) -> Self {
-        let (desc, config_tags) = history_extra(&value.ext_info);
         Self {
             config_basic_info: ConfigBasicInfo {
                 id: value.id,
@@ -164,8 +167,10 @@ impl From<batata_persistence::ConfigHistoryStorageData> for ConfigHistoryBasicIn
                 app_name: value.app_name,
                 create_time: value.created_time,
                 modify_time: value.modified_time,
-                desc,
-                config_tags,
+                // Upstream ResponseUtil.transferToConfigHistoryBasicInfo never
+                // populates type/desc/configTags on history DTOs.
+                desc: String::default(),
+                config_tags: String::default(),
             },
             src_ip: value.src_ip,
             src_user: value.src_user,
@@ -190,14 +195,18 @@ pub struct ConfigHistoryDetailInfo {
     pub gray_name: String,
     /// Extended information about the change.
     pub ext_info: String,
-    /// Optional publish operation message (Nacos 3.3.1).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Schema text from `ext_info["c_schema"]` (Nacos 3.3.1).
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
+    pub schema: String,
+    /// Optional publish operation message (Nacos 3.3.1), emitted as JSON null
+    /// when absent to match Jackson default inclusion.
+    #[serde(default)]
     pub change_message: Option<String>,
 }
 
 impl From<batata_persistence::ConfigHistoryStorageData> for ConfigHistoryDetailInfo {
     fn from(value: batata_persistence::ConfigHistoryStorageData) -> Self {
-        let (desc, config_tags) = history_extra(&value.ext_info);
+        let schema = history_ext_string(&value.ext_info, "c_schema");
         Self {
             config_history_basic_info: ConfigHistoryBasicInfo {
                 config_basic_info: ConfigBasicInfo {
@@ -210,8 +219,8 @@ impl From<batata_persistence::ConfigHistoryStorageData> for ConfigHistoryDetailI
                     app_name: value.app_name,
                     create_time: value.created_time,
                     modify_time: value.modified_time,
-                    desc,
-                    config_tags,
+                    desc: String::default(),
+                    config_tags: String::default(),
                 },
                 src_ip: value.src_ip,
                 src_user: value.src_user,
@@ -222,6 +231,7 @@ impl From<batata_persistence::ConfigHistoryStorageData> for ConfigHistoryDetailI
             encrypted_data_key: value.encrypted_data_key,
             gray_name: value.gray_name,
             ext_info: value.ext_info.clone(),
+            schema,
             change_message: serde_json::from_str::<serde_json::Value>(&value.ext_info)
                 .ok()
                 .and_then(|json| {
@@ -368,20 +378,18 @@ mod tests {
     }
 
     #[test]
-    fn history_extra_reads_desc_and_tags_from_ext_info() {
-        let ext = r#"{"desc":"old desc","config_tags":"t1,t2","use":"u"}"#;
-        assert_eq!(
-            history_extra(ext),
-            ("old desc".to_string(), "t1,t2".to_string())
-        );
+    fn history_ext_string_reads_upstream_c_schema_key() {
+        let ext = r#"{"c_desc":"old desc","config_tags":"t1,t2","c_schema":"$schema"}"#;
+        assert_eq!(history_ext_string(ext, "c_schema"), "$schema");
+        assert_eq!(history_ext_string(ext, "c_desc"), "old desc");
     }
 
     #[test]
-    fn history_extra_falls_back_on_invalid_ext_info() {
-        assert_eq!(history_extra("not json"), (String::new(), String::new()));
+    fn history_ext_string_falls_back_on_invalid_ext_info() {
+        assert_eq!(history_ext_string("not json", "c_schema"), String::new());
         assert_eq!(
-            history_extra(r#"{"desc":123}"#),
-            (String::new(), String::new())
+            history_ext_string(r#"{"c_schema":123}"#, "c_schema"),
+            String::new()
         );
     }
 
@@ -417,17 +425,20 @@ mod tests {
         assert_eq!(detail.config_basic_info.config_tags, "s1,s2");
 
         let history = ConfigHistoryStorageData {
-            ext_info: r#"{"desc":"old desc","config_tags":"h1"}"#.to_string(),
+            ext_info: r#"{"c_desc":"old desc","config_tags":"h1","c_schema":"v1"}"#.to_string(),
             ..Default::default()
         };
         let basic: ConfigBasicInfo =
             ConfigHistoryBasicInfo::from(history.clone()).config_basic_info;
-        assert_eq!(basic.desc, "old desc");
-        assert_eq!(basic.config_tags, "h1");
+        // Upstream ResponseUtil leaves type/desc/configTags null on history DTOs.
+        assert_eq!(basic.desc, "");
+        assert_eq!(basic.config_tags, "");
         let detail: ConfigHistoryDetailInfo = history.into();
-        assert_eq!(
-            detail.config_history_basic_info.config_basic_info.desc,
-            "old desc"
-        );
+        assert_eq!(detail.schema, "v1");
+        let wire = serde_json::to_value(&detail).unwrap();
+        assert!(wire.get("desc").is_some_and(|v| v.is_null()));
+        assert!(wire.get("configTags").is_some_and(|v| v.is_null()));
+        assert!(wire.get("changeMessage").is_some_and(|v| v.is_null()));
+        assert_eq!(wire["schema"], "v1");
     }
 }

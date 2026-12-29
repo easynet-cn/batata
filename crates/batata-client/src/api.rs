@@ -572,10 +572,26 @@ impl BatataApiClient {
         target_namespace_id: &str,
         policy: &str,
     ) -> anyhow::Result<ImportResult> {
+        self.config_clone_from(ids, target_namespace_id, None, policy)
+            .await
+    }
+
+    /// Clone configs from an explicit source namespace (upstream
+    /// `sourceNamespaceId` query parameter). When `source_namespace_id` is
+    /// `None`, upstream defaults the source to `target_namespace_id`.
+    pub async fn config_clone_from(
+        &self,
+        ids: &[i64],
+        target_namespace_id: &str,
+        source_namespace_id: Option<&str>,
+        policy: &str,
+    ) -> anyhow::Result<ImportResult> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Query<'a> {
             namespace_id: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            source_namespace_id: Option<&'a str>,
             policy: &'a str,
         }
 
@@ -604,6 +620,7 @@ impl BatataApiClient {
                 "/v3/admin/cs/config/clone",
                 &Query {
                     namespace_id: target_namespace_id,
+                    source_namespace_id,
                     policy,
                 },
                 &clone_infos,

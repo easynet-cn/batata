@@ -1176,6 +1176,7 @@ impl MaintainerClient {
         tags: &str,
         types: &str,
         content: &str,
+        search: &str,
     ) -> anyhow::Result<Page<ConfigBasicInfo>> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
@@ -1189,6 +1190,7 @@ impl MaintainerClient {
             config_tags: &'a str,
             r#type: &'a str,
             content: &'a str,
+            search: &'a str,
         }
 
         let response: ApiResponse<Page<ConfigBasicInfo>> = self
@@ -1205,6 +1207,7 @@ impl MaintainerClient {
                     config_tags: tags,
                     r#type: types,
                     content,
+                    search,
                 },
             )
             .await?;

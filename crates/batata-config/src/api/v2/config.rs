@@ -729,6 +729,7 @@ pub async fn search_config_detail(
             tags,
             types,
             params.content.as_deref().unwrap_or(""),
+            false,
         )
         .await
     {

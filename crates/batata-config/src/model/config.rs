@@ -88,8 +88,10 @@ pub struct ConfigForm {
     pub gray_version: Option<String>,
     /// The `gray_priority` value.
     pub gray_priority: Option<i32>,
-    /// The `desc` value.
-    pub desc: String,
+    /// The `desc` value. Upstream `ConfigForm.desc` is nullable: omitted means
+    /// "do not change" on update, while `Some("")` explicitly clears it.
+    #[serde(default)]
+    pub desc: Option<String>,
     /// The usage description of the configuration.
     pub r#use: Option<String>,
     /// The `effect` value.
@@ -489,6 +491,9 @@ pub enum ConfigType {
     Yaml,
     /// TOML format.
     Toml,
+    /// Not a real type; upstream `ConfigType.UNSET("unset")` is a valid value
+    /// and is persisted verbatim (Nacos 3.3.1).
+    Unset,
 }
 
 impl ConfigType {
@@ -502,6 +507,7 @@ impl ConfigType {
             ConfigType::Html => "html",
             ConfigType::Yaml => "yaml",
             ConfigType::Toml => "toml",
+            ConfigType::Unset => "unset",
         }
     }
 }
@@ -524,6 +530,7 @@ impl FromStr for ConfigType {
             "html" => Ok(ConfigType::Html),
             "yaml" => Ok(ConfigType::Yaml),
             "toml" => Ok(ConfigType::Toml),
+            "unset" => Ok(ConfigType::Unset),
             _ => Err(format!("Invalid config type: {}", s)),
         }
     }
@@ -725,8 +732,12 @@ pub struct ConfigHistoryDetailInfo {
     pub gray_name: String,
     /// Extended information for the config.
     pub ext_info: String,
-    /// Optional message attached to this publish operation (Nacos 3.3.1).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Schema text from `ext_info["c_schema"]` (Nacos 3.3.1).
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
+    pub schema: String,
+    /// Optional message attached to this publish operation (Nacos 3.3.1),
+    /// emitted as JSON null when absent to match Jackson default inclusion.
+    #[serde(default)]
     pub change_message: Option<String>,
     /// The user who created the config.
     pub src_user: String,
@@ -754,6 +765,13 @@ impl From<ConfigHistoryInfo> for ConfigHistoryDetailInfo {
             publish_type: value.publish_type,
             gray_name: value.gray_name,
             ext_info: value.ext_info.clone(),
+            schema: serde_json::from_str::<serde_json::Value>(&value.ext_info)
+                .ok()
+                .and_then(|json| {
+                    json.get("c_schema")
+                        .and_then(|schema| schema.as_str().map(str::to_string))
+                })
+                .unwrap_or_default(),
             change_message: change_message_from_ext_info(&value.ext_info),
             src_user: value.src_user,
             src_ip: value.src_ip,
@@ -829,6 +847,23 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(detail.change_message.as_deref(), Some("fix auth"));
+    }
+
+    #[test]
+    fn history_detail_schema_and_change_message_match_upstream_wire() {
+        let detail = ConfigHistoryDetailInfo::from(ConfigHistoryInfo {
+            ext_info: r#"{"c_schema":"v1","change_message":"fix auth"}"#.to_string(),
+            ..Default::default()
+        });
+        assert_eq!(detail.schema, "v1");
+        let wire = serde_json::to_value(&detail).unwrap();
+        assert_eq!(wire["schema"], "v1");
+        assert_eq!(wire["changeMessage"], "fix auth");
+
+        let empty = ConfigHistoryDetailInfo::default();
+        let wire = serde_json::to_value(&empty).unwrap();
+        assert!(wire.get("schema").is_some_and(|v| v.is_null()));
+        assert!(wire.get("changeMessage").is_some_and(|v| v.is_null()));
     }
 
     #[test]
@@ -962,6 +997,17 @@ mod tests {
         assert_eq!(ConfigType::Html.as_str(), "html");
         assert_eq!(ConfigType::Yaml.as_str(), "yaml");
         assert_eq!(ConfigType::Toml.as_str(), "toml");
+        assert_eq!(ConfigType::Unset.as_str(), "unset");
+    }
+
+    #[test]
+    fn test_config_type_unset_is_valid_upstream_type() {
+        assert!(matches!(
+            "unset".parse::<ConfigType>().unwrap(),
+            ConfigType::Unset
+        ));
+        assert_eq!(ConfigType::from_str("unset").unwrap().as_str(), "unset");
+        assert!(ConfigType::from_str("invalid").is_err());
     }
 
     #[test]

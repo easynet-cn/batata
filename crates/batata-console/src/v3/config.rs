@@ -140,6 +140,7 @@ async fn search(
             tags,
             types,
             &search_param.config_form.content,
+            false,
         )
         .await;
 
@@ -259,7 +260,7 @@ async fn create_or_update(
             &src_user,
             &src_ip,
             &config_form.config_tags,
-            &config_form.desc,
+            config_form.desc.as_deref().unwrap_or(""),
             &config_form.r#use.unwrap_or_default(),
             &config_form.effect.unwrap_or_default(),
             &config_form.r#type,
@@ -680,13 +681,13 @@ async fn export_configs_impl(
         },
     };
 
-    let filename = format!("batata_config_export_{}.zip", Utc::now().format_compact());
+    let filename = format!("nacos_config_export_{}.zip", Utc::now().format_compact());
 
     HttpResponse::Ok()
         .content_type("application/zip")
         .insert_header((
             "Content-Disposition",
-            format!("attachment; filename=\"{}\"", filename),
+            format!("attachment;filename={}", filename),
         ))
         .body(zip_data)
 }
@@ -931,6 +932,7 @@ async fn search_detail(
             tags,
             types,
             content,
+            false,
         )
         .await
     {

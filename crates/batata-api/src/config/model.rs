@@ -76,9 +76,11 @@ pub struct ConfigCloneInfo {
     /// numeric string (the value normally comes from `ConfigBasicInfo.id`).
     #[serde(with = "crate::serde_ext::flex_i64")]
     pub config_id: i64,
-    /// The `target_group_name` field.
+    /// The `target_group_name` field (optional upstream, null means keep group).
+    #[serde(default)]
     pub target_group_name: String,
-    /// The `target_data_id` field.
+    /// The `target_data_id` field (optional upstream, null means keep dataId).
+    #[serde(default)]
     pub target_data_id: String,
 }
 

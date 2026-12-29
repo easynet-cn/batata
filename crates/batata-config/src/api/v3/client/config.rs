@@ -160,6 +160,7 @@ async fn get_config(req: HttpRequest, data: web::Data<AppState>) -> impl Respond
         response.content = decrypted;
         response.md5 = matched.md5;
         response.encrypted_data_key = matched.encrypted_data_key;
+        response.content_type = matched.config_type;
         response.last_modified = matched.modified_time;
         if matched.rule_type == crate::model::gray_rule::rule_type::BETA {
             response.is_beta = true;

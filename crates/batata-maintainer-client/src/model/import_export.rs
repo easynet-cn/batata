@@ -4,9 +4,14 @@ use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
 
-/// Import operation result summary
+/// Import / clone operation result summary.
+///
+/// Upstream Nacos returns `succCount`, `skipCount`, `failData` and `skipData`.
+/// The public field names stay backwards-compatible for SDK consumers, while
+/// deserialization accepts both the upstream wire shape and the legacy Batata
+/// `successCount` / `failCount` shape.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "ImportResultWire")]
 pub struct ImportResult {
     /// The `success_count` field.
     pub success_count: u32,
@@ -16,6 +21,35 @@ pub struct ImportResult {
     pub fail_count: u32,
     /// The `fail_data` field.
     pub fail_data: Vec<ImportFailItem>,
+    /// The `skip_data` field.
+    pub skip_data: Vec<ImportFailItem>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportResultWire {
+    #[serde(default, alias = "succCount")]
+    success_count: u32,
+    #[serde(default)]
+    skip_count: u32,
+    #[serde(default)]
+    fail_count: Option<u32>,
+    #[serde(default)]
+    fail_data: Vec<ImportFailItem>,
+    #[serde(default)]
+    skip_data: Vec<ImportFailItem>,
+}
+
+impl From<ImportResultWire> for ImportResult {
+    fn from(wire: ImportResultWire) -> Self {
+        Self {
+            success_count: wire.success_count,
+            skip_count: wire.skip_count,
+            fail_count: wire.fail_count.unwrap_or(wire.fail_data.len() as u32),
+            fail_data: wire.fail_data,
+            skip_data: wire.skip_data,
+        }
+    }
 }
 
 /// Details of a failed import item
@@ -26,7 +60,8 @@ pub struct ImportFailItem {
     pub data_id: String,
     /// The `group` field.
     pub group: String,
-    /// The `reason` field.
+    /// The `reason` field (omitted on upstream `failData` / `skipData` entries).
+    #[serde(default)]
     pub reason: String,
 }
 
@@ -83,6 +118,7 @@ mod tests {
                 group: "DEFAULT_GROUP".to_string(),
                 reason: "duplicate".to_string(),
             }],
+            skip_data: vec![],
         };
 
         let json = serde_json::to_string(&result).unwrap();
@@ -92,6 +128,22 @@ mod tests {
         let deserialized: ImportResult = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.success_count, 5);
         assert_eq!(deserialized.fail_data.len(), 1);
+    }
+
+    #[test]
+    fn test_import_result_upstream_wire_shape() {
+        let upstream = serde_json::json!({
+            "succCount": 3,
+            "skipCount": 1,
+            "failData": [{"dataId": "a.yml", "group": "G"}],
+            "skipData": [{"dataId": "b.yml", "group": "G"}]
+        });
+        let result: ImportResult = serde_json::from_value(upstream).unwrap();
+        assert_eq!(result.success_count, 3);
+        assert_eq!(result.skip_count, 1);
+        assert_eq!(result.fail_count, 1);
+        assert_eq!(result.fail_data[0].data_id, "a.yml");
+        assert_eq!(result.skip_data[0].data_id, "b.yml");
     }
 
     #[test]
