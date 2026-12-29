@@ -86,6 +86,20 @@ pub mod nullable_string {
     }
 }
 
+/// Deserialize upstream Jackson `null` into an empty Rust `String` without
+/// changing serialization (client-side DTOs keep emitting `""`).
+pub mod null_as_empty_string {
+    use serde::{Deserialize, Deserializer};
+
+    /// Accept JSON `null` or a string, mapping `null` to `String::default()`.
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<String, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+    }
+}
+
 fn deserialize_i64_from_string_or_number<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: serde::Deserializer<'de>,

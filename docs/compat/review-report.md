@@ -4340,6 +4340,19 @@ have different id", no semantic meaning). Final A/B: 8/8 scenarios pass on
 both sides, `CAPTURE_HEALTH=OK`, `MISMATCH=0`, beta admin HTTP exchanges
 `RAW_EQUAL`.
 
+**Client DTO null tolerance and regression follow-up.** The first `--full`
+run after the DTO alignment caught 10 `batata-maintainer-tests` failures:
+`batata-client`'s `ConfigAllInfo` / `ConfigBasicInfo` / `ConfigGrayInfo` and
+related DTOs used `#[serde(default)]` on `String` fields, which fails on
+JSON `null` (upstream Jackson default inclusion). Added
+`batata_api::serde_ext::null_as_empty_string` as a deserialize-only adapter
+for all optional config `String` fields in `batata-client`, plus contract
+tests for upstream JSON with nulls in `batata-client` and
+`batata-maintainer-client`. The two remaining failures were tests asserting
+the old Batata `config_get` after-delete behavior (`Ok(None)`); they now
+assert upstream's 404 error as the SDK client sees it. The full Rust
+maintainer suite passes after these fixes.
+
 **Validation.** `cargo fmt --check`, `git diff --check`, workspace
 `cargo check`, clippy on changed crates, `python3 scripts/compat_check.py`;
 unit tests `batata-api` (64), `batata-common` (186), `batata-config` (158),

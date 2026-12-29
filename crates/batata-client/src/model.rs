@@ -79,10 +79,16 @@ pub struct ConfigBasicInfo {
     /// Last modification timestamp (millis).
     pub modify_time: i64,
     /// Config description.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     pub desc: String,
     /// Comma-separated config tags.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     pub config_tags: String,
 }
 
@@ -100,16 +106,28 @@ pub struct ConfigAllInfo {
     pub group: String,
     /// Config content.
     pub content: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// MD5 hash of the config content.
     pub md5: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Namespace/tenant ID.
     pub tenant: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Owning application name.
     pub app_name: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Config type (e.g. "text", "yaml", "json").
     pub r#type: String,
     #[serde(default)]
@@ -118,28 +136,52 @@ pub struct ConfigAllInfo {
     #[serde(default)]
     /// Last modification timestamp (millis).
     pub modify_time: i64,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// User that created the config.
     pub create_user: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// IP that created the config.
     pub create_ip: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Config description.
     pub desc: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Usage tag of the config.
     pub r#use: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Effect scope of the config.
     pub effect: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Config schema (e.g. for form-based editing).
     pub schema: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Config tags.
     pub config_tags: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Encrypted data key, if the config is encrypted.
     pub encrypted_data_key: String,
 }
@@ -156,25 +198,46 @@ pub struct ConfigGrayInfo {
     #[serde(alias = "groupName")]
     /// Group name.
     pub group: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Config content.
     pub content: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// MD5 hash of the config content.
     pub md5: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Namespace/tenant ID.
     pub tenant: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Gray/beta release name.
     pub gray_name: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Gray release rule.
     pub gray_rule: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Source user.
     pub src_user: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Config type.
     pub r#type: String,
 }
@@ -196,22 +259,40 @@ pub struct ConfigHistoryBasicInfo {
     #[serde(alias = "groupName")]
     /// Group name.
     pub group: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Namespace/tenant ID.
     pub tenant: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Operation type.
     pub op_type: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Publish type.
     pub publish_type: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Gray/beta release name.
     pub gray_name: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Source user.
     pub src_user: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Source IP.
     pub src_ip: String,
     #[serde(default)]
@@ -235,37 +316,67 @@ pub struct ConfigHistoryDetailInfo {
     #[serde(alias = "groupName")]
     /// Group name.
     pub group: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Namespace/tenant ID.
     pub tenant: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Config content.
     pub content: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// MD5 hash of the config content.
     pub md5: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Owning application name.
     pub app_name: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Operation type.
     pub op_type: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Publish type.
     pub publish_type: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Gray/beta release name.
     pub gray_name: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Extended info.
     pub ext_info: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Optional publish operation message (Nacos 3.3.1).
     pub change_message: Option<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Source user.
     pub src_user: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Source IP.
     pub src_ip: String,
     #[serde(default)]
@@ -274,7 +385,10 @@ pub struct ConfigHistoryDetailInfo {
     #[serde(default)]
     /// Last modified timestamp (millis).
     pub last_modified_time: i64,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Encrypted data key, if the config is encrypted.
     pub encrypted_data_key: String,
 }
@@ -365,7 +479,10 @@ pub struct ClusterHealthResponse {
     #[serde(default)]
     /// Number of unhealthy members.
     pub unhealthy_count: usize,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Server status string.
     pub server_status: String,
     #[serde(default)]
@@ -417,10 +534,16 @@ pub use batata_api::model::Page;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceDetail {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Namespace ID.
     pub namespace_id: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Group name.
     pub group_name: String,
     #[serde(alias = "name", default)]
@@ -467,7 +590,10 @@ pub struct ServiceSelector {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClusterInfo {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Cluster name.
     pub name: String,
     #[serde(default)]
@@ -497,10 +623,16 @@ pub struct HealthChecker {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceListItem {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Service name.
     pub name: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Group name.
     pub group_name: String,
     #[serde(default)]
@@ -512,7 +644,10 @@ pub struct ServiceListItem {
     #[serde(default)]
     /// Healthy instance count.
     pub healthy_instance_count: u32,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Trigger flag.
     ///
     /// Upstream `ServiceView` models this as a `String` (it is frequently
@@ -527,13 +662,22 @@ pub struct ServiceListItem {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubscriberInfo {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Subscriber address.
     pub address: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Subscriber agent.
     pub agent: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Subscriber application name.
     pub app: String,
 }
@@ -542,7 +686,10 @@ pub struct SubscriberInfo {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstanceInfo {
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Instance IP.
     pub ip: String,
     #[serde(default)]
@@ -560,10 +707,16 @@ pub struct InstanceInfo {
     #[serde(default)]
     /// Whether the instance is ephemeral.
     pub ephemeral: bool,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Cluster name.
     pub cluster_name: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     /// Service name.
     pub service_name: String,
     #[serde(default)]
@@ -720,5 +873,20 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy.id, 9);
+    }
+}
+
+#[cfg(test)]
+mod upstream_null_field_contract_tests {
+    use super::ConfigGrayInfo;
+
+    #[test]
+    fn gray_info_accepts_upstream_null_fields() {
+        let upstream = r#"{"id":"1111974386834874368","namespaceId":"public","groupName":"DEFAULT_GROUP","dataId":"app.yaml","md5":"abc","type":null,"appName":"","createTime":0,"modifyTime":1798544593307,"desc":null,"configTags":null,"content":"v1","encryptedDataKey":null,"createUser":null,"createIp":null,"schema":null,"grayName":"beta","grayRule":"{\"type\":\"beta\"}"}"#;
+        let decoded: ConfigGrayInfo =
+            serde_json::from_str(upstream).expect("upstream gray JSON with nulls must deserialize");
+        assert_eq!(decoded.gray_name, "beta");
+        assert_eq!(decoded.r#type, "");
+        assert_eq!(decoded.content, "v1");
     }
 }

@@ -272,3 +272,22 @@ mod tests {
         assert_eq!(json["configId"], serde_json::json!(42));
     }
 }
+
+#[cfg(test)]
+mod upstream_null_field_contract_tests {
+    use super::{ConfigBasicInfo, ConfigDetailInfo};
+
+    #[test]
+    fn detail_info_accepts_upstream_null_fields() {
+        let upstream = r#"{"id":"1111974386834874368","namespaceId":"public","groupName":"DEFAULT_GROUP","dataId":"app.yaml","md5":"abc","type":null,"appName":"","createTime":0,"modifyTime":1798544593307,"desc":null,"configTags":null,"content":"v1","encryptedDataKey":null,"createUser":null,"createIp":null,"schema":null}"#;
+        let decoded: ConfigDetailInfo = serde_json::from_str(upstream)
+            .expect("upstream detail JSON with nulls must deserialize");
+        assert_eq!(decoded.content, "v1");
+        assert_eq!(decoded.config_basic_info.r#type, "");
+        assert_eq!(decoded.schema, "");
+
+        let basic: ConfigBasicInfo = serde_json::from_str(upstream).unwrap();
+        assert_eq!(basic.desc, "");
+        assert_eq!(basic.app_name, "");
+    }
+}

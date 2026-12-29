@@ -55,9 +55,9 @@ async fn test_config_export_import() {
     // Delete the original config
     client.config_delete(&data_id, group, ns).await.unwrap();
 
-    // Verify it is gone
-    let gone = client.config_get(&data_id, group, ns).await.unwrap();
-    assert!(gone.is_none(), "Config should be deleted before import");
+    // Verify it is gone (upstream GET /v3/admin/cs/config 404s when absent).
+    let gone = client.config_get(&data_id, group, ns).await;
+    assert!(gone.is_err(), "Config should be deleted before import");
 
     // Import the ZIP back with OVERWRITE policy
     let import_result = client
@@ -134,11 +134,11 @@ async fn test_config_batch_delete() {
         client.config_delete(&data_id_2, group, ns).await.unwrap();
     }
 
-    // Verify both are gone
-    let gone1 = client.config_get(&data_id_1, group, ns).await.unwrap();
-    let gone2 = client.config_get(&data_id_2, group, ns).await.unwrap();
-    assert!(gone1.is_none(), "Config 1 should be deleted");
-    assert!(gone2.is_none(), "Config 2 should be deleted");
+    // Verify both are gone (upstream GET /v3/admin/cs/config 404s when absent).
+    let gone1 = client.config_get(&data_id_1, group, ns).await;
+    let gone2 = client.config_get(&data_id_2, group, ns).await;
+    assert!(gone1.is_err(), "Config 1 should be deleted");
+    assert!(gone2.is_err(), "Config 2 should be deleted");
 }
 
 // ==================== Config Clone ====================
