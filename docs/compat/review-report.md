@@ -4278,10 +4278,11 @@ publish/query/remove/batch-listen handlers. The main gaps found and fixed:
    query+form binding (`parse_admin_params`) and upstream validation order.
    Gray query/delete validate trimmed `grayName` but look up/delete the raw
    value. `GET /v3/admin/cs/config` returns `ConfigDetailInfo` with `schema`
-   added; empty optional fields are omitted like upstream Jackson NON_NULL
-   (`desc`, `configTags`, `type`, `appName`, `encryptedDataKey`, `createIp`,
-   `createUser`), and gray rows leave `schema` absent because
-   `config_info_gray` has no schema column.
+   added; optional fields are always emitted and empty Rust strings serialize
+   as JSON `null` like upstream Jackson's default inclusion (`desc`,
+   `configTags`, `type`, `encryptedDataKey`, `createIp`, `createUser`,
+   `schema`), while `appName` stays `""` and gray rows leave `schema` null
+   because `config_info_gray` has no schema column.
 3. **Gray publish/CAS/history.** Beta (header `betaIps`) and tag (form `tag`,
    grayName `tag_<raw>`) branches of `POST /config`, tagv2 override
    (`grayMatchRuleExp`), rule version/format errors (20012/20011), max-count
@@ -4321,9 +4322,28 @@ official `nacos-maintainer-client` (`publishConfig` → `publishBetaConfig` →
 `ConfigGrayInfo`/beta responses; contracts/READMEs in
 `compat/nacos/gray-contract/` and `compat/nacos/sdk-diff/` updated.
 
+**sdk-diff A/B findings and fixes.** Running the full container A/B against
+upstream Nacos `v3.3.1` surfaced a real wire-shape divergence in
+`GET /v3/admin/cs/config/beta`: Jackson's default inclusion emits nullable
+`ConfigGrayInfo` fields (`type`, `desc`, `configTags`, `encryptedDataKey`,
+`createUser`, `createIp`, `schema`) as explicit `null` and `appName` as `""`,
+whereas Batata had omitted empty strings. Added
+`batata_api::serde_ext::nullable_string` and applied it to both server and
+maintainer-client DTOs; aligned the gray row mapping with upstream
+`ConfigInfoGrayWrapperRowMapper` (`createTime=0`, `createIp=null`). The other
+difference was an upstream cache-cold timing race in `config-listener`
+(upstream `ConfigCacheService` is populated asynchronously after publish);
+the scenario now warms both SDK and server caches before registering the
+listener. Analyzer normalization treats `id` and `modifyTime` as dynamic per
+upstream's `ConfigBasicInfo.id` Javadoc ("Different storage datasource will
+have different id", no semantic meaning). Final A/B: 8/8 scenarios pass on
+both sides, `CAPTURE_HEALTH=OK`, `MISMATCH=0`, beta admin HTTP exchanges
+`RAW_EQUAL`.
+
 **Validation.** `cargo fmt --check`, `git diff --check`, workspace
-`cargo check`, `python3 scripts/compat_check.py`; unit tests `batata-common`
-(186), `batata-config` (157), `batata-persistence` (81), `batata-server-common`,
-`batata-maintainer-client`, `api_config_model_contract` (2); live standalone
+`cargo check`, clippy on changed crates, `python3 scripts/compat_check.py`;
+unit tests `batata-api` (64), `batata-common` (186), `batata-config` (158),
+`batata-persistence` (81), `batata-server-common`, `batata-maintainer-client`
+(55), `batata-console` (72), `api_config_model_contract` (3); live standalone
 run of `NacosConfigGrayProtocolTest` 6/6 pass against the rebuilt debug
-server; local run of all 8 `sdk-diff` curated scenarios pass.
+server; container A/B `sdk-diff` 8/8 pass with `MISMATCH=0`.

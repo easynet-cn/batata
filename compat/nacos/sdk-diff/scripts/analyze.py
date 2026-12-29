@@ -44,7 +44,11 @@ PLANES = ("nacos-http", "sdk-grpc")
 # exists to surface.
 DYNAMIC_KEYS = {
     "requestid", "connectionid", "clientip", "lastreftime",
-    "seq", "ts", "timestamp", "lastmodified",
+    "seq", "ts", "timestamp", "lastmodified", "modifytime",
+    # Upstream ConfigBasicInfo.id Javadoc: "Different storage datasource will
+    # have different id" and "no actual meanings for usage"; it is an opaque
+    # auto-generated row id, not a protocol-semantic value.
+    "id",
 }
 
 # Values whose *prefix* is semantic but whose generated suffix is per-run.

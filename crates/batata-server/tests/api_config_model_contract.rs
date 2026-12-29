@@ -97,3 +97,39 @@ fn api_facade_config_detail_info_flattens_inherited_metadata_once() {
     assert_eq!(decoded.config_basic_info.config_tags, "tag1,tag2");
     assert_eq!(decoded.content, "key: value");
 }
+
+#[test]
+fn api_facade_gray_info_emits_upstream_null_fields() {
+    use batata_server::api::config::model::{ConfigDetailInfo, ConfigGrayInfo};
+
+    // Upstream Nacos 3.3.1 ConfigOpenApiController#getBetaConfig serializes
+    // ConfigGrayInfo with Jackson's default inclusion: unset optional strings
+    // are explicit JSON nulls, while appName is "".
+    let upstream = r#"{"id":"1111974386834874368","namespaceId":"public","groupName":"DEFAULT_GROUP","dataId":"app.yaml","md5":"abc","type":null,"appName":"","createTime":0,"modifyTime":1798544593307,"desc":null,"configTags":null,"content":"v1","encryptedDataKey":null,"createUser":null,"createIp":null,"schema":null,"grayName":"beta","grayRule":"{\"type\":\"beta\"}"}"#;
+    let decoded: ConfigGrayInfo =
+        serde_json::from_str(upstream).expect("upstream gray JSON with nulls must deserialize");
+    assert_eq!(decoded.gray_name, "beta");
+    assert_eq!(decoded.config_detail_info.config_basic_info.app_name, "");
+    assert_eq!(decoded.config_detail_info.schema, "");
+
+    let round_trip = serde_json::to_value(&decoded).expect("gray info must serialize");
+    for field in [
+        "type",
+        "desc",
+        "configTags",
+        "encryptedDataKey",
+        "createUser",
+        "createIp",
+        "schema",
+    ] {
+        assert!(
+            round_trip.get(field).is_some_and(|v| v.is_null()),
+            "upstream emits {field} as explicit null: {round_trip}"
+        );
+    }
+    assert_eq!(round_trip.get("appName"), Some(&serde_json::json!("")));
+
+    let empty_detail = ConfigDetailInfo::default();
+    let empty_json = serde_json::to_value(&empty_detail).unwrap();
+    assert!(empty_json.get("schema").is_some_and(|v| v.is_null()));
+}

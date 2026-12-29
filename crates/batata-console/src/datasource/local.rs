@@ -85,7 +85,8 @@ fn gray_detail_from_storage(gray: batata_persistence::ConfigGrayStorageData) -> 
                 md5: gray.md5,
                 r#type: String::new(),
                 app_name: gray.app_name,
-                create_time: gray.created_time,
+                // Upstream gray row mapper leaves createTime 0 and createIp null.
+                create_time: 0,
                 modify_time: gray.modified_time,
                 desc: String::new(),
                 config_tags: String::new(),
@@ -93,7 +94,7 @@ fn gray_detail_from_storage(gray: batata_persistence::ConfigGrayStorageData) -> 
             content: gray.content,
             encrypted_data_key: gray.encrypted_data_key,
             create_user: gray.src_user,
-            create_ip: gray.src_ip,
+            create_ip: String::new(),
             schema: String::new(),
         },
         gray_name: gray.gray_name,
@@ -1413,12 +1414,13 @@ mod tests {
             data_id: "gray.yaml".to_string(),
             ..Default::default()
         });
-        // Gray storage has no desc/configTags columns; upstream leaves them
-        // null and Jackson NON_NULL omits them from the gray wire response.
-        let empty_json = serde_json::to_string(&info).unwrap();
-        assert!(!empty_json.contains("\"desc\""));
-        assert!(!empty_json.contains("\"configTags\""));
-        assert!(!empty_json.contains("\"schema\""));
+        // Gray storage has no desc/configTags/schema values; upstream Jackson
+        // default inclusion emits those fields as explicit JSON nulls.
+        let empty_json: serde_json::Value = serde_json::to_value(&info).unwrap();
+        assert!(empty_json.get("desc").is_some_and(|v| v.is_null()));
+        assert!(empty_json.get("configTags").is_some_and(|v| v.is_null()));
+        assert!(empty_json.get("schema").is_some_and(|v| v.is_null()));
+        assert_eq!(empty_json.get("appName"), Some(&serde_json::json!("")));
 
         // When inherited metadata is populated it must be flattened once, not
         // duplicated by ConfigDetailInfo.

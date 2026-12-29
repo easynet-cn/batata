@@ -94,6 +94,12 @@ public final class CuratedScenarios {
         scenario("config-listener", () -> {
             String dataId = "sdkdiff-curated-listen";
             config.publishConfig(dataId, GROUP, "v1");
+            // Warm both the SDK's local md5 cache and upstream's asynchronous
+            // ConfigCacheService dump before registering the listener. Without
+            // this, upstream's cache-cold batch-listen response is a timing
+            // race (md5="" vs v1 md5) rather than a protocol difference.
+            config.getConfig(dataId, GROUP, 3_000);
+            Thread.sleep(1_000);
             CountDownLatch latch = new CountDownLatch(1);
             AtomicReference<String> seen = new AtomicReference<>();
             Listener listener = new Listener() {

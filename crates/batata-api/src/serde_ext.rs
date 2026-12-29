@@ -57,6 +57,35 @@ pub mod flex_i64 {
     }
 }
 
+/// Upstream Nacos DTOs use Jackson's default inclusion: nullable `String`
+/// fields are always present on the wire, serialized as `null` when unset
+/// (for example `ConfigDetailInfo#schema`, `ConfigBasicInfo#desc` and
+/// `ConfigBasicInfo#type` on a gray row). batata keeps `String` in Rust but
+/// emits `null` for the empty value and accepts `null` on input.
+pub mod nullable_string {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Serialize an empty Rust string as JSON `null`, otherwise as a string.
+    pub fn serialize<S>(value: &str, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if value.is_empty() {
+            serializer.serialize_none()
+        } else {
+            serializer.serialize_str(value)
+        }
+    }
+
+    /// Deserialize JSON `null` or a string into a Rust `String`.
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<String, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+    }
+}
+
 fn deserialize_i64_from_string_or_number<'de, D>(deserializer: D) -> Result<i64, D::Error>
 where
     D: serde::Deserializer<'de>,

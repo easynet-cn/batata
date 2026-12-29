@@ -24,20 +24,20 @@ pub struct ConfigBasicInfo {
     /// The MD5 checksum of the config content.
     pub md5: String,
     /// The config content type.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub r#type: String,
-    /// The associated application name.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// The associated application name. Upstream emits `""` when unset.
+    #[serde(default)]
     pub app_name: String,
     /// The creation time in milliseconds.
     pub create_time: i64,
     /// The last modification time in milliseconds.
     pub modify_time: i64,
     /// The config description.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub desc: String,
     /// Comma-separated config tags.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub config_tags: String,
 }
 
@@ -82,16 +82,16 @@ pub struct ConfigDetailInfo {
     /// The config content.
     pub content: String,
     /// The encrypted data key.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub encrypted_data_key: String,
     /// The user who created the config.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub create_user: String,
     /// The IP the config was created from.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub create_ip: String,
     /// The config schema.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub schema: String,
 }
 

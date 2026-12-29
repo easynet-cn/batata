@@ -24,7 +24,8 @@ pub struct ConfigBasicInfo {
     pub data_id: String,
     /// The `md5` field.
     pub md5: String,
-    /// The `type` field.
+    /// The `type` field (null when unset upstream).
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub r#type: String,
     /// The `app_name` field.
     pub app_name: String,
@@ -33,10 +34,10 @@ pub struct ConfigBasicInfo {
     /// The `modify_time` field.
     pub modify_time: i64,
     /// The `desc` field.
-    #[serde(default)]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub desc: String,
     /// The `configTags` field.
-    #[serde(default)]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub config_tags: String,
 }
 
@@ -50,16 +51,16 @@ pub struct ConfigDetailInfo {
     /// The `content` field.
     pub content: String,
     /// The `encrypted_data_key` field.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub encrypted_data_key: String,
     /// The `create_user` field.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub create_user: String,
     /// The `create_ip` field.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub create_ip: String,
     /// The `schema` field (upstream `ConfigDetailInfo#schema`, null when unset).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub schema: String,
 }
 

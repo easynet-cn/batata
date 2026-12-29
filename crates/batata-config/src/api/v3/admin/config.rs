@@ -1540,7 +1540,9 @@ fn to_config_gray_info(gray: &ConfigGrayStorageData) -> ConfigGrayInfo {
                 md5: gray.md5.clone(),
                 r#type: String::new(),
                 app_name: gray.app_name.clone(),
-                create_time: gray.created_time,
+                // Upstream ConfigInfoGrayWrapperRowMapper leaves createTime
+                // unset (0) and never maps src_ip into createIp (null).
+                create_time: 0,
                 modify_time: gray.modified_time,
                 desc: String::new(),
                 config_tags: String::new(),
@@ -1548,9 +1550,9 @@ fn to_config_gray_info(gray: &ConfigGrayStorageData) -> ConfigGrayInfo {
             content: gray.content.clone(),
             encrypted_data_key: gray.encrypted_data_key.clone(),
             create_user: gray.src_user.clone(),
-            create_ip: gray.src_ip.clone(),
+            create_ip: String::new(),
             // config_info_gray has no schema column; upstream leaves it null
-            // and Jackson NON_NULL omits it from the response.
+            // (Jackson default inclusion emits an explicit JSON null).
             schema: String::new(),
         },
         gray_name: gray.gray_name.clone(),
