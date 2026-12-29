@@ -233,6 +233,43 @@ impl RocksStateMachine {
         }
     }
 
+    /// Build gray history `ext_info` (upstream `getExtInfoFromGrayInfo`).
+    fn gray_history_ext_info(gray_name: &str, gray_rule: &str, src_user: &str) -> String {
+        let mut node = serde_json::Map::new();
+        if !gray_name.is_empty() {
+            node.insert(
+                "gray_name".to_string(),
+                serde_json::Value::String(gray_name.to_string()),
+            );
+        }
+        if !src_user.is_empty() {
+            node.insert(
+                "src_user".to_string(),
+                serde_json::Value::String(src_user.to_string()),
+            );
+        }
+        if !gray_rule.trim().is_empty()
+            && let Ok(serde_json::Value::Object(parsed)) =
+                serde_json::from_str::<serde_json::Value>(gray_rule)
+        {
+            let mut rule_node = serde_json::Map::new();
+            for key in ["type", "expr", "version", "priority"] {
+                if let Some(value) = parsed.get(key) {
+                    let text = value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.to_string());
+                    rule_node.insert(key.to_string(), serde_json::Value::String(text));
+                }
+            }
+            node.insert(
+                "gray_rule".to_string(),
+                serde_json::Value::String(serde_json::Value::Object(rule_node).to_string()),
+            );
+        }
+        serde_json::Value::Object(node).to_string()
+    }
+
     // Gray config operations
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_config_gray_publish(
@@ -248,64 +285,57 @@ impl RocksStateMachine {
         src_user: Option<String>,
         src_ip: Option<String>,
         cas_md5: Option<String>,
+        history_id: i64,
         now_ms: i64,
     ) -> RaftResponse {
         let key = Self::config_gray_key(data_id, group, tenant, gray_name);
         let md5_val = const_hex::encode(md5::Md5::digest(content.as_bytes()));
 
-        // CAS check: if cas_md5 provided, verify current gray MD5 matches
-        if let Some(ref expected_md5) = cas_md5 {
-            let cf = self.cf_config_gray();
-            match self.db.get_cf(cf, key.as_bytes()) {
-                Ok(Some(bytes)) => {
-                    match bincode::deserialize::<StoredConfigGray>(&bytes) {
-                        Ok(existing) => {
-                            let current_md5 = existing.md5.as_str();
-                            if current_md5 != expected_md5.as_str() {
-                                return RaftResponse::failure(format!(
-                                    "CAS conflict: expected md5={}, actual md5={}",
-                                    expected_md5, current_md5
-                                ));
-                            }
-                        }
-                        Err(e) => {
-                            // A corrupt existing record must not be treated as a
-                            // passing CAS: that would let a write overwrite real
-                            // gray config data. Fail closed, matching the
-                            // non-gray config path (`apply_config_publish`).
-                            return RaftResponse::failure(format!(
-                                "Failed to decode existing gray config: {}",
-                                e
-                            ));
-                        }
+        // Read existing exact gray row once: used for CAS and update history.
+        let existing: Option<StoredConfigGray> =
+            match self.db.get_cf(self.cf_config_gray(), key.as_bytes()) {
+                Ok(Some(bytes)) => match bincode::deserialize::<StoredConfigGray>(&bytes) {
+                    Ok(stored) => Some(stored),
+                    Err(e) => {
+                        return RaftResponse::failure(format!(
+                            "Failed to decode existing gray config: {}",
+                            e
+                        ));
                     }
-                }
-                Ok(None) => {
-                    if !expected_md5.is_empty() {
-                        return RaftResponse::failure(
-                            "CAS conflict: gray config does not exist".to_string(),
-                        );
-                    }
-                }
-                Err(e) => {
-                    return RaftResponse::failure(format!("CAS check failed: {}", e));
-                }
-            }
+                },
+                Ok(None) => None,
+                Err(e) => return RaftResponse::failure(format!("CAS check failed: {}", e)),
+            };
+
+        // Upstream `insertOrUpdateGrayCas` inserts a missing row even when
+        // casMd5 is supplied; CAS only guards updates of an existing row.
+        if let (Some(expected_md5), Some(ex)) = (&cas_md5, &existing)
+            && !ex.md5.is_empty()
+            && ex.md5 != *expected_md5
+        {
+            return RaftResponse::failure(format!(
+                "CAS conflict: expected md5={}, actual md5={}",
+                expected_md5, ex.md5
+            ));
         }
 
+        let created_time = existing
+            .as_ref()
+            .map(|ex| ex.created_time)
+            .unwrap_or(now_ms);
         let stored = StoredConfigGray {
             data_id: data_id.to_string(),
             group: group.to_string(),
             tenant: tenant.to_string(),
             content: content.to_string(),
-            md5: md5_val,
-            app_name: app_name.unwrap_or_default(),
+            md5: md5_val.clone(),
+            app_name: app_name.clone().unwrap_or_default(),
             gray_name: gray_name.to_string(),
             gray_rule: gray_rule.to_string(),
-            encrypted_data_key: encrypted_data_key.unwrap_or_default(),
-            src_user: src_user.unwrap_or_default(),
-            src_ip: src_ip.unwrap_or_default(),
-            created_time: now_ms,
+            encrypted_data_key: encrypted_data_key.clone().unwrap_or_default(),
+            src_user: src_user.clone().unwrap_or_default(),
+            src_ip: src_ip.clone().unwrap_or_default(),
+            created_time,
             modified_time: now_ms,
         };
         let encoded = match bincode::serialize(&stored) {
@@ -313,12 +343,60 @@ impl RocksStateMachine {
             Err(e) => return RaftResponse::failure(format!("encode error: {}", e)),
         };
 
-        match self.db.put_cf_opt(
-            self.cf_config_gray(),
-            key.as_bytes(),
-            encoded,
-            &self.write_opts,
-        ) {
+        let (history_content, history_md5, history_app, history_enc_key, ext_info) = match &existing
+        {
+            Some(ex) => (
+                ex.content.clone(),
+                ex.md5.clone(),
+                ex.app_name.clone(),
+                ex.encrypted_data_key.clone(),
+                Self::gray_history_ext_info(gray_name, &ex.gray_rule, &ex.src_user),
+            ),
+            None => (
+                content.to_string(),
+                md5_val,
+                app_name.clone().unwrap_or_default(),
+                encrypted_data_key.clone().unwrap_or_default(),
+                Self::gray_history_ext_info(
+                    gray_name,
+                    gray_rule,
+                    src_user.as_deref().unwrap_or(""),
+                ),
+            ),
+        };
+        let history = StoredConfigHistory {
+            id: history_id,
+            data_id: data_id.to_string(),
+            group: group.to_string(),
+            tenant: tenant.to_string(),
+            content: history_content,
+            md5: history_md5,
+            app_name: history_app,
+            src_user,
+            src_ip,
+            op_type: if existing.is_some() { "U" } else { "I" }.to_string(),
+            publish_type: "gray".to_string(),
+            gray_name: gray_name.to_string(),
+            ext_info,
+            encrypted_data_key: history_enc_key,
+            created_time: now_ms,
+            modified_time: now_ms,
+        };
+        let history_encoded = match bincode::serialize(&history) {
+            Ok(b) => b,
+            Err(e) => return RaftResponse::failure(format!("history encode error: {}", e)),
+        };
+
+        let history_key = Self::config_history_key(data_id, group, tenant, history_id as u64);
+        let mut batch = rocksdb::WriteBatch::default();
+        batch.put_cf(self.cf_config_gray(), key.as_bytes(), encoded);
+        batch.put_cf(
+            self.cf_config_history(),
+            history_key.as_bytes(),
+            history_encoded,
+        );
+
+        match self.db.write_opt(batch, &self.write_opts) {
             Ok(_) => {
                 debug!("Gray config published: {}", key);
                 RaftResponse::success()
@@ -330,58 +408,116 @@ impl RocksStateMachine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_config_gray_remove(
         &self,
         data_id: &str,
         group: &str,
         tenant: &str,
         gray_name: &str,
+        src_user: &str,
+        src_ip: &str,
+        history_id: i64,
+        now_ms: i64,
     ) -> RaftResponse {
         let cf = self.cf_config_gray();
+        let mut batch = rocksdb::WriteBatch::default();
+        let mut removed: Vec<StoredConfigGray> = Vec::new();
 
         // If gray_name is specified, delete only that specific gray config
         if !gray_name.is_empty() {
             let key = Self::config_gray_key(data_id, group, tenant, gray_name);
-            match self.db.delete_cf_opt(cf, key.as_bytes(), &self.write_opts) {
-                Ok(_) => {
-                    debug!("Gray config removed: {}", key);
-                    return RaftResponse::success();
-                }
-                Err(e) => {
-                    error!("Failed to remove gray config: {}", e);
-                    return RaftResponse::failure(format!("Failed to remove gray config: {}", e));
-                }
-            }
-        }
-
-        // Scan and delete all gray configs for this data_id/group/tenant
-        let prefix = format!("{}@@{}@@{}@@", tenant, group, data_id);
-
-        let mut keys_to_delete = Vec::new();
-        let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
-        for item in iter {
-            match item {
-                Ok((key, _)) => {
-                    let key_str = String::from_utf8_lossy(&key);
-                    if !key_str.starts_with(&prefix) {
-                        break;
+            match self.db.get_cf(cf, key.as_bytes()) {
+                Ok(Some(bytes)) => match bincode::deserialize::<StoredConfigGray>(&bytes) {
+                    Ok(existing) => {
+                        batch.delete_cf(cf, key.as_bytes());
+                        removed.push(existing);
                     }
-                    keys_to_delete.push(key.to_vec());
-                }
+                    Err(e) => {
+                        return RaftResponse::failure(format!(
+                            "Failed to decode gray config to remove: {}",
+                            e
+                        ));
+                    }
+                },
+                Ok(None) => return RaftResponse::success(),
                 Err(e) => {
-                    error!("Failed to iterate gray configs: {}", e);
-                    return RaftResponse::failure(format!("Failed to iterate gray configs: {}", e));
+                    return RaftResponse::failure(format!(
+                        "Failed to read gray config to remove: {}",
+                        e
+                    ));
+                }
+            }
+        } else {
+            // Scan and delete all gray configs for this data_id/group/tenant
+            let prefix = format!("{}@@{}@@{}@@", tenant, group, data_id);
+            let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
+            for item in iter {
+                match item {
+                    Ok((key, value)) => {
+                        let key_str = String::from_utf8_lossy(&key);
+                        if !key_str.starts_with(&prefix) {
+                            break;
+                        }
+                        if let Ok(existing) = bincode::deserialize::<StoredConfigGray>(&value) {
+                            removed.push(existing);
+                        }
+                        batch.delete_cf(cf, key.as_ref());
+                    }
+                    Err(e) => {
+                        error!("Failed to iterate gray configs: {}", e);
+                        return RaftResponse::failure(format!(
+                            "Failed to iterate gray configs: {}",
+                            e
+                        ));
+                    }
                 }
             }
         }
 
-        if keys_to_delete.is_empty() {
+        if removed.is_empty() {
             return RaftResponse::success();
         }
 
-        let mut batch = rocksdb::WriteBatch::default();
-        for key in &keys_to_delete {
-            batch.delete_cf(cf, key);
+        // Record gray delete history (publish_type=gray, op_type=D) atomically
+        // with the deletions. Explicit single-row deletes use the log index as
+        // the history id; multi-row extension deletes derive unique ids.
+        for (index, existing) in removed.iter().enumerate() {
+            let history_id = if removed.len() == 1 {
+                history_id
+            } else {
+                history_id.saturating_mul(64).saturating_add(index as i64)
+            };
+            let history = StoredConfigHistory {
+                id: history_id,
+                data_id: data_id.to_string(),
+                group: group.to_string(),
+                tenant: tenant.to_string(),
+                content: existing.content.clone(),
+                md5: existing.md5.clone(),
+                app_name: existing.app_name.clone(),
+                src_user: Some(src_user.to_string()),
+                src_ip: Some(src_ip.to_string()),
+                op_type: "D".to_string(),
+                publish_type: "gray".to_string(),
+                gray_name: existing.gray_name.clone(),
+                ext_info: Self::gray_history_ext_info(
+                    &existing.gray_name,
+                    &existing.gray_rule,
+                    &existing.src_user,
+                ),
+                encrypted_data_key: existing.encrypted_data_key.clone(),
+                created_time: now_ms,
+                modified_time: now_ms,
+            };
+            let history_key = Self::config_history_key(data_id, group, tenant, history_id as u64);
+            let encoded = match bincode::serialize(&history) {
+                Ok(b) => b,
+                Err(e) => {
+                    return RaftResponse::failure(format!("history encode error: {}", e));
+                }
+            };
+            batch.put_cf(self.cf_config_history(), history_key.as_bytes(), encoded);
         }
 
         match self.db.write_opt(batch, &self.write_opts) {
@@ -391,7 +527,7 @@ impl RocksStateMachine {
                     tenant,
                     group,
                     data_id,
-                    keys_to_delete.len()
+                    removed.len()
                 );
                 RaftResponse::success()
             }

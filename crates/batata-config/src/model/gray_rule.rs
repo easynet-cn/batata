@@ -18,6 +18,8 @@ pub mod rule_type {
     pub const BETA: &str = "beta";
     /// Tag (label-based) rule type.
     pub const TAG: &str = "tag";
+    /// Tag v2 (expression-based) rule type.
+    pub const TAG_V2: &str = "tagv2";
     /// Percentage (traffic-based) rule type.
     pub const PERCENTAGE: &str = "percentage";
     /// IP range (CIDR-based) rule type.
@@ -26,13 +28,15 @@ pub mod rule_type {
 
 /// Gray rule version
 pub const GRAY_RULE_VERSION: &str = "1.0.0";
+/// Multi-tag (tagv2) rule version.
+pub const TAG_V2_MULTI_VERSION: &str = "1.1.0";
 
 /// Label keys for client matching
 pub mod labels {
     /// Label key for the client IP address.
     pub const CLIENT_IP: &str = "ClientIp";
-    /// Label key for the VIP server tag.
-    pub const VIP_SERVER_TAG: &str = "vipServerTag";
+    /// Label key for the VIP server tag (upstream `Constants.VIPSERVER_TAG`).
+    pub const VIP_SERVER_TAG: &str = "Vipserver-Tag";
     /// Label key for the application name.
     pub const APP_NAME: &str = "appName";
     /// Label key for the cluster name.
@@ -133,17 +137,15 @@ impl BetaGrayRule {
     pub const PRIORITY: i32 = i32::MAX;
 
     /// Creates a new gray rule from an expression and a priority.
+    ///
+    /// Mirrors upstream `BetaGrayRule#parse`: split on `,` without trimming or
+    /// dropping entries, and never report a parse failure.
     pub fn new(expr: &str, priority: i32) -> Self {
-        let ips: HashSet<String> = expr
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let valid = !ips.is_empty();
+        let ips: HashSet<String> = expr.split(',').map(str::to_string).collect();
         Self {
             ips,
             priority,
-            valid,
+            valid: true,
         }
     }
 }
@@ -182,13 +184,14 @@ impl TagGrayRule {
     pub const PRIORITY: i32 = i32::MAX - 1;
 
     /// Creates a new gray rule from an expression and a priority.
+    ///
+    /// Mirrors upstream `TagGrayRule#parse`: the raw expression is stored
+    /// verbatim (no trimming).
     pub fn new(expr: &str, priority: i32) -> Self {
-        let tag = expr.trim().to_string();
-        let valid = !tag.is_empty();
         Self {
-            tag,
+            tag: expr.to_string(),
             priority,
-            valid,
+            valid: !expr.trim().is_empty(),
         }
     }
 }
@@ -227,11 +230,14 @@ impl PercentageGrayRule {
     pub const PRIORITY: i32 = i32::MAX - 2;
 
     /// Creates a new gray rule from an expression and a priority.
+    ///
+    /// Batata extension: `0` is accepted (matches no clients) while any
+    /// unparsable value or value above 100 is invalid.
     pub fn new(expr: &str, priority: i32) -> Self {
-        let percentage = expr.trim().parse::<u8>().unwrap_or(0);
-        let valid = percentage > 0 && percentage <= 100;
+        let parsed = expr.trim().parse::<u8>().ok();
+        let valid = parsed.is_some_and(|percentage| percentage <= 100);
         Self {
-            percentage,
+            percentage: parsed.unwrap_or(0),
             priority,
             valid,
         }
@@ -390,43 +396,221 @@ impl GrayRule for IpRangeGrayRule {
     }
 }
 
+/// Validation error for a persisted gray rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GrayRuleValidationError {
+    /// Unknown `(type, version)` pair — upstream `CONFIG_GRAY_VERSION_INVALID` (20012).
+    UnknownTypeOrVersion,
+    /// Parsed `(type, version)` but the expression is malformed — upstream
+    /// `CONFIG_GRAY_RULE_FORMAT_INVALID` (20011).
+    InvalidFormat,
+}
+
+/// Upstream `AbstractTagMatchGrayRule.KEY_PATTERN`: `[a-zA-Z0-9-_:\.]+`.
+fn is_valid_tag_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+}
+
+/// Parse `key=value1,value2`; returns `(key, values)` or `None` when malformed.
+fn parse_tag_item(item: &str) -> Option<(String, HashSet<String>)> {
+    let parts: Vec<&str> = item.split('=').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    let key = parts[0].trim();
+    let raw_values = parts[1].trim();
+    if !is_valid_tag_token(key) || raw_values.is_empty() {
+        return None;
+    }
+    let mut values = HashSet::new();
+    for value in raw_values.split(',') {
+        let value = value.trim();
+        if !is_valid_tag_token(value) {
+            return None;
+        }
+        values.insert(value.to_string());
+    }
+    if values.is_empty() {
+        return None;
+    }
+    Some((key.to_string(), values))
+}
+
+/// tagv2 single-tag match rule (`key=value1,value2`, version 1.0.0).
+#[derive(Clone, Debug)]
+pub struct SingleTagMatchGrayRule {
+    tag_key: String,
+    tag_values: HashSet<String>,
+    priority: i32,
+    valid: bool,
+}
+
+impl SingleTagMatchGrayRule {
+    /// Creates a tagv2 single-tag rule from an expression and priority.
+    pub fn new(expr: &str, priority: i32) -> Self {
+        match parse_tag_item(expr.trim()) {
+            Some((tag_key, tag_values)) => Self {
+                tag_key,
+                tag_values,
+                priority,
+                valid: true,
+            },
+            None => Self {
+                tag_key: String::new(),
+                tag_values: HashSet::new(),
+                priority,
+                valid: false,
+            },
+        }
+    }
+}
+
+impl GrayRule for SingleTagMatchGrayRule {
+    fn matches(&self, labels: &HashMap<String, String>) -> bool {
+        if !self.valid {
+            return false;
+        }
+        labels
+            .get(&self.tag_key)
+            .is_some_and(|value| self.tag_values.contains(value))
+    }
+
+    fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    fn rule_type(&self) -> &str {
+        rule_type::TAG_V2
+    }
+
+    fn priority(&self) -> i32 {
+        self.priority
+    }
+}
+
+/// tagv2 multi-tag match rule (`a=x && b=y || c=z`, version 1.1.0).
+#[derive(Clone, Debug)]
+pub struct MultiTagMatchGrayRule {
+    /// DNF groups: OR of AND-ed item groups.
+    groups: Vec<Vec<(String, HashSet<String>)>>,
+    priority: i32,
+    valid: bool,
+}
+
+impl MultiTagMatchGrayRule {
+    /// Creates a tagv2 multi-tag rule from an expression and priority.
+    pub fn new(expr: &str, priority: i32) -> Self {
+        let invalid = Self {
+            groups: Vec::new(),
+            priority,
+            valid: false,
+        };
+        let expr = expr.trim();
+        if expr.is_empty() {
+            return invalid;
+        }
+        let mut groups = Vec::new();
+        for or_group in expr.split("||") {
+            let or_group = or_group.trim();
+            if or_group.is_empty() {
+                return invalid;
+            }
+            let mut items = Vec::new();
+            let mut keys = HashSet::new();
+            for and_item in or_group.split("&&") {
+                let and_item = and_item.trim();
+                if and_item.is_empty() {
+                    return invalid;
+                }
+                let Some((key, values)) = parse_tag_item(and_item) else {
+                    return invalid;
+                };
+                // Duplicate key within one AND group is a syntax error upstream.
+                if !keys.insert(key.clone()) {
+                    return invalid;
+                }
+                items.push((key, values));
+            }
+            groups.push(items);
+        }
+        Self {
+            groups,
+            priority,
+            valid: true,
+        }
+    }
+}
+
+impl GrayRule for MultiTagMatchGrayRule {
+    fn matches(&self, labels: &HashMap<String, String>) -> bool {
+        if !self.valid {
+            return false;
+        }
+        self.groups.iter().any(|group| {
+            group
+                .iter()
+                .all(|(key, values)| labels.get(key).is_some_and(|value| values.contains(value)))
+        })
+    }
+
+    fn is_valid(&self) -> bool {
+        self.valid
+    }
+
+    fn rule_type(&self) -> &str {
+        rule_type::TAG_V2
+    }
+
+    fn priority(&self) -> i32 {
+        self.priority
+    }
+}
+
+/// Validate a persisted rule using upstream's type/version dispatch rules.
+///
+/// Mirrors `GrayRuleManager.constructGrayRule` + `GrayRule.isValid()`: an
+/// unknown `(type, version)` pair maps to `CONFIG_GRAY_VERSION_INVALID` and a
+/// known pair with a malformed expression maps to
+/// `CONFIG_GRAY_RULE_FORMAT_INVALID`.
+pub fn validate_gray_rule_info(
+    info: &GrayRulePersistInfo,
+) -> Result<Box<dyn GrayRule>, GrayRuleValidationError> {
+    let rule: Box<dyn GrayRule> = match (info.rule_type.as_str(), info.version.as_str()) {
+        (rule_type::BETA, GRAY_RULE_VERSION) => {
+            Box::new(BetaGrayRule::new(&info.expr, info.priority))
+        }
+        (rule_type::TAG, GRAY_RULE_VERSION) => {
+            Box::new(TagGrayRule::new(&info.expr, info.priority))
+        }
+        (rule_type::TAG_V2, GRAY_RULE_VERSION) => {
+            Box::new(SingleTagMatchGrayRule::new(&info.expr, info.priority))
+        }
+        (rule_type::TAG_V2, TAG_V2_MULTI_VERSION) => {
+            Box::new(MultiTagMatchGrayRule::new(&info.expr, info.priority))
+        }
+        // Batata extensions. They only activate when explicitly created via
+        // extension fields/endpoints and never change upstream rule results.
+        (rule_type::PERCENTAGE, GRAY_RULE_VERSION) => {
+            Box::new(PercentageGrayRule::new(&info.expr, info.priority))
+        }
+        (rule_type::IP_RANGE, GRAY_RULE_VERSION) => {
+            Box::new(IpRangeGrayRule::new(&info.expr, info.priority))
+        }
+        _ => return Err(GrayRuleValidationError::UnknownTypeOrVersion),
+    };
+    if rule.is_valid() {
+        Ok(rule)
+    } else {
+        Err(GrayRuleValidationError::InvalidFormat)
+    }
+}
+
 /// Create a gray rule from persist info
 pub fn create_gray_rule(info: &GrayRulePersistInfo) -> Option<Box<dyn GrayRule>> {
-    match info.rule_type.as_str() {
-        rule_type::BETA => {
-            let rule = BetaGrayRule::new(&info.expr, info.priority);
-            if rule.is_valid() {
-                Some(Box::new(rule))
-            } else {
-                None
-            }
-        }
-        rule_type::TAG => {
-            let rule = TagGrayRule::new(&info.expr, info.priority);
-            if rule.is_valid() {
-                Some(Box::new(rule))
-            } else {
-                None
-            }
-        }
-        rule_type::PERCENTAGE => {
-            let rule = PercentageGrayRule::new(&info.expr, info.priority);
-            if rule.is_valid() {
-                Some(Box::new(rule))
-            } else {
-                None
-            }
-        }
-        rule_type::IP_RANGE => {
-            let rule = IpRangeGrayRule::new(&info.expr, info.priority);
-            if rule.is_valid() {
-                Some(Box::new(rule))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
+    validate_gray_rule_info(info).ok()
 }
 
 /// Parse and create a gray rule from JSON string
@@ -540,5 +724,200 @@ mod tests {
         let mut labels = HashMap::new();
         labels.insert(labels::VIP_SERVER_TAG.to_string(), "canary".to_string());
         assert!(matches_gray_rule(json, &labels));
+    }
+
+    #[test]
+    fn test_percentage_zero_is_valid_and_matches_nothing() {
+        let rule = PercentageGrayRule::new("0", 100);
+        assert!(rule.is_valid(), "extension percentage=0 must be accepted");
+        let mut labels = HashMap::new();
+        labels.insert(labels::CLIENT_IP.to_string(), "192.168.1.1".to_string());
+        assert!(!rule.matches(&labels));
+        assert!(!PercentageGrayRule::new("abc", 100).is_valid());
+    }
+
+    #[test]
+    fn test_beta_rule_keeps_upstream_split_semantics() {
+        // Upstream BetaGrayRule#parse splits on ',' without trimming.
+        let rule = BetaGrayRule::new("10.0.0.1, 10.0.0.2", BetaGrayRule::PRIORITY);
+        assert!(rule.is_valid());
+        let mut labels = HashMap::new();
+        labels.insert(labels::CLIENT_IP.to_string(), "10.0.0.1".to_string());
+        assert!(rule.matches(&labels));
+        labels.insert(labels::CLIENT_IP.to_string(), "10.0.0.2".to_string());
+        assert!(!rule.matches(&labels));
+    }
+
+    #[test]
+    fn test_single_tag_rule_validates_and_matches() {
+        let rule = SingleTagMatchGrayRule::new("region=hz,sh", 0);
+        assert!(rule.is_valid());
+        assert_eq!(rule.rule_type(), rule_type::TAG_V2);
+        let mut labels = HashMap::new();
+        labels.insert("region".to_string(), "sh".to_string());
+        assert!(rule.matches(&labels));
+        labels.insert("region".to_string(), "bj".to_string());
+        assert!(!rule.matches(&labels));
+
+        for invalid in [
+            "region",
+            "region=hz,",
+            ",region=hz",
+            "region/zone=hz",
+            "region=",
+            "=hz",
+            "region=a b",
+        ] {
+            assert!(
+                !SingleTagMatchGrayRule::new(invalid, 0).is_valid(),
+                "{invalid} must be rejected"
+            );
+        }
+        // Whitespace around key/value/separators is accepted upstream.
+        assert!(SingleTagMatchGrayRule::new("  region = hz , sh  ", 0).is_valid());
+    }
+
+    #[test]
+    fn test_multi_tag_rule_dnf_and_duplicate_key() {
+        let rule = MultiTagMatchGrayRule::new("env=prod && region=hz || env=gray", 0);
+        assert!(rule.is_valid());
+        let mut labels = HashMap::new();
+        labels.insert("env".to_string(), "gray".to_string());
+        assert!(rule.matches(&labels));
+        labels.insert("env".to_string(), "prod".to_string());
+        assert!(!rule.matches(&labels));
+        labels.insert("region".to_string(), "hz".to_string());
+        assert!(rule.matches(&labels));
+
+        assert!(
+            !MultiTagMatchGrayRule::new("env=prod && env=gray", 0).is_valid(),
+            "duplicate key in one AND group is invalid upstream"
+        );
+        assert!(!MultiTagMatchGrayRule::new("env=prod || ", 0).is_valid());
+        assert!(!MultiTagMatchGrayRule::new("env=prod & region=hz", 0).is_valid());
+    }
+
+    #[test]
+    fn test_rule_version_dispatch_matches_upstream_error_classes() {
+        let invalid_versions = [
+            ("unknown", "1.0.0", "x"),
+            ("tagv2", "9.9.9", "region=hz"),
+            ("tagv2", "1.0", "region=hz"),
+            ("tag", "1.1.0", "canary"),
+            ("beta", "2.0.0", "10.0.0.1"),
+        ];
+        for (ty, version, expr) in invalid_versions {
+            let info = GrayRulePersistInfo {
+                rule_type: ty.to_string(),
+                version: version.to_string(),
+                expr: expr.to_string(),
+                priority: 0,
+            };
+            let error = match validate_gray_rule_info(&info) {
+                Ok(_) => panic!("{ty}/{version} must be rejected"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error,
+                GrayRuleValidationError::UnknownTypeOrVersion,
+                "{ty}/{version}"
+            );
+        }
+
+        let invalid_formats = [
+            ("tagv2", "1.0.0", "region"),
+            ("tagv2", "1.0.0", "region/zone=hz"),
+            ("tagv2", "1.1.0", "env=prod && env=gray"),
+            ("tag", "1.0.0", "   "),
+            ("percentage", "1.0.0", "101"),
+            ("ip_range", "1.0.0", "not-a-cidr"),
+        ];
+        for (ty, version, expr) in invalid_formats {
+            let info = GrayRulePersistInfo {
+                rule_type: ty.to_string(),
+                version: version.to_string(),
+                expr: expr.to_string(),
+                priority: 0,
+            };
+            let error = match validate_gray_rule_info(&info) {
+                Ok(_) => panic!("{ty}/{version}/{expr} must be rejected"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error,
+                GrayRuleValidationError::InvalidFormat,
+                "{ty}/{version}/{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_exported_upstream_gray_contract_golden_vectors() {
+        let contract: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../compat/nacos/gray-contract/contract.json"
+        ))
+        .expect("gray contract JSON must parse");
+        assert_eq!(contract["upstream"]["version"], "3.3.1");
+
+        let vectors = contract["goldenVectors"]
+            .as_array()
+            .expect("goldenVectors must be an array");
+        assert!(!vectors.is_empty());
+        for vector in vectors {
+            let name = vector["name"].as_str().unwrap();
+            let rule_value = &vector["rule"];
+            let info = GrayRulePersistInfo {
+                rule_type: rule_value["type"].as_str().unwrap().to_string(),
+                version: rule_value["version"].as_str().unwrap().to_string(),
+                expr: rule_value["expr"].as_str().unwrap().to_string(),
+                priority: rule_value["priority"].as_i64().unwrap() as i32,
+            };
+            let rule = validate_gray_rule_info(&info)
+                .unwrap_or_else(|e| panic!("{name}: rule must validate, got {e:?}"));
+            let labels: HashMap<String, String> = vector["labels"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_string()))
+                .collect();
+            assert_eq!(
+                rule.matches(&labels),
+                vector["expectedMatch"].as_bool().unwrap(),
+                "golden vector {name}"
+            );
+        }
+
+        let invalid = contract["invalidVectors"]
+            .as_array()
+            .expect("invalidVectors must be an array");
+        assert!(!invalid.is_empty());
+        for vector in invalid {
+            let name = vector["name"].as_str().unwrap();
+            let rule_value = &vector["rule"];
+            let info = GrayRulePersistInfo {
+                rule_type: rule_value["type"].as_str().unwrap().to_string(),
+                version: rule_value["version"].as_str().unwrap().to_string(),
+                expr: rule_value["expr"].as_str().unwrap().to_string(),
+                priority: rule_value["priority"].as_i64().unwrap() as i32,
+            };
+            let expected_error = vector["expectedError"].as_str().unwrap();
+            let error = match validate_gray_rule_info(&info) {
+                Ok(_) => panic!("{name} must be rejected"),
+                Err(error) => error,
+            };
+            match expected_error {
+                "CONFIG_GRAY_VERSION_INVALID" => {
+                    assert_eq!(
+                        error,
+                        GrayRuleValidationError::UnknownTypeOrVersion,
+                        "{name}"
+                    )
+                }
+                "CONFIG_GRAY_RULE_FORMAT_INVALID" => {
+                    assert_eq!(error, GrayRuleValidationError::InvalidFormat, "{name}")
+                }
+                other => panic!("unknown expectedError {other}"),
+            }
+        }
     }
 }

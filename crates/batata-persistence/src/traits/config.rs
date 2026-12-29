@@ -153,13 +153,32 @@ pub trait ConfigPersistence: Send + Sync {
         src_user: &str,
     ) -> anyhow::Result<bool>;
 
-    /// Find gray/beta config
+    /// Find gray/beta config (first row; prefer `config_find_gray_by_name`
+    /// when an exact gray version is required).
     async fn config_find_gray_one(
         &self,
         data_id: &str,
         group: &str,
         namespace_id: &str,
     ) -> anyhow::Result<Option<ConfigGrayStorageData>>;
+
+    /// Find an exact gray version by name.
+    ///
+    /// Upstream `findConfigInfo4Gray` always keys on
+    /// `(dataId, group, tenantId, grayName)`. Implementations may override
+    /// this for an index lookup; the default filters `config_find_all_grays`.
+    async fn config_find_gray_by_name(
+        &self,
+        data_id: &str,
+        group: &str,
+        namespace_id: &str,
+        gray_name: &str,
+    ) -> anyhow::Result<Option<ConfigGrayStorageData>> {
+        let grays = self
+            .config_find_all_grays(data_id, group, namespace_id)
+            .await?;
+        Ok(grays.into_iter().find(|g| g.gray_name == gray_name))
+    }
 
     /// Create or update gray/beta config.
     /// If `cas_md5` is Some, performs Compare-And-Swap: only updates if current gray MD5 matches.

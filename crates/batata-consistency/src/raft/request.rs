@@ -372,6 +372,15 @@ pub enum RaftRequest {
         /// If non-empty, only delete the specific gray config with this name
         #[serde(default)]
         gray_name: String,
+        /// Source user that removed the gray config (for history).
+        #[serde(default)]
+        src_user: String,
+        /// Source IP that removed the gray config (for history).
+        #[serde(default)]
+        src_ip: String,
+        /// Leader wall clock at propose time, in milliseconds since epoch.
+        #[serde(default)]
+        now_ms: i64,
     },
 
     // ==================== Config History Operations ====================

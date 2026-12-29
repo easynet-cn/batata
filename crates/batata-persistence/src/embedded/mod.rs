@@ -721,10 +721,16 @@ impl ConfigPersistence for EmbeddedPersistService {
         data_id: &str,
         group: &str,
         namespace_id: &str,
-        _gray_name: &str,
+        gray_name: &str,
         client_ip: &str,
         src_user: &str,
     ) -> anyhow::Result<bool> {
+        if !gray_name.is_empty() {
+            return self
+                .config_delete_gray(data_id, group, namespace_id, gray_name, client_ip, src_user)
+                .await;
+        }
+
         let key = RocksStateMachine::config_key(data_id, group, namespace_id);
 
         // Get existing config for history
@@ -821,23 +827,50 @@ impl ConfigPersistence for EmbeddedPersistService {
         let key = RocksStateMachine::config_gray_key(data_id, group_id, tenant_id, gray_name);
         let now = batata_common::datetime::Utc::now().timestamp_millis();
         let md5_val = Self::compute_md5(content);
+        let cf = self.cf(CF_CONFIG_GRAY)?;
 
-        // CAS check: if cas_md5 provided, verify current gray MD5 matches
-        if let Some(expected_md5) = cas_md5 {
-            let existing = self.reader.get_config_gray(data_id, group_id, tenant_id)?;
-            if let Some(ref ex) = existing {
-                let current_md5 = ex["md5"].as_str().unwrap_or("");
-                if current_md5 != expected_md5 {
-                    anyhow::bail!(
-                        "CAS conflict: expected md5={}, actual md5={}",
-                        expected_md5,
-                        current_md5
-                    );
-                }
-            } else if !expected_md5.is_empty() {
-                anyhow::bail!("CAS conflict: gray config does not exist");
+        // Exact-key lookup: gray versions are keyed by (tenant, group, data,
+        // grayName); CAS must compare the same grayName being written.
+        let existing: Option<batata_consistency::raft::state_machine::StoredConfigGray> = self
+            .db
+            .get_cf(cf, key.as_bytes())
+            .map_err(|e| anyhow::anyhow!("RocksDB get error: {}", e))?
+            .and_then(|bytes| bincode::deserialize(&bytes).ok());
+
+        // Upstream `insertOrUpdateGrayCas` inserts a missing row even when
+        // casMd5 is supplied; CAS only guards updates of an existing row.
+        if let (Some(expected_md5), Some(ex)) = (cas_md5, &existing) {
+            // Upstream `updateConfigInfo4GrayCas`: empty/null stored md5
+            // bypasses the comparison (`md5 = ? OR md5 IS NULL OR md5 = ''`).
+            if !ex.md5.is_empty() && ex.md5 != expected_md5 {
+                anyhow::bail!(
+                    "CAS conflict: expected md5={}, actual md5={}",
+                    expected_md5,
+                    ex.md5
+                );
             }
         }
+
+        let created_time = existing.as_ref().map(|ex| ex.created_time).unwrap_or(now);
+        let (history_content, history_md5, history_ext, history_app, history_enc_key) =
+            match &existing {
+                Some(ex) => (
+                    ex.content.clone(),
+                    ex.md5.clone(),
+                    crate::sql::config::build_gray_ext_info(gray_name, &ex.gray_rule, &ex.src_user)
+                        .unwrap_or_default(),
+                    ex.app_name.clone(),
+                    ex.encrypted_data_key.clone(),
+                ),
+                None => (
+                    content.to_string(),
+                    md5_val.clone(),
+                    crate::sql::config::build_gray_ext_info(gray_name, gray_rule, src_user)
+                        .unwrap_or_default(),
+                    app_name.to_string(),
+                    encrypted_data_key.to_string(),
+                ),
+            };
 
         let stored_gray = batata_consistency::raft::state_machine::StoredConfigGray {
             data_id: data_id.to_string(),
@@ -851,15 +884,41 @@ impl ConfigPersistence for EmbeddedPersistService {
             encrypted_data_key: encrypted_data_key.to_string(),
             src_user: src_user.to_string(),
             src_ip: src_ip.to_string(),
+            created_time,
+            modified_time: now,
+        };
+
+        let history_id = Self::generate_history_id();
+        let history_key =
+            RocksStateMachine::config_history_key(data_id, group_id, tenant_id, history_id);
+        let stored_history = batata_consistency::raft::state_machine::StoredConfigHistory {
+            id: history_id as i64,
+            data_id: data_id.to_string(),
+            group: group_id.to_string(),
+            tenant: tenant_id.to_string(),
+            content: history_content,
+            md5: history_md5,
+            app_name: history_app,
+            src_user: Some(src_user.to_string()),
+            src_ip: Some(src_ip.to_string()),
+            op_type: if existing.is_some() { "U" } else { "I" }.to_string(),
+            publish_type: "gray".to_string(),
+            gray_name: gray_name.to_string(),
+            ext_info: history_ext,
+            encrypted_data_key: history_enc_key,
             created_time: now,
             modified_time: now,
         };
 
-        let cf = self.cf(CF_CONFIG_GRAY)?;
+        let cf_history = self.cf(CF_CONFIG_HISTORY)?;
         let bytes = bincode::serialize(&stored_gray)?;
+        let history_bytes = bincode::serialize(&stored_history)?;
+        let mut batch = rocksdb::WriteBatch::default();
+        batch.put_cf(cf, key.as_bytes(), &bytes);
+        batch.put_cf(&cf_history, history_key.as_bytes(), &history_bytes);
         self.db
-            .put_cf(cf, key.as_bytes(), &bytes)
-            .map_err(|e| anyhow::anyhow!("RocksDB put error: {}", e))?;
+            .write(batch)
+            .map_err(|e| anyhow::anyhow!("RocksDB write error: {}", e))?;
         self.invalidate_gray_cache(data_id, group_id, tenant_id);
         Ok(true)
     }
@@ -894,26 +953,60 @@ impl ConfigPersistence for EmbeddedPersistService {
         group: &str,
         namespace_id: &str,
         gray_name: &str,
-        _client_ip: &str,
-        _src_user: &str,
+        client_ip: &str,
+        src_user: &str,
     ) -> anyhow::Result<bool> {
+        let cf = self.cf(CF_CONFIG_GRAY)?;
+        let cf_history = self.cf(CF_CONFIG_HISTORY)?;
+        let now = batata_common::datetime::Utc::now().timestamp_millis();
+
         if !gray_name.is_empty() {
-            // Delete a specific gray config by name
+            // Delete a specific gray config by name and record gray delete history.
             let key = RocksStateMachine::config_gray_key(data_id, group, namespace_id, gray_name);
-            let cf = self.cf(CF_CONFIG_GRAY)?;
-            let exists = self
+            let Some(bytes) = self
                 .db
                 .get_cf(cf, key.as_bytes())
                 .map_err(|e| anyhow::anyhow!("RocksDB get error: {}", e))?
-                .is_some();
-            if exists {
-                self.db
-                    .delete_cf(cf, key.as_bytes())
-                    .map_err(|e| anyhow::anyhow!("RocksDB delete error: {}", e))?;
-                self.invalidate_gray_cache(data_id, group, namespace_id);
-                return Ok(true);
-            }
-            return Ok(false);
+            else {
+                return Ok(false);
+            };
+            let existing: batata_consistency::raft::state_machine::StoredConfigGray =
+                bincode::deserialize(&bytes)?;
+            let history_id = Self::generate_history_id();
+            let history_key =
+                RocksStateMachine::config_history_key(data_id, group, namespace_id, history_id);
+            let stored_history = batata_consistency::raft::state_machine::StoredConfigHistory {
+                id: history_id as i64,
+                data_id: data_id.to_string(),
+                group: group.to_string(),
+                tenant: namespace_id.to_string(),
+                content: existing.content.clone(),
+                md5: existing.md5.clone(),
+                app_name: existing.app_name.clone(),
+                src_user: Some(src_user.to_string()),
+                src_ip: Some(client_ip.to_string()),
+                op_type: "D".to_string(),
+                publish_type: "gray".to_string(),
+                gray_name: existing.gray_name.clone(),
+                ext_info: crate::sql::config::build_gray_ext_info(
+                    &existing.gray_name,
+                    &existing.gray_rule,
+                    &existing.src_user,
+                )
+                .unwrap_or_default(),
+                encrypted_data_key: existing.encrypted_data_key.clone(),
+                created_time: now,
+                modified_time: now,
+            };
+            let history_bytes = bincode::serialize(&stored_history)?;
+            let mut batch = rocksdb::WriteBatch::default();
+            batch.delete_cf(cf, key.as_bytes());
+            batch.put_cf(&cf_history, history_key.as_bytes(), &history_bytes);
+            self.db
+                .write(batch)
+                .map_err(|e| anyhow::anyhow!("RocksDB delete error: {}", e))?;
+            self.invalidate_gray_cache(data_id, group, namespace_id);
+            return Ok(true);
         }
 
         // Delete all gray configs for this data_id/group/namespace
@@ -923,17 +1016,25 @@ impl ConfigPersistence for EmbeddedPersistService {
         if prefix.is_empty() {
             return Ok(false);
         }
-        let cf = self.cf(CF_CONFIG_GRAY)?;
         let mut keys_to_delete = Vec::new();
+        let mut grays_to_delete: Vec<batata_consistency::raft::state_machine::StoredConfigGray> =
+            Vec::new();
 
         let iter = self.db.prefix_iterator_cf(cf, prefix.as_bytes());
         for item in iter {
-            let (key, _) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
+            let (key, value) =
+                item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
             let key_str = String::from_utf8_lossy(&key);
             if !key_str.starts_with(&prefix) {
                 break;
             }
             keys_to_delete.push(key.to_vec());
+            if let Ok(gray) = bincode::deserialize::<
+                batata_consistency::raft::state_machine::StoredConfigGray,
+            >(&value)
+            {
+                grays_to_delete.push(gray);
+            }
         }
 
         if keys_to_delete.is_empty() {
@@ -943,6 +1044,36 @@ impl ConfigPersistence for EmbeddedPersistService {
         let mut batch = rocksdb::WriteBatch::default();
         for key in &keys_to_delete {
             batch.delete_cf(cf, key);
+        }
+        for existing in &grays_to_delete {
+            let history_id = Self::generate_history_id();
+            let history_key =
+                RocksStateMachine::config_history_key(data_id, group, namespace_id, history_id);
+            let stored_history = batata_consistency::raft::state_machine::StoredConfigHistory {
+                id: history_id as i64,
+                data_id: data_id.to_string(),
+                group: group.to_string(),
+                tenant: namespace_id.to_string(),
+                content: existing.content.clone(),
+                md5: existing.md5.clone(),
+                app_name: existing.app_name.clone(),
+                src_user: Some(src_user.to_string()),
+                src_ip: Some(client_ip.to_string()),
+                op_type: "D".to_string(),
+                publish_type: "gray".to_string(),
+                gray_name: existing.gray_name.clone(),
+                ext_info: crate::sql::config::build_gray_ext_info(
+                    &existing.gray_name,
+                    &existing.gray_rule,
+                    &existing.src_user,
+                )
+                .unwrap_or_default(),
+                encrypted_data_key: existing.encrypted_data_key.clone(),
+                created_time: now,
+                modified_time: now,
+            };
+            let history_bytes = bincode::serialize(&stored_history)?;
+            batch.put_cf(&cf_history, history_key.as_bytes(), &history_bytes);
         }
         self.db
             .write(batch)
@@ -2636,6 +2767,180 @@ mod tests {
             EmbeddedPersistService::config_scan_prefix("tenant", "", "data"),
             "tenant@@"
         );
+    }
+
+    #[tokio::test]
+    async fn test_gray_cas_range_and_history_semantics_match_upstream() {
+        let (svc, _tmp) = create_test_service().await;
+        let rule_v1 = r#"{"type":"tagv2","expr":"region=hz","version":"1.0.0","priority":0}"#;
+        let rule_v2 = r#"{"type":"tag","expr":"canary","version":"1.0.0","priority":2147483646}"#;
+
+        // Upstream insertOrUpdateGrayCas inserts a missing row even when a
+        // casMd5 is supplied; CAS only guards updates of an existing row.
+        svc.config_create_or_update_gray(
+            "gray-cas",
+            "G",
+            "T",
+            "v1",
+            "g1",
+            rule_v1,
+            "alice",
+            "127.0.0.1",
+            "app",
+            "",
+            Some("not-the-md5"),
+        )
+        .await
+        .expect("CAS on a missing gray row must insert");
+
+        let page = svc
+            .config_history_search_page("gray-cas", "G", "T", 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.total_count, 1);
+        let insert = &page.page_items[0];
+        assert_eq!(insert.op_type, "I");
+        assert_eq!(insert.publish_type, "gray");
+        assert_eq!(insert.gray_name, "g1");
+        assert_eq!(insert.content, "v1");
+        assert_eq!(insert.md5, crate::content_md5("v1"));
+        let ext: serde_json::Value = serde_json::from_str(&insert.ext_info).unwrap();
+        assert_eq!(ext["gray_name"], "g1");
+        assert_eq!(ext["src_user"], "alice");
+        let gray_rule: serde_json::Value =
+            serde_json::from_str(ext["gray_rule"].as_str().unwrap()).unwrap();
+        assert_eq!(gray_rule["type"], "tagv2");
+        assert_eq!(gray_rule["priority"], "0");
+
+        // Existing row with a non-empty md5 rejects a mismatched casMd5.
+        let err = svc
+            .config_create_or_update_gray(
+                "gray-cas",
+                "G",
+                "T",
+                "v2",
+                "g1",
+                rule_v2,
+                "bob",
+                "127.0.0.2",
+                "app",
+                "",
+                Some("wrong-md5"),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("CAS conflict"), "{err}");
+        assert_eq!(
+            svc.config_find_gray_by_name("gray-cas", "G", "T", "g1")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "v1"
+        );
+
+        // Matching md5 updates the row; history records the OLD gray version.
+        svc.config_create_or_update_gray(
+            "gray-cas",
+            "G",
+            "T",
+            "v2",
+            "g1",
+            rule_v2,
+            "bob",
+            "127.0.0.2",
+            "app",
+            "",
+            Some(&crate::content_md5("v1")),
+        )
+        .await
+        .expect("matching casMd5 must update");
+        let page = svc
+            .config_history_search_page("gray-cas", "G", "T", 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.total_count, 2);
+        let update = &page.page_items[0];
+        assert_eq!(update.op_type, "U");
+        assert_eq!(update.content, "v1");
+        assert_eq!(update.md5, crate::content_md5("v1"));
+        assert_eq!(update.publish_type, "gray");
+        assert_eq!(update.gray_name, "g1");
+        let ext: serde_json::Value = serde_json::from_str(&update.ext_info).unwrap();
+        assert_eq!(ext["src_user"], "alice");
+        assert!(ext["gray_rule"].as_str().unwrap().contains("region=hz"));
+        assert_eq!(
+            svc.config_find_gray_by_name("gray-cas", "G", "T", "g1")
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "v2"
+        );
+
+        // Stored empty md5 bypasses the CAS comparison, as in upstream SQL
+        // `WHERE md5 = ? OR md5 IS NULL OR md5 = ''`.
+        let key = RocksStateMachine::config_gray_key("gray-cas", "G", "T", "g1");
+        let mut stored = batata_consistency::raft::state_machine::StoredConfigGray {
+            data_id: "gray-cas".to_string(),
+            group: "G".to_string(),
+            tenant: "T".to_string(),
+            content: "v2".to_string(),
+            md5: String::new(),
+            app_name: "app".to_string(),
+            gray_name: "g1".to_string(),
+            gray_rule: rule_v2.to_string(),
+            encrypted_data_key: String::new(),
+            src_user: "bob".to_string(),
+            src_ip: "127.0.0.2".to_string(),
+            created_time: 1,
+            modified_time: 1,
+        };
+        let cf = svc.cf(CF_CONFIG_GRAY).unwrap();
+        svc.db
+            .put_cf(cf, key.as_bytes(), bincode::serialize(&stored).unwrap())
+            .unwrap();
+        stored.content = "v3".to_string();
+        svc.config_create_or_update_gray(
+            "gray-cas",
+            "G",
+            "T",
+            "v3",
+            "g1",
+            rule_v2,
+            "bob",
+            "127.0.0.2",
+            "app",
+            "",
+            Some("arbitrary-md5"),
+        )
+        .await
+        .expect("empty stored md5 must bypass CAS comparison");
+
+        // Upstream gRPC/admin delete passes the tag value as grayName; the
+        // generic config_delete dispatches to gray deletion and records a D
+        // history row carrying the old gray content/rule.
+        svc.config_delete("gray-cas", "G", "T", "g1", "127.0.0.3", "carol")
+            .await
+            .unwrap();
+        assert!(
+            svc.config_find_gray_by_name("gray-cas", "G", "T", "g1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let page = svc
+            .config_history_search_page("gray-cas", "G", "T", 1, 10)
+            .await
+            .unwrap();
+        let delete = &page.page_items[0];
+        assert_eq!(delete.op_type, "D");
+        assert_eq!(delete.publish_type, "gray");
+        assert_eq!(delete.gray_name, "g1");
+        assert_eq!(delete.content, "v3");
+        let ext: serde_json::Value = serde_json::from_str(&delete.ext_info).unwrap();
+        assert_eq!(ext["gray_name"], "g1");
+        assert_eq!(ext["src_user"], "bob");
     }
 
     #[test]

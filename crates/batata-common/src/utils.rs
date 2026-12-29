@@ -7,10 +7,6 @@ use std::time::Duration;
 
 use moka::sync::Cache;
 
-/// Regex pattern for validating identifiers (dataId, group, etc.)
-static VALID_PATTERN: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new("^[a-zA-Z0-9_.:-]*$").expect("Invalid regex pattern"));
-
 /// Global regex cache with TTL of 1 hour and max 10,000 entries
 /// This prevents repeated compilation of the same regex patterns
 static REGEX_CACHE: LazyLock<Cache<String, regex::Regex>> = LazyLock::new(|| {
@@ -100,7 +96,10 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
 
 /// Validate a string contains only allowed characters
 ///
-/// Allowed characters: alphanumeric, underscore, dot, colon, hyphen
+/// Allowed characters: alphanumeric, underscore, dot, colon, hyphen.
+/// Matches upstream `ParamUtils.isValid`: the exact values `"."` and `".."`
+/// are rejected (directory traversal guards) even though they only use
+/// otherwise-allowed characters. The empty string is accepted.
 ///
 /// # Examples
 ///
@@ -111,9 +110,20 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
 /// assert!(is_valid("app_name:v1"));
 /// assert!(!is_valid("invalid/path"));
 /// assert!(!is_valid("with spaces"));
+/// assert!(!is_valid("."));
+/// assert!(!is_valid(".."));
 /// ```
 pub fn is_valid(str: &str) -> bool {
-    VALID_PATTERN.is_match(str)
+    if str == "." || str == ".." {
+        return false;
+    }
+    // Upstream `ParamUtils.isValid` iterates Java UTF-16 code units and accepts
+    // `Character.isLetterOrDigit(ch) || ch in {'_', '-', '.', ':'}`. Checking
+    // UTF-16 units mirrors the surrogate rejection for non-BMP characters.
+    str.encode_utf16().all(|unit| {
+        char::from_u32(u32::from(unit))
+            .is_some_and(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
+    })
 }
 
 #[cfg(test)]
@@ -213,9 +223,14 @@ mod tests {
 
     #[test]
     fn test_is_valid_unicode() {
-        assert!(!is_valid("日本語"));
-        assert!(!is_valid("über"));
-        assert!(!is_valid("café"));
+        // Upstream uses Java Character.isLetterOrDigit, so BMP Unicode letters
+        // (CJK, accented) are accepted while non-BMP characters are rejected
+        // because their UTF-16 surrogates are neither letters nor digits.
+        assert!(is_valid("日本語"));
+        assert!(is_valid("über"));
+        assert!(is_valid("café"));
+        assert!(is_valid("汉".repeat(85).as_str()));
+        assert!(!is_valid("😀"));
     }
 
     #[test]
@@ -240,6 +255,16 @@ mod tests {
         assert!(!is_valid("a%b"));
     }
 
+    #[test]
+    fn test_is_valid_rejects_dot_directories_like_upstream() {
+        assert!(!is_valid("."));
+        assert!(!is_valid(".."));
+        // Longer values containing dots remain valid.
+        assert!(is_valid("..."));
+        assert!(is_valid(".a"));
+        assert!(is_valid("a."));
+    }
+
     mod proptest_utils {
         use super::*;
         use proptest::prelude::*;
@@ -249,7 +274,8 @@ mod tests {
             fn test_valid_string_contains_only_allowed_chars(
                 s in "[a-zA-Z0-9_.:-]*"
             ) {
-                prop_assert!(is_valid(&s));
+                let expected = s != "." && s != "..";
+                prop_assert_eq!(is_valid(&s), expected);
             }
 
             #[test]

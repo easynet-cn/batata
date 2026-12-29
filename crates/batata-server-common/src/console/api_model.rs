@@ -24,18 +24,20 @@ pub struct ConfigBasicInfo {
     /// The MD5 checksum of the config content.
     pub md5: String,
     /// The config content type.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub r#type: String,
     /// The associated application name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub app_name: String,
     /// The creation time in milliseconds.
     pub create_time: i64,
     /// The last modification time in milliseconds.
     pub modify_time: i64,
     /// The config description.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub desc: String,
     /// Comma-separated config tags.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub config_tags: String,
 }
 
@@ -80,11 +82,17 @@ pub struct ConfigDetailInfo {
     /// The config content.
     pub content: String,
     /// The encrypted data key.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub encrypted_data_key: String,
     /// The user who created the config.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub create_user: String,
     /// The IP the config was created from.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub create_ip: String,
+    /// The config schema.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schema: String,
 }
 
 impl From<batata_persistence::ConfigStorageData> for ConfigDetailInfo {
@@ -107,6 +115,7 @@ impl From<batata_persistence::ConfigStorageData> for ConfigDetailInfo {
             encrypted_data_key: value.encrypted_data_key,
             create_user: value.src_user,
             create_ip: value.src_ip,
+            schema: value.schema,
         }
     }
 }

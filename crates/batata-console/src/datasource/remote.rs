@@ -100,6 +100,7 @@ fn convert_config_gray_info(v: batata_maintainer_client::model::ConfigGrayInfo) 
             encrypted_data_key: v.config_detail_info.encrypted_data_key,
             create_user: v.config_detail_info.create_user,
             create_ip: v.config_detail_info.create_ip,
+            schema: v.config_detail_info.schema,
         },
         gray_name: v.gray_name,
         gray_rule: v.gray_rule,
@@ -211,6 +212,7 @@ fn convert_config_detail_info(
         encrypted_data_key: v.encrypted_data_key,
         create_user: v.create_user,
         create_ip: v.create_ip,
+        schema: v.schema,
     }
 }
 
@@ -1219,6 +1221,7 @@ mod tests {
             encrypted_data_key: "edk".into(),
             create_user: "u".into(),
             create_ip: "1.2.3.4".into(),
+            schema: "s".into(),
         };
         let dst = convert_config_detail_info(src.clone());
         assert_eq!(dst.config_basic_info.id, src.config_basic_info.id);

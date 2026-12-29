@@ -50,11 +50,17 @@ pub struct ConfigDetailInfo {
     /// The `content` field.
     pub content: String,
     /// The `encrypted_data_key` field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub encrypted_data_key: String,
     /// The `create_user` field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub create_user: String,
     /// The `create_ip` field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub create_ip: String,
+    /// The `schema` field (upstream `ConfigDetailInfo#schema`, null when unset).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schema: String,
 }
 
 /// Gray/beta configuration information

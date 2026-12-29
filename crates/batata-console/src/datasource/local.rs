@@ -94,6 +94,7 @@ fn gray_detail_from_storage(gray: batata_persistence::ConfigGrayStorageData) -> 
             encrypted_data_key: gray.encrypted_data_key,
             create_user: gray.src_user,
             create_ip: gray.src_ip,
+            schema: String::new(),
         },
         gray_name: gray.gray_name,
         gray_rule: gray.gray_rule,
@@ -1408,14 +1409,25 @@ mod tests {
 
     #[test]
     fn gray_detail_carries_inherited_metadata_once() {
-        let info = gray_detail_from_storage(batata_persistence::ConfigGrayStorageData {
+        let mut info = gray_detail_from_storage(batata_persistence::ConfigGrayStorageData {
             data_id: "gray.yaml".to_string(),
             ..Default::default()
         });
+        // Gray storage has no desc/configTags columns; upstream leaves them
+        // null and Jackson NON_NULL omits them from the gray wire response.
+        let empty_json = serde_json::to_string(&info).unwrap();
+        assert!(!empty_json.contains("\"desc\""));
+        assert!(!empty_json.contains("\"configTags\""));
+        assert!(!empty_json.contains("\"schema\""));
+
+        // When inherited metadata is populated it must be flattened once, not
+        // duplicated by ConfigDetailInfo.
+        info.config_detail_info.config_basic_info.desc = "gray desc".into();
+        info.config_detail_info.config_basic_info.config_tags = "gray-tag".into();
         let basic = &info.config_detail_info.config_basic_info;
         assert_eq!(basic.data_id, "gray.yaml");
-        assert!(basic.desc.is_empty());
-        assert!(basic.config_tags.is_empty());
+        assert_eq!(basic.desc, "gray desc");
+        assert_eq!(basic.config_tags, "gray-tag");
 
         let json = serde_json::to_string(&info).unwrap();
         assert_eq!(json.matches("\"desc\"").count(), 1);

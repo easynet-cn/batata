@@ -319,10 +319,16 @@ impl ConfigPersistence for DistributedPersistService {
         data_id: &str,
         group: &str,
         namespace_id: &str,
-        _gray_name: &str,
+        gray_name: &str,
         client_ip: &str,
         src_user: &str,
     ) -> anyhow::Result<bool> {
+        if !gray_name.is_empty() {
+            return self
+                .config_delete_gray(data_id, group, namespace_id, gray_name, client_ip, src_user)
+                .await;
+        }
+
         // Get existing config for history before deleting
         let existing = self.reader.get_config(data_id, group, namespace_id)?;
 
@@ -441,14 +447,17 @@ impl ConfigPersistence for DistributedPersistService {
         group: &str,
         namespace_id: &str,
         gray_name: &str,
-        _client_ip: &str,
-        _src_user: &str,
+        client_ip: &str,
+        src_user: &str,
     ) -> anyhow::Result<bool> {
         let request = RaftRequest::ConfigGrayRemove {
             data_id: data_id.to_string(),
             group: group.to_string(),
             tenant: namespace_id.to_string(),
             gray_name: gray_name.to_string(),
+            src_user: src_user.to_string(),
+            src_ip: client_ip.to_string(),
+            now_ms: batata_common::datetime::Utc::now().timestamp_millis(),
         };
         self.raft_write(request).await?;
         self.invalidate_gray_cache(data_id, group, namespace_id);
@@ -1224,6 +1233,7 @@ mod tests {
                     group,
                     tenant,
                     gray_name,
+                    ..
                 } => {
                     let key =
                         RocksStateMachine::config_gray_key(&data_id, &group, &tenant, &gray_name);

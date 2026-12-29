@@ -10,7 +10,7 @@
 mod ai_resource;
 mod auth;
 mod capacity;
-mod config;
+pub(crate) mod config;
 mod namespace;
 
 use async_trait::async_trait;

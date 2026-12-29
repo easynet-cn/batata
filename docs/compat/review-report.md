@@ -4256,3 +4256,74 @@ warnings. N2 batata delivered 57.4K probes/s, 2.4 ms query p99, 274–299 MB RSS
 vs upstream 38.7–39.9K probes/s, 13.5 ms query p99, 1.84–2.04 GB RSS. Full
 data and raw logs: `reports/perf/20261226-003303/ab-summary.md` and
 `docs/perf/50k-static-scale-plan.md` §20.
+
+## 47. Nacos config gray release parity audit and test-hardening
+
+**Audit against local upstream Nacos 3.3.1 (`develop` `6ba5e325f`).** The admin,
+client and gRPC gray surfaces were diffed file by file against
+`ConfigControllerV3`, `ConfigOpenApiController`/`ConfigServletInner`,
+`ConfigOperationService`, `ParamUtils`, the gray-rule classes and the gRPC
+publish/query/remove/batch-listen handlers. The main gaps found and fixed:
+
+1. **Parameter model.** `batata_common::is_valid` now mirrors
+   `ParamUtils.isValid` exactly: rejects `.`/`..`, walks Java UTF-16 code
+   units (BMP letters/digits incl. CJK accepted, surrogate pairs/emoji
+   rejected). Tests cover dot directories, CJK, emoji and property vectors.
+2. **Admin routes.** `POST/GET/DELETE /v3/admin/cs/config/gray`,
+   `GET/DELETE /v3/admin/cs/config/beta`, `DELETE /v3/admin/cs/config`
+   (groupName→dataId 10000, `checkParamV2(tag)`, `tag` passed as grayName),
+   `PUT /v3/admin/cs/config/metadata` (ConfigFormV3 order, notify on success)
+   and `GET /v3/admin/cs/config/list` (`PageForm.validate` 400 20002
+   messages, upstream defaults pageNo=1/pageSize=100) now share one
+   query+form binding (`parse_admin_params`) and upstream validation order.
+   Gray query/delete validate trimmed `grayName` but look up/delete the raw
+   value. `GET /v3/admin/cs/config` returns `ConfigDetailInfo` with `schema`
+   added; empty optional fields are omitted like upstream Jackson NON_NULL
+   (`desc`, `configTags`, `type`, `appName`, `encryptedDataKey`, `createIp`,
+   `createUser`), and gray rows leave `schema` absent because
+   `config_info_gray` has no schema column.
+3. **Gray publish/CAS/history.** Beta (header `betaIps`) and tag (form `tag`,
+   grayName `tag_<raw>`) branches of `POST /config`, tagv2 override
+   (`grayMatchRuleExp`), rule version/format errors (20012/20011), max-count
+   (`existing grayName` exempt, 20010), CAS on missing row (insert) vs
+   existing row (`md5`/NULL/empty, 500 20005) and gray history
+   (`I`/`U`/`D`, `publish_type=gray`, `ext_info` with `gray_name`,
+   `src_user`, stringified-priority `gray_rule`) are aligned and pinned by
+   persistence embedded tests.
+4. **Generic delete dispatch.** Persistence `config_delete` now routes a
+   nonblank `grayName` to `config_delete_gray` in SQL, embedded and
+   distributed backends, matching upstream `deleteConfig(..., tag, ...)` used
+   by both `DELETE /config?tag=` and gRPC remove.
+5. **gRPC validation.** Publish/query/remove match upstream `checkParam` /
+   `checkTenant` messages and error codes (20002 core params, 400 tag/tenant
+   IllegalArgumentException semantics); batch-listen validates the
+   `Vipserver-Tag` header with v1 `checkParam` semantics and only then adds
+   the tag label. Unit tests pin each handler's validation order and codes.
+
+**Why the existing diff/tests missed gray.** The `compat/nacos/sdk-diff`
+driver only ran 7 curated official-SDK scenarios (`ConfigService` /
+`NamingService` formal config and naming) — none touched `/config/gray`,
+`/config/beta`, the beta/tag branches of `POST /config` or `Vipserver-Tag`.
+The harness is also report-only and was not a `regression.sh` stage. Java SDK
+gray tests covered only beta via maintainer client (no grayName/tag API exists
+in 3.3.1), Go tests only checked formal-unchanged on tag publish/beta publish,
+and `NacosConfigGrayAdvancedTest` tested Batata-only extensions rather than
+upstream contract details.
+
+**Test layers added.** Raw-HTTP upstream OpenAPI port
+`sdk-tests/java-protocol-tests/.../NacosConfigGrayProtocolTest.java` (6 test
+methods: gray publish/query/delete, grayName boundaries and required-parameter
+order, rule version/format/override, CAS + max-count, beta/tag admin branches
+with client `beta`/`tag` flags and `DELETE /config?tag=`, client validation
+and 20004 absent response); `sdk-diff` scenario 8 `config-beta-admin` using
+official `nacos-maintainer-client` (`publishConfig` → `publishBetaConfig` →
+`queryBeta` → `stopBeta` → rejected query) so the analyzer field-diffs
+`ConfigGrayInfo`/beta responses; contracts/READMEs in
+`compat/nacos/gray-contract/` and `compat/nacos/sdk-diff/` updated.
+
+**Validation.** `cargo fmt --check`, `git diff --check`, workspace
+`cargo check`, `python3 scripts/compat_check.py`; unit tests `batata-common`
+(186), `batata-config` (157), `batata-persistence` (81), `batata-server-common`,
+`batata-maintainer-client`, `api_config_model_contract` (2); live standalone
+run of `NacosConfigGrayProtocolTest` 6/6 pass against the rebuilt debug
+server; local run of all 8 `sdk-diff` curated scenarios pass.

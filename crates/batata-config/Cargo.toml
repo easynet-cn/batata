@@ -24,6 +24,7 @@ actix-multipart = { workspace = true }
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_urlencoded = { workspace = true }
 yaml_serde = { workspace = true }
 
 # Async

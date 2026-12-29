@@ -161,18 +161,77 @@ fn build_client_labels(connection: &Connection) -> HashMap<String, String> {
     labels
 }
 
+/// A gray config matched for a query/listen request.
+///
+/// Carries the raw persisted rule metadata so response mapping can follow
+/// upstream wire semantics (`beta=true` for beta, URL-encoded raw expression
+/// for tag) instead of exposing the internal gray name.
+#[derive(Clone, Debug)]
+pub struct MatchedGrayConfig {
+    /// Gray content.
+    pub content: String,
+    /// Gray content MD5.
+    pub md5: String,
+    /// Encrypted data key.
+    pub encrypted_data_key: String,
+    /// Last modified millis.
+    pub modified_time: i64,
+    /// Stored gray name.
+    pub gray_name: String,
+    /// Rule type from the persisted rule (`beta`, `tag`, `tagv2`, ...).
+    pub rule_type: String,
+    /// Raw rule expression from the persisted rule.
+    pub raw_expr: String,
+    /// Parsed rule priority.
+    pub priority: i32,
+}
+
+/// Java-compatible URL encoding (`URLEncoder.encode(value, UTF-8)`).
+///
+/// Used for the gRPC/HTTP `tag` field on tag gray matches, which upstream sets
+/// to the URL-encoded raw gray rule expression.
+pub fn java_url_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
+                encoded.push(*byte as char);
+            }
+            b' ' => encoded.push('+'),
+            other => {
+                encoded.push('%');
+                encoded.push_str(&format!("{:02X}", other));
+            }
+        }
+    }
+    encoded
+}
+
+/// Insert an explicit request tag into gray matching labels.
+///
+/// Upstream maps the HTTP query `tag` and the `Vipserver-Tag` header onto the
+/// same `Vipserver-Tag` app label used by `TagGrayRule`.
+pub fn insert_tag_label(labels: &mut HashMap<String, String>, tag: &str) {
+    let tag = tag.trim();
+    if !tag.is_empty() {
+        labels.insert(
+            crate::model::gray_rule::labels::VIP_SERVER_TAG.to_string(),
+            tag.to_string(),
+        );
+    }
+}
+
 /// Find a matching gray config, preserving persistence errors.
 ///
 /// Returns `Ok(Some(..))` when a gray config matches, `Ok(None)` when none
-/// matches, and `Err` when the underlying lookup fails. Callers that must not
-/// treat a failed lookup as "no gray config" use this variant.
+/// matches, and `Err` when the underlying lookup fails.
 pub async fn try_find_matching_gray_config(
     persistence: &dyn PersistenceService,
     data_id: &str,
     group: &str,
     tenant: &str,
     labels: &HashMap<String, String>,
-) -> anyhow::Result<Option<(String, String, String, i64, String)>> {
+) -> anyhow::Result<Option<MatchedGrayConfig>> {
     let grays = persistence
         .config_find_all_grays(data_id, group, tenant)
         .await?;
@@ -181,31 +240,41 @@ pub async fn try_find_matching_gray_config(
         return Ok(None);
     }
 
-    // Parse (with caching) and sort by priority (higher priority first)
+    // Parse (with caching) and sort by priority desc, then grayName asc,
+    // matching upstream `CacheItem.sortConfigGray`.
     let mut candidates: Vec<_> = grays
         .iter()
         .filter_map(|gray| {
             let rule = cached_parse_gray_rule(&gray.gray_rule)?;
-            Some((gray, rule))
+            let info =
+                crate::model::gray_rule::GrayRulePersistInfo::from_json(&gray.gray_rule).ok()?;
+            Some((gray, rule, info))
         })
         .collect();
 
-    candidates.sort_by(|a, b| b.1.priority().cmp(&a.1.priority()));
+    candidates.sort_by(|a, b| {
+        b.1.priority()
+            .cmp(&a.1.priority())
+            .then_with(|| a.0.gray_name.cmp(&b.0.gray_name))
+    });
 
     // Return the first matching gray config
-    for (gray, rule) in candidates {
+    for (gray, rule, info) in candidates {
         if rule.matches(labels) {
             debug!(
                 "Gray config matched: data_id={}, group={}, tenant={}, gray_name={}",
                 data_id, group, tenant, gray.gray_name
             );
-            return Ok(Some((
-                gray.content.clone(),
-                gray.md5.clone(),
-                gray.encrypted_data_key.clone(),
-                gray.modified_time,
-                gray.gray_name.clone(),
-            )));
+            return Ok(Some(MatchedGrayConfig {
+                content: gray.content.clone(),
+                md5: gray.md5.clone(),
+                encrypted_data_key: gray.encrypted_data_key.clone(),
+                modified_time: gray.modified_time,
+                gray_name: gray.gray_name.clone(),
+                rule_type: info.rule_type,
+                raw_expr: info.expr,
+                priority: info.priority,
+            }));
         }
     }
 
@@ -213,7 +282,6 @@ pub async fn try_find_matching_gray_config(
 }
 
 /// Find a matching gray config for the given connection and config key.
-/// Returns (content, md5, encrypted_data_key, last_modified, gray_name) if a gray config matches.
 /// Persistence errors are logged and treated as "no match", preserving the
 /// original contract for callers that cannot propagate errors.
 pub async fn find_matching_gray_config(
@@ -222,7 +290,7 @@ pub async fn find_matching_gray_config(
     group: &str,
     tenant: &str,
     labels: &HashMap<String, String>,
-) -> Option<(String, String, String, i64, String)> {
+) -> Option<MatchedGrayConfig> {
     match try_find_matching_gray_config(persistence, data_id, group, tenant, labels).await {
         Ok(matched) => matched,
         Err(e) => {
@@ -295,11 +363,16 @@ impl PayloadHandler for ConfigQueryHandler {
         let data_id = &request.config_request.data_id;
         let group = &request.config_request.group;
         let tenant_raw = &request.config_request.tenant;
-        let tenant = if tenant_raw.is_empty() {
+        let tenant = if tenant_raw.trim().is_empty() {
             "public"
         } else {
             tenant_raw.as_str()
         };
+        if let Err((code, message)) = validate_grpc_query_params(data_id, group, tenant) {
+            let mut response = ConfigQueryResponse::fail(code, message);
+            response.response.request_id = request_id;
+            return Ok(response.build_payload());
+        }
 
         debug!(
             "ConfigQuery: data_id={}, group={}, tenant={}",
@@ -359,27 +432,61 @@ impl PayloadHandler for ConfigQueryHandler {
         // Get encryption service for decryption
         let enc_svc = crate::service::encryption::get_encryption_provider(&self.app_state);
 
-        // Check for matching gray config first
-        let labels = build_client_labels(__connection);
-        if let Some((content, md5, encrypted_data_key, last_modified, gray_name)) =
+        // Check for matching gray config first.
+        // Upstream `DefaultChainRequestExtractor(ConfigQueryRequest)`:
+        // explicit request tag wins and replaces connection app labels;
+        // otherwise connection app labels are used. Client IP is always present.
+        let request_tag = request.tag.trim();
+        let mut labels = HashMap::new();
+        labels.insert(
+            crate::model::gray_rule::labels::CLIENT_IP.to_string(),
+            if !__connection.meta_info.client_ip.is_empty() {
+                __connection.meta_info.client_ip.clone()
+            } else {
+                __connection.meta_info.remote_ip.clone()
+            },
+        );
+        if request_tag.is_empty() {
+            for (k, v) in __connection.meta_info.get_app_labels() {
+                labels.insert(k, v);
+            }
+        } else {
+            insert_tag_label(&mut labels, request_tag);
+        }
+        if let Some(matched) =
             find_matching_gray_config(persistence, data_id, group, tenant, &labels).await
         {
             let decrypted = enc_svc
-                .decrypt_if_needed(data_id, &content, &encrypted_data_key)
+                .decrypt_if_needed(data_id, &matched.content, &matched.encrypted_data_key)
                 .await;
             let mut response = ConfigQueryResponse::new();
             response.response.request_id = request_id;
             response.content = decrypted;
-            response.md5 = md5;
-            response.encrypted_data_key = encrypted_data_key;
-            response.last_modified = last_modified;
-            // Distinguish beta vs tag gray types in response (consistent with Nacos)
-            if gray_name == "beta" {
+            response.md5 = matched.md5;
+            response.encrypted_data_key = matched.encrypted_data_key;
+            response.last_modified = matched.modified_time;
+            // Upstream maps only beta and tag rules onto response flags:
+            // beta => beta=true; tag => tag=URLEncoded(raw rule expression);
+            // other rule types (tagv2, extensions) set neither.
+            if matched.rule_type == crate::model::gray_rule::rule_type::BETA {
                 response.is_beta = true;
-            } else {
-                response.tag = Some(gray_name);
+            } else if matched.rule_type == crate::model::gray_rule::rule_type::TAG {
+                response.tag = Some(java_url_encode(&matched.raw_expr));
             }
             return Ok(finalize_config_query_response(response, &local_md5).build_payload());
+        }
+
+        // Upstream `SpecialTagNotFoundHandler`: an explicit non-blank request
+        // tag with no matching gray rule returns CONFIG_NOT_FOUND (echoing the
+        // tag) instead of falling back to the formal config.
+        if !request_tag.is_empty() {
+            let mut response = ConfigQueryResponse::fail(
+                ConfigQueryResponse::CONFIG_NOT_FOUND,
+                "config data not exist",
+            );
+            response.response.request_id = request_id;
+            response.tag = Some(request.tag.clone());
+            return Ok(response.build_payload());
         }
 
         // Fall through to formal config query
@@ -474,6 +581,150 @@ impl PayloadHandler for ConfigQueryHandler {
     }
 }
 
+/// Java `String.length()` (UTF-16 code units) used by upstream tag checks.
+fn java_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Upstream `ConfigPublishRequestHandler` validation:
+/// `ParamUtils.checkParam(dataId, group, "datumId", content)` then
+/// `ParamUtils.checkParam(tag)`.
+fn validate_grpc_publish_params(
+    data_id: &str,
+    group: &str,
+    content: &str,
+    max_content: usize,
+    tag: &str,
+) -> Result<(), (i32, String)> {
+    if data_id.trim().is_empty() || !batata_common::is_valid(data_id.trim()) {
+        return Err((
+            error::PARAMETER_VALIDATE_ERROR.code,
+            format!("invalid dataId : {data_id}"),
+        ));
+    }
+    if group.trim().is_empty() || !batata_common::is_valid(group) {
+        return Err((
+            error::PARAMETER_VALIDATE_ERROR.code,
+            format!("invalid group : {group}"),
+        ));
+    }
+    if content.trim().is_empty() {
+        return Err((
+            error::PARAMETER_VALIDATE_ERROR.code,
+            format!("content is blank : {content}"),
+        ));
+    }
+    if java_len(content) > max_content {
+        return Err((
+            error::PARAMETER_VALIDATE_ERROR.code,
+            format!("invalid content, over {max_content}"),
+        ));
+    }
+    // ParamUtils.checkParam(tag) throws IllegalArgumentException, which the
+    // upstream remote handler maps to NacosException.INVALID_PARAM (400).
+    if !tag.trim().is_empty() {
+        if !batata_common::is_valid(tag.trim()) {
+            return Err((400, format!("invalid tag : {tag}")));
+        }
+        if java_len(tag) > 16 {
+            return Err((400, "too long tag, over 16".to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Upstream `ConfigQueryRequestHandler` validates with
+/// `ParamUtils.checkParam(dataId, group, namespaceId)`.
+fn validate_grpc_query_params(
+    data_id: &str,
+    group: &str,
+    namespace_id: &str,
+) -> Result<(), (i32, String)> {
+    if data_id.trim().is_empty() || !batata_common::is_valid(data_id.trim()) {
+        return Err((
+            error::PARAMETER_VALIDATE_ERROR.code,
+            format!("invalid dataId : {data_id}"),
+        ));
+    }
+    if group.trim().is_empty() || !batata_common::is_valid(group) {
+        return Err((
+            error::PARAMETER_VALIDATE_ERROR.code,
+            format!("invalid group : {group}"),
+        ));
+    }
+    if !namespace_id.trim().is_empty() {
+        if !batata_common::is_valid(namespace_id.trim()) {
+            return Err((
+                error::PARAMETER_VALIDATE_ERROR.code,
+                "invalid namespaceId".to_string(),
+            ));
+        }
+        if java_len(namespace_id) > 128 {
+            return Err((
+                error::PARAMETER_VALIDATE_ERROR.code,
+                "too long namespaceId, over 128".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Upstream `ConfigRemoveRequestHandler`: `ParamUtils.checkTenant(tenant)`,
+/// `ParamUtils.checkParam(dataId, group, "datumId", "rm")` and
+/// `ParamUtils.checkParam(tag)`. All failures map to `INVALID_PARAM` (400).
+fn validate_grpc_remove_params(
+    data_id: &str,
+    group: &str,
+    tenant: &str,
+    tag: &str,
+) -> Result<(), (i32, String)> {
+    if !tenant.trim().is_empty() {
+        if !batata_common::is_valid(tenant.trim()) {
+            return Err((400, "invalid tenant".to_string()));
+        }
+        if java_len(tenant) > 128 {
+            return Err((400, "too long tenant, over 128".to_string()));
+        }
+    }
+    if data_id.trim().is_empty() || !batata_common::is_valid(data_id.trim()) {
+        return Err((
+            error::PARAMETER_VALIDATE_ERROR.code,
+            format!("invalid dataId : {data_id}"),
+        ));
+    }
+    if group.trim().is_empty() || !batata_common::is_valid(group) {
+        return Err((
+            error::PARAMETER_VALIDATE_ERROR.code,
+            format!("invalid group : {group}"),
+        ));
+    }
+    if !tag.trim().is_empty() {
+        if !batata_common::is_valid(tag.trim()) {
+            return Err((400, format!("invalid tag : {tag}")));
+        }
+        if java_len(tag) > 16 {
+            return Err((400, "too long tag, over 16".to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Upstream `ParamUtils.checkParam(String tag)` used by
+/// `ConfigChangeBatchListenRequestHandler`. It throws IllegalArgumentException;
+/// the gRPC acceptor converts uncaught exceptions to `ErrorResponse.build(e)`
+/// with resultCode/errorCode 500 (`ResponseCode.FAIL`) and the raw message.
+fn validate_grpc_tag_v1(tag: &str) -> Result<(), (i32, String)> {
+    if !tag.trim().is_empty() {
+        if !batata_common::is_valid(tag.trim()) {
+            return Err((500, format!("invalid tag : {tag}")));
+        }
+        if java_len(tag) > 16 {
+            return Err((500, "too long tag, over 16".to_string()));
+        }
+    }
+    Ok(())
+}
+
 // Handler for ConfigPublishRequest - publishes/updates configuration
 #[derive(Clone)]
 /// `ConfigPublishHandler` data model.
@@ -506,26 +757,37 @@ impl PayloadHandler for ConfigPublishHandler {
         };
         let content = &request.content;
 
-        // Validate required fields
-        if data_id.is_empty() || group.is_empty() || content.is_empty() {
+        // Upstream ConfigPublishRequestHandler validates with
+        // ParamUtils.checkParam(dataId, group, "datumId", content) before
+        // reading any optional publish parameters.
+        let max_content = self.app_state.configuration.max_content() as usize;
+        let tag_param = request
+            .addition_map
+            .get("tag")
+            .map(String::as_str)
+            .unwrap_or("");
+        if let Err((code, message)) =
+            validate_grpc_publish_params(data_id, group, content, max_content, tag_param)
+        {
             let client_ip = payload
                 .metadata
                 .as_ref()
                 .map(|m| m.client_ip.as_str())
                 .unwrap_or("");
             warn!(
-                "Invalid config publish request: data_id={}, group={}, content_length={}, client_ip={}",
+                "Invalid config publish request: data_id={}, group={}, content_length={}, client_ip={}, error={}",
                 data_id,
                 group,
                 content.len(),
-                client_ip
+                client_ip,
+                message
             );
             let mut response = ConfigPublishResponse::new();
             response.response.request_id = request_id;
             response.response.result_code = ResponseCode::Fail.code();
-            response.response.error_code = error::PARAMETER_VALIDATE_ERROR.code;
+            response.response.error_code = code;
             response.response.success = false;
-            response.response.message = "data_id, group, and content are required".to_string();
+            response.response.message = message;
             return Ok(response.build_payload());
         }
 
@@ -655,7 +917,7 @@ impl PayloadHandler for ConfigPublishHandler {
         let encrypted_data_key = encrypted_data_key.as_str();
 
         // Handle gray (beta/tag) publish
-        if !beta_ips.is_empty() {
+        if !beta_ips.trim().is_empty() {
             // Check max gray version count
             if is_gray_version_over_max_count(
                 persistence,
@@ -670,10 +932,10 @@ impl PayloadHandler for ConfigPublishHandler {
                 let mut response = ConfigPublishResponse::new();
                 response.response.request_id = request_id;
                 response.response.result_code = ResponseCode::Fail.code();
-                response.response.error_code = 20010; // CONFIG_GRAY_OVER_MAX_VERSION_COUNT
+                response.response.error_code = error::CONFIG_GRAY_OVER_MAX_VERSION_COUNT.code;
                 response.response.success = false;
                 response.response.message =
-                    format!("gray config version is over max count: {}", max_gray_count);
+                    format!("gray config version is over max count :{}", max_gray_count);
                 return Ok(response.build_payload());
             }
             let gray_rule_info = crate::model::gray_rule::GrayRulePersistInfo::new_beta(
@@ -710,6 +972,8 @@ impl PayloadHandler for ConfigPublishHandler {
                 .await
             {
                 Ok(_) => {
+                    self.config_change_notifier
+                        .notify_change(tenant, group, data_id);
                     let mut response = ConfigPublishResponse::new();
                     response.response.request_id = request_id;
                     return Ok(response.build_payload());
@@ -726,7 +990,7 @@ impl PayloadHandler for ConfigPublishHandler {
             }
         }
 
-        if !tag.is_empty() {
+        if !tag.trim().is_empty() {
             let gray_name = format!("tag_{}", tag);
             // Check max gray version count
             if is_gray_version_over_max_count(
@@ -742,10 +1006,10 @@ impl PayloadHandler for ConfigPublishHandler {
                 let mut response = ConfigPublishResponse::new();
                 response.response.request_id = request_id;
                 response.response.result_code = ResponseCode::Fail.code();
-                response.response.error_code = 20010; // CONFIG_GRAY_OVER_MAX_VERSION_COUNT
+                response.response.error_code = error::CONFIG_GRAY_OVER_MAX_VERSION_COUNT.code;
                 response.response.success = false;
                 response.response.message =
-                    format!("gray config version is over max count: {}", max_gray_count);
+                    format!("gray config version is over max count :{}", max_gray_count);
                 return Ok(response.build_payload());
             }
 
@@ -783,6 +1047,8 @@ impl PayloadHandler for ConfigPublishHandler {
                 .await
             {
                 Ok(_) => {
+                    self.config_change_notifier
+                        .notify_change(tenant, group, data_id);
                     let mut response = ConfigPublishResponse::new();
                     response.response.request_id = request_id;
                     return Ok(response.build_payload());
@@ -1117,12 +1383,21 @@ impl PayloadHandler for ConfigRemoveHandler {
         let data_id = &request.config_request.data_id;
         let group = &request.config_request.group;
         let tenant_raw = &request.config_request.tenant;
-        let tenant = if tenant_raw.is_empty() {
+        let tag = &request.tag;
+        let tenant = if tenant_raw.trim().is_empty() {
             "public"
         } else {
             tenant_raw.as_str()
         };
-        let tag = &request.tag;
+        if let Err((code, message)) = validate_grpc_remove_params(data_id, group, tenant, tag) {
+            let mut response = ConfigRemoveResponse::new();
+            response.response.request_id = request_id;
+            response.response.result_code = ResponseCode::Fail.code();
+            response.response.error_code = code;
+            response.response.success = false;
+            response.response.message = message;
+            return Ok(response.build_payload());
+        }
 
         let src_user = "";
         let src_ip = payload
@@ -1467,6 +1742,17 @@ impl PayloadHandler for ConfigBatchListenHandler {
         let request = ConfigBatchListenRequest::from(payload);
         let request_id = request.request_id();
 
+        let tag_header = request.get_header("Vipserver-Tag").unwrap_or_default();
+        if let Err((code, message)) = validate_grpc_tag_v1(&tag_header) {
+            let mut response = ConfigChangeBatchListenResponse::new();
+            response.response.request_id = request_id;
+            response.response.result_code = ResponseCode::Fail.code();
+            response.response.error_code = code;
+            response.response.success = false;
+            response.response.message = message;
+            return Ok(response.build_payload());
+        }
+
         let subscriber_manager = &self.app_state.config_subscriber_manager;
         let connection_id = &_connection.meta_info.connection_id;
         let client_ip = &_connection.meta_info.remote_ip;
@@ -1479,8 +1765,13 @@ impl PayloadHandler for ConfigBatchListenHandler {
             client_ip
         );
 
-        // Build client labels once for gray matching
-        let labels = build_client_labels(_connection);
+        // Build client labels once for gray matching. Upstream reads the
+        // `Vipserver-Tag` header off the batch-listen request and passes it
+        // into the gray matcher alongside client IP and connection labels.
+        let mut labels = build_client_labels(_connection);
+        if !tag_header.is_empty() {
+            insert_tag_label(&mut labels, &tag_header);
+        }
 
         // Phase 1: Register/unregister subscriptions (fast, in-memory DashMap ops)
         // and collect normalized contexts for DB queries.
@@ -1562,7 +1853,7 @@ impl PayloadHandler for ConfigBatchListenHandler {
                     )
                     .await
                     {
-                        Ok(Some((_, gray_md5, _, _, _))) => EffectiveMd5::Found(gray_md5),
+                        Ok(Some(matched)) => EffectiveMd5::Found(matched.md5),
                         Err(e) => {
                             warn!(
                                 error = %e,
@@ -2387,6 +2678,104 @@ mod tests {
         assert_eq!(
             batata_persistence::content_md5("key=value"),
             "ef176a6c424f954fa42d4cde03949897"
+        );
+    }
+
+    #[test]
+    fn test_grpc_publish_validation_matches_upstream_param_order() {
+        // ParamUtils.checkParam(dataId, group, "datumId", content)
+        assert_eq!(
+            validate_grpc_publish_params("", "G", "c", 100, ""),
+            Err((20002, "invalid dataId : ".to_string()))
+        );
+        assert_eq!(validate_grpc_publish_params("d", "G", "c", 100, ""), Ok(()));
+        assert_eq!(
+            validate_grpc_publish_params("d", "bad group", "c", 100, ""),
+            Err((20002, "invalid group : bad group".to_string()))
+        );
+        assert_eq!(
+            validate_grpc_publish_params("d", "G", "   ", 100, ""),
+            Err((20002, "content is blank :    ".to_string()))
+        );
+        assert_eq!(
+            validate_grpc_publish_params("d", "G", "12345", 4, ""),
+            Err((20002, "invalid content, over 4".to_string()))
+        );
+        // ParamUtils.checkParam(tag) maps IllegalArgumentException to 400.
+        assert_eq!(
+            validate_grpc_publish_params("d", "G", "c", 100, "bad tag"),
+            Err((400, "invalid tag : bad tag".to_string()))
+        );
+        assert_eq!(
+            validate_grpc_publish_params("d", "G", "c", 100, &"a".repeat(17)),
+            Err((400, "too long tag, over 16".to_string()))
+        );
+        // Unicode letters are valid (Character.isLetterOrDigit), and the tag
+        // length check counts UTF-16 units rather than bytes.
+        assert_eq!(
+            validate_grpc_publish_params("d", "G", "c", 100, "汉汉汉汉"),
+            Ok(())
+        );
+        assert_eq!(
+            validate_grpc_publish_params("d", "G", "c", 100, &"汉".repeat(17)),
+            Err((400, "too long tag, over 16".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_grpc_query_validation_matches_upstream_check_param() {
+        assert_eq!(validate_grpc_query_params("d", "G", "public"), Ok(()));
+        assert_eq!(
+            validate_grpc_query_params("../x", "G", "public"),
+            Err((20002, "invalid dataId : ../x".to_string()))
+        );
+        assert_eq!(
+            validate_grpc_query_params("d", "..", "public"),
+            Err((20002, "invalid group : ..".to_string()))
+        );
+        assert_eq!(
+            validate_grpc_query_params("d", "G", "bad namespace"),
+            Err((20002, "invalid namespaceId".to_string()))
+        );
+        assert_eq!(
+            validate_grpc_query_params("d", "G", &"n".repeat(129)),
+            Err((20002, "too long namespaceId, over 128".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_grpc_remove_and_listen_validation_match_upstream() {
+        assert_eq!(
+            validate_grpc_remove_params("d", "G", "public", "canary"),
+            Ok(())
+        );
+        assert_eq!(
+            validate_grpc_remove_params("d", "G", "bad tenant", ""),
+            Err((400, "invalid tenant".to_string()))
+        );
+        assert_eq!(
+            validate_grpc_remove_params("d", "G", &"t".repeat(129), ""),
+            Err((400, "too long tenant, over 128".to_string()))
+        );
+        assert_eq!(
+            validate_grpc_remove_params("", "G", "public", ""),
+            Err((20002, "invalid dataId : ".to_string()))
+        );
+        assert_eq!(
+            validate_grpc_remove_params("d", "G", "public", "bad tag"),
+            Err((400, "invalid tag : bad tag".to_string()))
+        );
+        // ConfigChangeBatchListenRequestHandler calls ParamUtils.checkParam
+        // (v1) outside a response-typed catch; the acceptor builds an
+        // ErrorResponse with ResponseCode.FAIL (500).
+        assert_eq!(validate_grpc_tag_v1("canary"), Ok(()));
+        assert_eq!(
+            validate_grpc_tag_v1("bad tag"),
+            Err((500, "invalid tag : bad tag".to_string()))
+        );
+        assert_eq!(
+            validate_grpc_tag_v1(&"a".repeat(17)),
+            Err((500, "too long tag, over 16".to_string()))
         );
     }
 }

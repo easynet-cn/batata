@@ -81,6 +81,7 @@ fn api_facade_config_detail_info_flattens_inherited_metadata_once() {
         encrypted_data_key: String::new(),
         create_user: "u".into(),
         create_ip: "127.0.0.1".into(),
+        schema: "s".into(),
     };
     let json = serde_json::to_string(&detail).expect("ConfigDetailInfo must serialize");
 

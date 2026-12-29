@@ -3,11 +3,14 @@ package io.batata.sdkdiff;
 import com.alibaba.nacos.api.NacosFactory;
 import com.alibaba.nacos.api.config.ConfigService;
 import com.alibaba.nacos.api.config.listener.Listener;
+import com.alibaba.nacos.api.config.model.ConfigGrayInfo;
 import com.alibaba.nacos.api.exception.NacosException;
 import com.alibaba.nacos.api.naming.NamingService;
 import com.alibaba.nacos.api.naming.listener.EventListener;
 import com.alibaba.nacos.api.naming.pojo.Instance;
 import com.alibaba.nacos.api.PropertyKeyConst;
+import com.alibaba.nacos.maintainer.client.NacosMaintainerFactory;
+import com.alibaba.nacos.maintainer.client.config.ConfigMaintainerService;
 
 import java.util.List;
 import java.util.Properties;
@@ -52,6 +55,13 @@ public final class CuratedScenarios {
 
         ConfigService config = NacosFactory.createConfigService(props);
         NamingService naming = NacosFactory.createNamingService(props);
+        ConfigMaintainerService maintainer;
+        try {
+            maintainer = NacosMaintainerFactory.createConfigMaintainerService(props);
+        } catch (NacosException e) {
+            maintainer = null;
+        }
+        final ConfigMaintainerService admin = maintainer;
 
         scenario("config-read-missing", () -> {
             String dataId = "sdkdiff-curated-missing";
@@ -168,7 +178,48 @@ public final class CuratedScenarios {
             check(true, "idleWindowMs=12000 evidence-only");
         });
 
-        System.out.println("SUMMARY|total=7|pass=" + (7 - failures) + "|fail=" + failures);
+        // Gray (beta) admin lifecycle through the official maintainer client:
+        // publishConfig formal -> publishBetaConfig -> queryBeta -> stopBeta ->
+        // queryBeta again (now rejected). Drives the admin HTTP plane so the
+        // analyzer diffs the /v3/admin/cs/config beta branch and gray response
+        // DTO field by field. Tag/gray-name APIs have no 3.3.1 SDK wrapper, so
+        // those wire contracts are covered by java-protocol-tests instead.
+        scenario("config-beta-admin", () -> {
+            if (admin == null) {
+                check(false, "maintainerServiceCreated=false");
+                return;
+            }
+            String dataId = "sdkdiff-curated-beta";
+            String formalContent = "sdkdiff-beta-formal-v1";
+            String betaContent = "sdkdiff-beta-gray-v1";
+            try {
+                boolean formal = admin.publishConfig(dataId, GROUP, "", formalContent);
+                boolean beta = admin.publishBetaConfig(dataId, GROUP, "", betaContent,
+                        null, null, null, null, null, "127.0.0.1");
+                ConfigGrayInfo gray = admin.queryBeta(dataId, GROUP, "");
+                boolean queried = gray != null && betaContent.equals(gray.getContent())
+                        && "beta".equals(gray.getGrayName())
+                        && gray.getGrayRule() != null && gray.getGrayRule().contains("\"type\":\"beta\"");
+                boolean stopped = admin.stopBeta(dataId, GROUP, "");
+                boolean goneAfterStop = false;
+                try {
+                    admin.queryBeta(dataId, GROUP, "");
+                } catch (NacosException expected) {
+                    goneAfterStop = true;
+                }
+                check(formal && beta && queried && stopped && goneAfterStop,
+                        "formal=" + formal + " beta=" + beta + " queried=" + queried
+                                + " stopped=" + stopped + " goneAfterStop=" + goneAfterStop);
+            } finally {
+                try {
+                    admin.deleteConfig(dataId, GROUP, "");
+                } catch (Exception ignored) {
+                    // cleanup best effort
+                }
+            }
+        });
+
+        System.out.println("SUMMARY|total=8|pass=" + (8 - failures) + "|fail=" + failures);
         System.exit(failures);
     }
 

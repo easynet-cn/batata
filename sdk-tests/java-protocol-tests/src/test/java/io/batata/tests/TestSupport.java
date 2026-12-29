@@ -9,6 +9,8 @@ import com.alibaba.nacos.api.naming.NamingService;
 import com.alibaba.nacos.api.naming.pojo.Instance;
 import com.alibaba.nacos.api.naming.pojo.ServiceInfo;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.List;
 import java.util.function.Supplier;
 
@@ -29,6 +31,24 @@ public final class TestSupport {
     private static final long POLL_INTERVAL_MS = 200;
 
     private TestSupport() {
+    }
+
+    /**
+     * Lowercase hex MD5 of the UTF-8 bytes of {@code content}, matching Nacos
+     * {@code ConfigOperationService} / {@code ConfigInfo#md5}.
+     */
+    public static String md5Hex(String content) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("MD5");
+            byte[] bytes = digest.digest(content.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(bytes.length * 2);
+            for (byte b : bytes) {
+                sb.append(String.format("%02x", b));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /**

@@ -1,0 +1,297 @@
+{
+  "schema": "batata.nacos.gray-contract.v1",
+  "upstream": {
+    "project": "nacos",
+    "version": "3.3.1",
+    "revision": "6ba5e325f",
+    "paths": {
+      "controller": "config/src/main/java/com/alibaba/nacos/config/server/controller/v3/ConfigControllerV3.java",
+      "operationService": "config/src/main/java/com/alibaba/nacos/config/server/service/ConfigOperationService.java",
+      "forms": "config/src/main/java/com/alibaba/nacos/config/server/model/form/ConfigForm.java",
+      "paramUtils": "config/src/main/java/com/alibaba/nacos/config/server/utils/ParamUtils.java",
+      "grayRules": "config/src/main/java/com/alibaba/nacos/config/server/model/gray",
+      "grayPersistence": "config/src/main/java/com/alibaba/nacos/config/server/service/repository/extrnal/ExternalConfigInfoGrayPersistServiceImpl.java",
+      "openApiGrayTest": "test/openapi-test/src/test/java/com/alibaba/nacos/test/adminapi/config/ConfigGrayAdminApiOpenApiITCase.java"
+    }
+  },
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/nacos/v3/admin/cs/config",
+      "required": ["groupName", "dataId"],
+      "response": "Result<ConfigDetailInfo>",
+      "notFound": "Config not exist, please publish Config first."
+    },
+    {
+      "method": "POST",
+      "path": "/nacos/v3/admin/cs/config",
+      "form": ["groupName", "dataId", "content"],
+      "headers": ["betaIps", "casMd5"],
+      "grayTriggers": ["betaIps header", "tag form field"],
+      "response": "Result<Boolean>"
+    },
+    {
+      "method": "GET",
+      "path": "/nacos/v3/admin/cs/config/beta",
+      "required": ["groupName", "dataId"],
+      "response": "Result<ConfigGrayInfo>",
+      "notFound": "Config is not in beta."
+    },
+    {
+      "method": "DELETE",
+      "path": "/nacos/v3/admin/cs/config/beta",
+      "required": ["groupName", "dataId"],
+      "response": "Result<Boolean>"
+    },
+    {
+      "method": "POST",
+      "path": "/nacos/v3/admin/cs/config/gray",
+      "form": [
+        "groupName",
+        "dataId",
+        "content",
+        "grayName",
+        "grayRuleExp",
+        "grayVersion",
+        "grayPriority"
+      ],
+      "queryOrForm": ["grayType", "grayMatchRuleExp"],
+      "headers": ["casMd5"],
+      "defaults": {
+        "grayType": "tagv2",
+        "grayPriority": 0
+      },
+      "response": "Result<Boolean>"
+    },
+    {
+      "method": "GET",
+      "path": "/nacos/v3/admin/cs/config/gray",
+      "required": ["groupName", "dataId", "grayName"],
+      "response": "Result<ConfigGrayInfo>",
+      "notFound": "Config gray version not found."
+    },
+    {
+      "method": "DELETE",
+      "path": "/nacos/v3/admin/cs/config/gray",
+      "required": ["groupName", "dataId", "grayName"],
+      "response": "Result<Boolean>"
+    },
+    {
+      "method": "GET",
+      "path": "/nacos/v3/client/cs/config",
+      "required": ["groupName", "dataId"],
+      "optional": ["namespaceId"],
+      "response": "Result<ConfigQueryResponse>"
+    }
+  ],
+  "errorCodes": {
+    "PARAMETER_MISSING": { "code": 10000, "http": 400, "message": "parameter missing" },
+    "PARAMETER_VALIDATE_ERROR": { "code": 20002, "http": 400, "message": "parameter validate error" },
+    "RESOURCE_CONFLICT": { "code": 20005, "http": 500, "message": "resource conflict" },
+    "RESOURCE_NOT_FOUND": { "code": 20004, "http": 404, "message": "resource not found" },
+    "CONFIG_GRAY_OVER_MAX_VERSION_COUNT": {
+      "code": 20010,
+      "http": 400,
+      "detail": "gray config version is over max count :<N>",
+      "defaultMax": 10
+    },
+    "CONFIG_GRAY_RULE_FORMAT_INVALID": {
+      "code": 20011,
+      "http": 400,
+      "message": "config gray rule format invalid"
+    },
+    "CONFIG_GRAY_VERSION_INVALID": {
+      "code": 20012,
+      "http": 400,
+      "message": "config gray rule version invalid"
+    },
+    "CAS_PUBLISH_GRAY": {
+      "code": 20005,
+      "http": 500,
+      "detail": "Cas publish gray config fail, server md5 may have changed."
+    },
+    "CAS_PUBLISH_FORMAL": {
+      "code": 20005,
+      "http": 500,
+      "detail": "Cas publish fail, server md5 may have changed."
+    }
+  },
+  "validation": {
+    "requiredOrder": {
+      "publishConfig": ["groupName", "dataId", "content"],
+      "publishGray": ["groupName", "dataId", "content", "grayName", "grayRuleExp", "grayVersion"],
+      "queryGray": ["groupName", "dataId", "grayName"]
+    },
+    "parameterMissingDetail": "Required parameter '<name>' type String is not present",
+    "dataId": { "pattern": "ParamUtils.isValid(dataId.trim())", "error": "invalid dataId : <value>" },
+    "group": { "pattern": "ParamUtils.isValid(group)", "error": "invalid group : <value>" },
+    "content": {
+      "blankError": "content is blank : <value>",
+      "overMaxError": "invalid content, over <max>"
+    },
+    "namespaceId": {
+      "invalidError": "invalid namespaceId",
+      "tooLongError": "too long namespaceId, over 128"
+    },
+    "tagV2": {
+      "invalidError": "invalid tag : <value>",
+      "tooLongError": "too long tag, over 16"
+    },
+    "grayName": {
+      "controllerChecks": ["ParamUtils.isValid(grayName.trim())"],
+      "controllerInvalidError": "invalid grayName : <value>",
+      "v2Checks": ["javaLength <= 128", "pathEncodedFilenameLength <= 255 (except rocksdb)"],
+      "v2InvalidError": "invalid grayName : <value>",
+      "tooLongError": "too long grayName, over 128",
+      "filenameTooLongError": "too long grayName after path encoding, over 255"
+    },
+    "advanceInfo": {
+      "configTags": { "maxCount": 5, "maxItemLength": 64 },
+      "descMaxLength": 128,
+      "useMaxLength": 32,
+      "effectMaxLength": 32,
+      "typeMaxLength": 32,
+      "schemaMaxLength": 32768
+    }
+  },
+  "rules": {
+    "types": [
+      { "type": "beta", "version": "1.0.0", "priority": 2147483647, "matchLabel": "ClientIp", "operator": "IN" },
+      { "type": "tag", "version": "1.0.0", "priority": 2147483646, "matchLabel": "Vipserver-Tag", "operator": "EQ" },
+      { "type": "tagv2", "version": "1.0.0", "expr": "key=value1,value2", "operator": "SINGLE_TAG_IN" },
+      { "type": "tagv2", "version": "1.1.0", "expr": "a=x && b=y || c=z", "operator": "DNF_AND_OR" }
+    ],
+    "sort": "priority DESC, grayName ASC",
+    "queryFlags": {
+      "betaMatched": { "beta": true },
+      "tagMatched": { "tag": "URLEncoder.encode(rawGrayRuleExp, UTF-8)" },
+      "tagv2Matched": {},
+      "specialTagNotFound": { "errorCode": 300, "message": "config data not exist", "tag": "request.tag" }
+    }
+  },
+  "goldenVectors": [
+    {
+      "name": "beta-matches-client-ip",
+      "rule": { "type": "beta", "version": "1.0.0", "expr": "10.0.0.1,10.0.0.2", "priority": 2147483647 },
+      "labels": { "ClientIp": "10.0.0.2" },
+      "expectedMatch": true
+    },
+    {
+      "name": "beta-does-not-match-other-ip",
+      "rule": { "type": "beta", "version": "1.0.0", "expr": "10.0.0.1,10.0.0.2", "priority": 2147483647 },
+      "labels": { "ClientIp": "10.0.0.3" },
+      "expectedMatch": false
+    },
+    {
+      "name": "tag-matches-vipserver-tag",
+      "rule": { "type": "tag", "version": "1.0.0", "expr": "canary", "priority": 2147483646 },
+      "labels": { "Vipserver-Tag": "canary" },
+      "expectedMatch": true
+    },
+    {
+      "name": "tag-does-not-match-other-tag",
+      "rule": { "type": "tag", "version": "1.0.0", "expr": "canary", "priority": 2147483646 },
+      "labels": { "Vipserver-Tag": "stable" },
+      "expectedMatch": false
+    },
+    {
+      "name": "tagv2-single-key-in-values",
+      "rule": { "type": "tagv2", "version": "1.0.0", "expr": "region=hz,sh", "priority": 0 },
+      "labels": { "region": "sh" },
+      "expectedMatch": true
+    },
+    {
+      "name": "tagv2-single-key-not-in-values",
+      "rule": { "type": "tagv2", "version": "1.0.0", "expr": "region=hz,sh", "priority": 0 },
+      "labels": { "region": "bj" },
+      "expectedMatch": false
+    },
+    {
+      "name": "tagv2-single-missing-label",
+      "rule": { "type": "tagv2", "version": "1.0.0", "expr": "region=hz", "priority": 0 },
+      "labels": { "zone": "hz" },
+      "expectedMatch": false
+    },
+    {
+      "name": "tagv2-multi-or-second-group",
+      "rule": { "type": "tagv2", "version": "1.1.0", "expr": "env=prod && region=hz || env=gray", "priority": 0 },
+      "labels": { "env": "gray" },
+      "expectedMatch": true
+    },
+    {
+      "name": "tagv2-multi-and-both-required",
+      "rule": { "type": "tagv2", "version": "1.1.0", "expr": "env=prod && region=hz || env=gray", "priority": 0 },
+      "labels": { "env": "prod" },
+      "expectedMatch": false
+    },
+    {
+      "name": "tagv2-multi-and-all-match",
+      "rule": { "type": "tagv2", "version": "1.1.0", "expr": "env=prod && region=hz", "priority": 0 },
+      "labels": { "env": "prod", "region": "hz" },
+      "expectedMatch": true
+    }
+  ],
+  "invalidVectors": [
+    {
+      "name": "unknown-type",
+      "rule": { "type": "unknown", "version": "1.0.0", "expr": "x", "priority": 0 },
+      "expectedError": "CONFIG_GRAY_VERSION_INVALID"
+    },
+    {
+      "name": "unknown-version",
+      "rule": { "type": "tagv2", "version": "9.9.9", "expr": "region=hz", "priority": 0 },
+      "expectedError": "CONFIG_GRAY_VERSION_INVALID"
+    },
+    {
+      "name": "tagv2-single-missing-equals",
+      "rule": { "type": "tagv2", "version": "1.0.0", "expr": "region", "priority": 0 },
+      "expectedError": "CONFIG_GRAY_RULE_FORMAT_INVALID"
+    },
+    {
+      "name": "tagv2-single-invalid-key-char",
+      "rule": { "type": "tagv2", "version": "1.0.0", "expr": "region/zone=hz", "priority": 0 },
+      "expectedError": "CONFIG_GRAY_RULE_FORMAT_INVALID"
+    },
+    {
+      "name": "tagv2-single-empty-value",
+      "rule": { "type": "tagv2", "version": "1.0.0", "expr": "region=", "priority": 0 },
+      "expectedError": "CONFIG_GRAY_RULE_FORMAT_INVALID"
+    },
+    {
+      "name": "tagv2-multi-duplicate-key-in-and-group",
+      "rule": { "type": "tagv2", "version": "1.1.0", "expr": "env=prod && env=gray", "priority": 0 },
+      "expectedError": "CONFIG_GRAY_RULE_FORMAT_INVALID"
+    },
+    {
+      "name": "tagv2-multi-empty-or-group",
+      "rule": { "type": "tagv2", "version": "1.1.0", "expr": "env=prod || ", "priority": 0 },
+      "expectedError": "CONFIG_GRAY_RULE_FORMAT_INVALID"
+    }
+  ],
+  "batataExtensionAllowList": [
+    {
+      "surface": "POST /nacos/v3/admin/cs/config/beta",
+      "reason": "batata extension; upstream only exposes GET/DELETE /beta and publishes beta through POST /config betaIps header"
+    },
+    {
+      "surface": "GET /nacos/v3/admin/cs/config/beta/versions",
+      "reason": "batata extension listing gray versions"
+    },
+    {
+      "surface": "GET /nacos/v3/admin/cs/config/beta/list",
+      "reason": "batata extension paginated gray listing"
+    },
+    {
+      "surface": "GET /nacos/v3/admin/cs/config/gray/info",
+      "reason": "batata extension querying a gray row without grayName"
+    },
+    {
+      "surface": "POST /nacos/v3/admin/cs/config/gray extension fields betaIps/tag/percentage/ipRange",
+      "reason": "only used when no upstream gray field (grayName/grayRuleExp/grayMatchRuleExp/grayVersion/grayType) is supplied"
+    },
+    {
+      "surface": "gray rule types percentage / ip_range",
+      "reason": "batata-only gray rule types; never used by upstream type/version dispatch"
+    }
+  ]
+}

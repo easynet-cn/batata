@@ -14,6 +14,7 @@ use batata_common::datetime::{DateTimeExt, Utc};
 use batata_persistence::model::ConfigGrayStorageData;
 use futures::StreamExt;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use batata_common::IdentityContext;
 use batata_common::{DEFAULT_NAMESPACE_ID, default_page_no, default_page_size_small, is_valid};
@@ -47,10 +48,10 @@ struct SearchPageParam {
 struct ListConfigParam {
     #[serde(flatten)]
     config_form: ConfigForm,
-    #[serde(default = "default_page_no")]
-    pub page_no: u64,
-    #[serde(default = "default_page_size_small")]
-    pub page_size: u64,
+    #[serde(default = "default_page_no_i64")]
+    pub page_no: i64,
+    #[serde(default = "default_page_size_i64")]
+    pub page_size: i64,
     #[serde(default = "default_search")]
     pub _search: String,
     #[serde(default)]
@@ -61,13 +62,41 @@ fn default_search() -> String {
     "blur".to_string()
 }
 
+/// `PageForm` defaults from upstream (`pageNo = 1`, `pageSize = 100`).
+/// Kept as signed integers so negative input reaches the explicit
+/// `pageNo/pageSize should be positive integer` validation instead of an
+/// extractor parse error.
+fn default_page_no_i64() -> i64 {
+    1
+}
+
+fn default_page_size_i64() -> i64 {
+    100
+}
+
+/// Upstream `PageForm#validate` (Nacos 3.3.1 `core` module): both `pageNo`
+/// and `pageSize` must be positive integers, reported as 400 20002.
+fn validate_page_params(page_no: i64, page_size: i64) -> std::result::Result<(), HttpResponse> {
+    if page_no < 1 {
+        return Err(admin_param_validate(format!(
+            "Required parameter 'pageNo' should be positive integer, current is {page_no}"
+        )));
+    }
+    if page_size < 1 {
+        return Err(admin_param_validate(format!(
+            "Required parameter 'pageSize' should be positive integer, current is {page_size}"
+        )));
+    }
+    Ok(())
+}
+
 /// GET /v3/admin/cs/config
+///
+/// Upstream `ConfigControllerV3#getConfig`: validates `groupName` then `dataId`,
+/// 404s with `Config not exist, please publish Config first.`, decrypts content
+/// and returns `ConfigDetailInfo`.
 #[get("")]
-async fn get_config(
-    req: HttpRequest,
-    data: web::Data<AppState>,
-    params: web::Query<ConfigForm>,
-) -> impl Responder {
+async fn get_config(req: HttpRequest, data: web::Data<AppState>) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "")
             .action(ActionTypes::Read)
@@ -76,29 +105,36 @@ async fn get_config(
             .build()
     );
 
-    let namespace_id = if params.namespace_id.is_empty() {
-        DEFAULT_NAMESPACE_ID.to_string()
-    } else {
-        params.namespace_id.clone()
+    let params: AdminConfigQueryParam = match parse_admin_query(&req) {
+        Ok(params) => params,
+        Err(resp) => return resp,
+    };
+    let (data_id, group_name, namespace_id) = match params.require_data_group() {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
     };
 
-    let result = match data
+    let config = match data
         .persistence()
-        .config_find_one(&params.data_id, &params.group_name, &namespace_id)
+        .config_find_one(&data_id, &group_name, &namespace_id)
         .await
     {
-        Ok(config) => config.map(ConfigDetailInfo::from),
-        Err(e) => {
-            return model::common::Result::<String>::http_response(
-                500,
-                error::SERVER_ERROR.code,
-                e.to_string(),
-                String::new(),
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            return model::common::Result::<String>::http_not_found(
+                &error::RESOURCE_NOT_FOUND,
+                "Config not exist, please publish Config first.",
             );
         }
+        Err(e) => return admin_server_error(e.to_string()),
     };
 
-    model::common::Result::<Option<ConfigDetailInfo>>::http_success(result)
+    let enc_svc = crate::service::encryption::get_encryption_provider(&data);
+    let mut detail = ConfigDetailInfo::from(config);
+    detail.content = enc_svc
+        .decrypt_if_needed(&data_id, &detail.content, &detail.encrypted_data_key)
+        .await;
+    model::common::Result::<ConfigDetailInfo>::http_success(detail)
 }
 
 /// GET /v3/admin/cs/config/list
@@ -115,6 +151,13 @@ async fn list_configs(
             .api_type(ApiType::AdminApi)
             .build()
     );
+
+    // Upstream `ConfigControllerV3#list`: `configForm.blurSearchValidate()`
+    // (empty groupName/dataId become empty search terms) then
+    // `pageForm.validate()` (pageNo/pageSize must be positive).
+    if let Err(resp) = validate_page_params(params.page_no, params.page_size) {
+        return resp;
+    }
 
     let mut namespace_id = params.config_form.namespace_id.clone();
     if namespace_id.is_empty() {
@@ -150,11 +193,13 @@ async fn list_configs(
         Vec::new()
     };
 
+    let page_no = params.page_no as u64;
+    let page_size = params.page_size as u64;
     match data
         .persistence()
         .config_search_page(
-            params.page_no,
-            params.page_size,
+            page_no,
+            page_size,
             &namespace_id,
             &data_id,
             &group_name,
@@ -169,7 +214,7 @@ async fn list_configs(
             let api_page = batata_api::Page::<ConfigBasicInfo>::new(
                 page.total_count,
                 page.page_number,
-                params.page_size,
+                page_size,
                 page.page_items
                     .into_iter()
                     .map(ConfigBasicInfo::from)
@@ -191,14 +236,16 @@ async fn list_configs(
 
 /// POST /v3/admin/cs/config
 ///
-/// Also handles beta/gray publishing when `betaIps` HTTP header is present
-/// (nacos maintainer-client sends betaIps as a header on this same endpoint).
+/// Upstream `ConfigControllerV3#publishConfig`. Accepts parameters from the
+/// query string or a form body. When the `betaIps` header or a non-blank `tag`
+/// parameter is present, publishes a beta/tag gray version with CAS/max-count
+/// semantics matching `ConfigOperationService`.
 #[post("")]
 async fn create_config(
     req: HttpRequest,
     data: web::Data<AppState>,
     notifier: web::Data<Arc<ConfigChangeNotifier>>,
-    form: web::Form<ConfigForm>,
+    body: web::Bytes,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "")
@@ -208,77 +255,38 @@ async fn create_config(
             .build()
     );
 
-    if form.data_id.is_empty() {
-        return model::common::Result::<String>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
-            error::PARAMETER_MISSING.code,
-            error::PARAMETER_MISSING.message.to_string(),
-            "Required parameter 'dataId' type String is not present",
-        );
-    }
-
-    if !is_valid(&form.data_id) {
-        return model::common::Result::<String>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
-            error::PARAMETER_VALIDATE_ERROR.code,
-            error::PARAMETER_VALIDATE_ERROR.message.to_string(),
-            format!("invalid dataId : {}", form.data_id),
-        );
-    }
-
-    if form.group_name.is_empty() {
-        return model::common::Result::<String>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
-            error::PARAMETER_MISSING.code,
-            error::PARAMETER_MISSING.message.to_string(),
-            "Required parameter 'groupName' type String is not present",
-        );
-    }
-
-    if !is_valid(&form.group_name) {
-        return model::common::Result::<String>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
-            error::PARAMETER_VALIDATE_ERROR.code,
-            error::PARAMETER_VALIDATE_ERROR.message.to_string(),
-            format!("invalid group : {}", form.group_name),
-        );
-    }
-
-    if form.content.is_empty() {
-        return model::common::Result::<String>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
-            error::PARAMETER_MISSING.code,
-            error::PARAMETER_MISSING.message.to_string(),
-            "Required parameter 'content' type String is not present",
-        );
-    }
-
-    if form.content.chars().count() > data.configuration.max_content() as usize {
-        return model::common::Result::<String>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
-            error::PARAMETER_VALIDATE_ERROR.code,
-            error::PARAMETER_VALIDATE_ERROR.message.to_string(),
-            format!("invalid content, over {}", data.configuration.max_content()),
-        );
-    }
-
-    let change_message = match normalize_change_message(form.change_message.clone()) {
-        Ok(message) => message,
-        Err(message) => {
-            return model::common::Result::<String>::http_response(
-                StatusCode::BAD_REQUEST.as_u16(),
-                error::PARAMETER_VALIDATE_ERROR.code,
-                error::PARAMETER_VALIDATE_ERROR.message.to_string(),
-                message,
-            );
-        }
+    let mut config_form: ConfigForm = match parse_admin_params(&req, &body) {
+        Ok(form) => form,
+        Err(resp) => return resp,
     };
 
-    let mut config_form = form.into_inner();
-    if config_form.namespace_id.is_empty() {
-        config_form.namespace_id = DEFAULT_NAMESPACE_ID.to_string();
+    // ConfigFormV3#validateWithContent: groupName, dataId, content.
+    if let Err(resp) = require_non_blank_param(Some(&config_form.group_name), "groupName") {
+        return resp;
     }
-    config_form.namespace_id = config_form.namespace_id.trim().to_string();
+    if let Err(resp) = require_non_blank_param(Some(&config_form.data_id), "dataId") {
+        return resp;
+    }
+    if let Err(resp) = require_non_blank_param(Some(&config_form.content), "content") {
+        return resp;
+    }
+
+    let max_content = data.configuration.max_content() as usize;
+    if let Err(resp) = validate_core_config_params(
+        max_content,
+        &config_form.data_id,
+        &config_form.group_name,
+        &config_form.content,
+    ) {
+        return resp;
+    }
+
+    let tag_raw = config_form.tag.clone().unwrap_or_default();
+    if let Err(resp) = validate_tag_v2(&tag_raw) {
+        return resp;
+    }
+
+    config_form.namespace_id = normalize_namespace(&config_form.namespace_id);
     config_form.r#type = ConfigType::from_str(&config_form.r#type)
         .unwrap_or_default()
         .to_string();
@@ -290,167 +298,204 @@ async fn create_config(
             .unwrap_or_else(|| ctx.username.clone()),
         None => config_form.src_user.take().unwrap_or_default(),
     };
+    let src_ip = request_src_ip(&req);
 
-    let src_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned();
+    if let Err(resp) = validate_config_advance_info(
+        &config_form.config_tags,
+        &config_form.desc,
+        config_form.r#use.as_deref().unwrap_or(""),
+        config_form.effect.as_deref().unwrap_or(""),
+        &config_form.r#type,
+        config_form.schema.as_deref().unwrap_or(""),
+    ) {
+        return resp;
+    }
 
-    // Check for betaIps header — if present, publish as gray/beta config
-    // (Nacos maintainer-client sends betaIps as an HTTP header on the same endpoint)
+    let supplied_key = config_form.encrypted_data_key.clone().unwrap_or_default();
+    let enc_svc = crate::service::encryption::get_encryption_provider(&data);
+    let (content, encrypted_data_key) = if is_blank(&supplied_key) {
+        enc_svc
+            .encrypt_if_needed(&config_form.data_id, &config_form.content)
+            .await
+    } else {
+        (config_form.content.clone(), supplied_key)
+    };
+
     let beta_ips = req
         .headers()
         .get("betaIps")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let cas_md5 = cas_md5_header(&req);
+    let max_gray_count = data.configuration.config_gray_max_version_count();
+    let persistence = data.persistence();
 
-    if !beta_ips.is_empty() {
-        let gray_rule_info = crate::model::gray_rule::GrayRulePersistInfo::new_beta(
+    // beta publish (header betaIps)
+    if !is_blank(&beta_ips) {
+        let gray_name = crate::model::gray_rule::rule_type::BETA;
+        let gray_rule = match build_gray_rule_json(
+            crate::model::gray_rule::rule_type::BETA,
+            crate::model::gray_rule::GRAY_RULE_VERSION,
             &beta_ips,
             crate::model::gray_rule::BetaGrayRule::PRIORITY,
-        );
-        let gray_rule = match gray_rule_info.to_json() {
+        ) {
             Ok(json) => json,
-            Err(e) => {
-                return model::common::Result::<String>::http_response(
-                    StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error::SERVER_ERROR.code,
-                    error::SERVER_ERROR.message.to_string(),
-                    format!("Failed to serialize gray rule: {}", e),
+            Err(resp) => return resp,
+        };
+        match gray_version_over_max_count(
+            &data,
+            &config_form.data_id,
+            &config_form.group_name,
+            &config_form.namespace_id,
+            gray_name,
+            max_gray_count,
+        )
+        .await
+        {
+            Ok(true) => {
+                return admin_error(
+                    StatusCode::BAD_REQUEST.as_u16(),
+                    &error::CONFIG_GRAY_OVER_MAX_VERSION_COUNT,
+                    format!("gray config version is over max count :{max_gray_count}"),
                 );
             }
-        };
-
-        if let Err(e) = data
-            .persistence()
+            Ok(false) => {}
+            Err(resp) => return resp,
+        }
+        match persistence
             .config_create_or_update_gray(
                 &config_form.data_id,
                 &config_form.group_name,
                 &config_form.namespace_id,
-                &config_form.content,
-                "beta",
+                &content,
+                gray_name,
                 &gray_rule,
                 &src_user,
                 &src_ip,
                 &config_form.app_name,
-                &config_form.encrypted_data_key.unwrap_or_default(),
-                None,
+                &encrypted_data_key,
+                cas_md5.as_deref(),
             )
             .await
         {
-            return model::common::Result::<String>::http_response(
-                500,
-                error::SERVER_ERROR.code,
-                e.to_string(),
-                String::new(),
-            );
+            Ok(_) => {
+                notifier.notify_change(
+                    &config_form.namespace_id,
+                    &config_form.group_name,
+                    &config_form.data_id,
+                );
+                return model::common::Result::<bool>::http_success(true);
+            }
+            Err(e) if e.to_string().contains("CAS conflict") => {
+                return admin_cas_conflict_message(true);
+            }
+            Err(e) => return admin_server_error(e.to_string()),
         }
-
-        return model::common::Result::<bool>::http_success(true);
     }
 
-    // Handle tag-based gray config publish (aligned with Nacos ConfigOperationService)
-    let tag = config_form.tag.as_deref().unwrap_or("").trim();
-    if !tag.is_empty() {
-        let gray_name = format!("tag_{}", tag);
-        let gray_rule_info = crate::model::gray_rule::GrayRulePersistInfo::new_tag(
-            tag,
+    // tag publish
+    if !is_blank(&tag_raw) {
+        let gray_name = format!("tag_{tag_raw}");
+        let gray_rule = match build_gray_rule_json(
+            crate::model::gray_rule::rule_type::TAG,
+            crate::model::gray_rule::GRAY_RULE_VERSION,
+            &tag_raw,
             crate::model::gray_rule::TagGrayRule::PRIORITY,
-        );
-        let gray_rule = match gray_rule_info.to_json() {
+        ) {
             Ok(json) => json,
-            Err(e) => {
-                return model::common::Result::<String>::http_response(
-                    StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error::SERVER_ERROR.code,
-                    error::SERVER_ERROR.message.to_string(),
-                    format!("Failed to serialize gray rule: {}", e),
+            Err(resp) => return resp,
+        };
+        match gray_version_over_max_count(
+            &data,
+            &config_form.data_id,
+            &config_form.group_name,
+            &config_form.namespace_id,
+            &gray_name,
+            max_gray_count,
+        )
+        .await
+        {
+            Ok(true) => {
+                return admin_error(
+                    StatusCode::BAD_REQUEST.as_u16(),
+                    &error::CONFIG_GRAY_OVER_MAX_VERSION_COUNT,
+                    format!("gray config version is over max count :{max_gray_count}"),
                 );
             }
-        };
-
-        // Check max gray version count
-        if let Ok(grays) = data
-            .persistence()
-            .config_find_all_grays(
-                &config_form.data_id,
-                &config_form.group_name,
-                &config_form.namespace_id,
-            )
-            .await
-            && !grays.iter().any(|g| g.gray_name == gray_name)
-            && grays.len() >= 10
-        {
-            return model::common::Result::<String>::http_response(
-                StatusCode::BAD_REQUEST.as_u16(),
-                error::CONFIG_GRAY_OVER_MAX_VERSION_COUNT.code,
-                "gray config version is over max count: 10".to_string(),
-                String::new(),
-            );
+            Ok(false) => {}
+            Err(resp) => return resp,
         }
-
-        if let Err(e) = data
-            .persistence()
+        match persistence
             .config_create_or_update_gray(
                 &config_form.data_id,
                 &config_form.group_name,
                 &config_form.namespace_id,
-                &config_form.content,
+                &content,
                 &gray_name,
                 &gray_rule,
                 &src_user,
                 &src_ip,
                 &config_form.app_name,
-                &config_form.encrypted_data_key.unwrap_or_default(),
-                None,
+                &encrypted_data_key,
+                cas_md5.as_deref(),
             )
             .await
         {
-            return model::common::Result::<String>::http_response(
-                500,
-                error::SERVER_ERROR.code,
-                e.to_string(),
-                String::new(),
-            );
+            Ok(_) => {
+                notifier.notify_change(
+                    &config_form.namespace_id,
+                    &config_form.group_name,
+                    &config_form.data_id,
+                );
+                return model::common::Result::<bool>::http_success(true);
+            }
+            Err(e) if e.to_string().contains("CAS conflict") => {
+                return admin_cas_conflict_message(true);
+            }
+            Err(e) => return admin_server_error(e.to_string()),
         }
-
-        return model::common::Result::<bool>::http_success(true);
     }
 
-    let result = data
-        .persistence()
+    let change_message = match normalize_change_message(config_form.change_message.clone()) {
+        Ok(message) => message,
+        Err(message) => return admin_param_validate(message),
+    };
+
+    let result = persistence
         .config_create_or_update_with_change_message(
             &config_form.data_id,
             &config_form.group_name,
             &config_form.namespace_id,
-            &config_form.content,
+            &content,
             &config_form.app_name,
             &src_user,
             &src_ip,
             &config_form.config_tags,
             &config_form.desc,
-            &config_form.r#use.unwrap_or_default(),
-            &config_form.effect.unwrap_or_default(),
+            config_form.r#use.as_deref().unwrap_or(""),
+            config_form.effect.as_deref().unwrap_or(""),
             &config_form.r#type,
-            &config_form.schema.unwrap_or_default(),
-            &config_form.encrypted_data_key.unwrap_or_default(),
-            None,
+            config_form.schema.as_deref().unwrap_or(""),
+            &encrypted_data_key,
+            cas_md5.as_deref(),
             change_message.as_deref(),
         )
         .await;
 
-    if result.is_ok() {
-        notifier.notify_publish(
-            &config_form.namespace_id,
-            &config_form.group_name,
-            &config_form.data_id,
-            &config_form.config_tags,
-        );
+    match result {
+        Ok(_) => {
+            notifier.notify_publish(
+                &config_form.namespace_id,
+                &config_form.group_name,
+                &config_form.data_id,
+                &config_form.config_tags,
+            );
+            model::common::Result::<bool>::http_success(true)
+        }
+        Err(e) if e.to_string().contains("CAS conflict") => admin_cas_conflict_message(false),
+        Err(e) => admin_server_error(e.to_string()),
     }
-
-    model::common::Result::<bool>::http_success(true)
 }
 
 /// PUT /v3/admin/cs/config
@@ -571,7 +616,7 @@ async fn delete_config(
     req: HttpRequest,
     data: web::Data<AppState>,
     notifier: web::Data<Arc<ConfigChangeNotifier>>,
-    params: web::Query<ConfigForm>,
+    body: web::Bytes,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "")
@@ -581,64 +626,38 @@ async fn delete_config(
             .build()
     );
 
-    if params.data_id.is_empty() || params.group_name.is_empty() {
-        return model::common::Result::<String>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
-            error::PARAMETER_MISSING.code,
-            error::PARAMETER_MISSING.message.to_string(),
-            "Required parameters 'dataId', 'groupName' are missing",
-        );
-    }
-
-    if !is_valid(&params.data_id) || !is_valid(&params.group_name) {
-        return model::common::Result::<String>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
-            error::PARAMETER_VALIDATE_ERROR.code,
-            error::PARAMETER_VALIDATE_ERROR.message.to_string(),
-            "invalid dataId or group",
-        );
-    }
-
-    let namespace_id = if params.namespace_id.is_empty() {
-        DEFAULT_NAMESPACE_ID.to_string()
-    } else {
-        params.namespace_id.clone()
+    let params: DeleteConfigParam = match parse_admin_params(&req, &body) {
+        Ok(params) => params,
+        Err(resp) => return resp,
+    };
+    let (data_id, group_name, namespace_id, tag) = match params.validate() {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
     };
 
-    let client_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned();
+    let client_ip = request_src_ip(&req);
+    let src_user = request_src_user_from_identity(&req);
 
-    let src_user = req
-        .extensions()
-        .get::<IdentityContext>()
-        .map(|ctx| ctx.username.clone())
-        .unwrap_or_default();
-
+    // Upstream passes `tag` as the grayName argument to deleteConfig: a blank
+    // tag removes the formal config, a non-blank tag removes the gray row
+    // whose grayName equals the tag value.
     if let Err(e) = data
         .persistence()
         .config_delete(
-            &params.data_id,
-            &params.group_name,
+            &data_id,
+            &group_name,
             &namespace_id,
-            "",
+            &tag,
             &client_ip,
             &src_user,
         )
         .await
     {
-        return model::common::Result::<String>::http_response(
-            500,
-            error::SERVER_ERROR.code,
-            e.to_string(),
-            String::new(),
-        );
+        return admin_server_error(e.to_string());
     }
 
     // Notify long-polling HTTP listeners about config deletion
-    notifier.notify_change(&namespace_id, &params.group_name, &params.data_id);
+    notifier.notify_change(&namespace_id, &group_name, &data_id);
 
     model::common::Result::<bool>::http_success(true)
 }
@@ -1087,8 +1106,369 @@ async fn import_with_persistence(
 }
 
 // ============================================================================
-// Config Beta (Gray Release) Admin Endpoints
+// Config Beta / Gray Release Admin Endpoints
 // ============================================================================
+
+fn java_len(value: &str) -> usize {
+    value.encode_utf16().count()
+}
+
+fn is_blank(value: &str) -> bool {
+    value.trim().is_empty()
+}
+
+fn normalize_namespace(raw: &str) -> String {
+    if is_blank(raw) {
+        DEFAULT_NAMESPACE_ID.to_string()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
+fn admin_error(
+    status: u16,
+    code: &batata_common::error::ErrorCode,
+    detail: impl Into<String>,
+) -> HttpResponse {
+    model::common::Result::<String>::http_response(
+        status,
+        code.code,
+        code.message.to_string(),
+        detail.into(),
+    )
+}
+
+fn admin_param_missing(name: &str) -> HttpResponse {
+    admin_error(
+        StatusCode::BAD_REQUEST.as_u16(),
+        &error::PARAMETER_MISSING,
+        format!("Required parameter '{name}' type String is not present"),
+    )
+}
+
+fn admin_param_validate(detail: impl Into<String>) -> HttpResponse {
+    admin_error(
+        StatusCode::BAD_REQUEST.as_u16(),
+        &error::PARAMETER_VALIDATE_ERROR,
+        detail,
+    )
+}
+
+fn admin_server_error(detail: impl Into<String>) -> HttpResponse {
+    admin_error(
+        StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+        &error::SERVER_ERROR,
+        detail,
+    )
+}
+
+fn admin_cas_conflict_message(gray: bool) -> HttpResponse {
+    let detail = if gray {
+        "Cas publish gray config fail, server md5 may have changed."
+    } else {
+        "Cas publish fail, server md5 may have changed."
+    };
+    admin_error(
+        StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+        &error::RESOURCE_CONFLICT,
+        detail,
+    )
+}
+
+/// Parse parameters from both the query string and an
+/// `application/x-www-form-urlencoded` body, mirroring Spring MVC POJO binding
+/// used by upstream `ConfigControllerV3` (its OpenAPI tests POST query params
+/// while SDKs POST form bodies).
+fn parse_admin_params<T: DeserializeOwned>(
+    req: &HttpRequest,
+    body: &[u8],
+) -> std::result::Result<T, HttpResponse> {
+    use actix_web::http::header::CONTENT_TYPE;
+    let content_type = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut encoded = req.query_string().to_string();
+    let append_body = content_type.starts_with("application/x-www-form-urlencoded")
+        || (content_type.is_empty() && !body.is_empty() && body.contains(&b'='));
+    if append_body && !body.is_empty() {
+        let text = String::from_utf8_lossy(body);
+        if !text.trim().is_empty() {
+            if !encoded.is_empty() {
+                encoded.push('&');
+            }
+            encoded.push_str(&text);
+        }
+    }
+    serde_urlencoded::from_str::<T>(&encoded)
+        .map_err(|e| admin_param_validate(format!("invalid request parameter: {e}")))
+}
+
+fn parse_admin_query<T: DeserializeOwned>(
+    req: &HttpRequest,
+) -> std::result::Result<T, HttpResponse> {
+    serde_urlencoded::from_str::<T>(req.query_string())
+        .map_err(|e| admin_param_validate(format!("invalid request parameter: {e}")))
+}
+
+fn require_non_blank_param(
+    value: Option<&str>,
+    name: &str,
+) -> std::result::Result<String, HttpResponse> {
+    match value {
+        Some(v) if !is_blank(v) => Ok(v.to_string()),
+        _ => Err(admin_param_missing(name)),
+    }
+}
+
+fn validate_gray_name_controller(raw: &str) -> std::result::Result<(), HttpResponse> {
+    if is_blank(raw) {
+        return Err(admin_param_missing("grayName"));
+    }
+    if !is_valid(raw.trim()) {
+        return Err(admin_param_validate(format!("invalid grayName : {raw}")));
+    }
+    Ok(())
+}
+
+fn gray_filename_len(gray_name: &str) -> usize {
+    if cfg!(windows) {
+        let mut len = 0usize;
+        for ch in gray_name.chars() {
+            len += match ch {
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => 4,
+                _ => ch.len_utf16(),
+            };
+        }
+        len
+    } else if cfg!(target_os = "macos") {
+        gray_name.chars().count()
+    } else {
+        gray_name.len()
+    }
+}
+
+fn validate_gray_name_v2(raw: &str) -> std::result::Result<(), HttpResponse> {
+    validate_gray_name_controller(raw)?;
+    if java_len(raw) > 128 {
+        return Err(admin_param_validate("too long grayName, over 128"));
+    }
+    if gray_filename_len(raw) > 255 {
+        return Err(admin_param_validate(
+            "too long grayName after path encoding, over 255",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tag_v2(tag: &str) -> std::result::Result<(), HttpResponse> {
+    if !is_blank(tag) {
+        if !is_valid(tag.trim()) {
+            return Err(admin_param_validate(format!("invalid tag : {tag}")));
+        }
+        if java_len(tag) > 16 {
+            return Err(admin_param_validate("too long tag, over 16"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_core_config_params(
+    max_content: usize,
+    data_id: &str,
+    group: &str,
+    content: &str,
+) -> std::result::Result<(), HttpResponse> {
+    if is_blank(data_id) || !is_valid(data_id.trim()) {
+        return Err(admin_param_validate(format!("invalid dataId : {data_id}")));
+    }
+    if is_blank(group) || !is_valid(group) {
+        return Err(admin_param_validate(format!("invalid group : {group}")));
+    }
+    if is_blank(content) {
+        return Err(admin_param_validate(format!(
+            "content is blank : {content}"
+        )));
+    }
+    if java_len(content) > max_content {
+        return Err(admin_param_validate(format!(
+            "invalid content, over {max_content}"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_config_advance_info(
+    config_tags: &str,
+    desc: &str,
+    r#use: &str,
+    effect: &str,
+    r#type: &str,
+    schema: &str,
+) -> std::result::Result<(), HttpResponse> {
+    if !config_tags.is_empty() {
+        let tags: Vec<&str> = config_tags.split(',').collect();
+        if tags.len() > 5 {
+            return Err(admin_param_validate("too much config_tags, over 5"));
+        }
+        for tag in tags {
+            if java_len(tag) > 64 {
+                return Err(admin_param_validate("too long tag, over 64"));
+            }
+        }
+    }
+    if java_len(desc) > 128 {
+        return Err(admin_param_validate("too long desc, over 128"));
+    }
+    if java_len(r#use) > 32 {
+        return Err(admin_param_validate("too long use, over 32"));
+    }
+    if java_len(effect) > 32 {
+        return Err(admin_param_validate("too long effect, over 32"));
+    }
+    if java_len(r#type) > 32 {
+        return Err(admin_param_validate("too long type, over 32"));
+    }
+    if java_len(schema) > 32768 {
+        return Err(admin_param_validate("too long schema, over 32768"));
+    }
+    Ok(())
+}
+
+fn build_gray_rule_json(
+    gray_type: &str,
+    gray_version: &str,
+    gray_rule_exp: &str,
+    gray_priority: i32,
+) -> std::result::Result<String, HttpResponse> {
+    let info = crate::model::gray_rule::GrayRulePersistInfo {
+        rule_type: gray_type.to_string(),
+        version: gray_version.to_string(),
+        expr: gray_rule_exp.to_string(),
+        priority: gray_priority,
+    };
+    match crate::model::gray_rule::validate_gray_rule_info(&info) {
+        Ok(_) => info
+            .to_json()
+            .map_err(|e| admin_server_error(e.to_string())),
+        Err(crate::model::gray_rule::GrayRuleValidationError::UnknownTypeOrVersion) => {
+            Err(admin_error(
+                StatusCode::BAD_REQUEST.as_u16(),
+                &error::CONFIG_GRAY_VERSION_INVALID,
+                error::CONFIG_GRAY_VERSION_INVALID.message,
+            ))
+        }
+        Err(crate::model::gray_rule::GrayRuleValidationError::InvalidFormat) => Err(admin_error(
+            StatusCode::BAD_REQUEST.as_u16(),
+            &error::CONFIG_GRAY_RULE_FORMAT_INVALID,
+            error::CONFIG_GRAY_RULE_FORMAT_INVALID.message,
+        )),
+    }
+}
+
+async fn gray_version_over_max_count(
+    data: &AppState,
+    data_id: &str,
+    group: &str,
+    namespace_id: &str,
+    gray_name: &str,
+    max_gray_count: usize,
+) -> std::result::Result<bool, HttpResponse> {
+    match data
+        .persistence()
+        .config_find_all_grays(data_id, group, namespace_id)
+        .await
+    {
+        Ok(grays) => {
+            Ok(!grays.iter().any(|g| g.gray_name == gray_name) && grays.len() >= max_gray_count)
+        }
+        Err(e) => Err(admin_server_error(e.to_string())),
+    }
+}
+
+fn cas_md5_header(req: &HttpRequest) -> Option<String> {
+    req.headers()
+        .get("casMd5")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn request_src_user_from_identity(req: &HttpRequest) -> String {
+    req.extensions()
+        .get::<IdentityContext>()
+        .map(|ctx| ctx.username.clone())
+        .unwrap_or_default()
+}
+
+fn request_src_ip(req: &HttpRequest) -> String {
+    req.connection_info()
+        .realip_remote_addr()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+async fn decrypt_gray_for_response(
+    data: &AppState,
+    mut gray: ConfigGrayStorageData,
+) -> ConfigGrayStorageData {
+    let enc_svc = crate::service::encryption::get_encryption_provider(data);
+    gray.content = enc_svc
+        .decrypt_if_needed(&gray.data_id, &gray.content, &gray.encrypted_data_key)
+        .await;
+    gray
+}
+
+/// Query parameters shared by v3 config admin endpoints.
+///
+/// Fields are optional so that missing required parameters produce the
+/// upstream JSON `PARAMETER_MISSING` response instead of an extractor-level
+/// plain-text 400.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AdminConfigQueryParam {
+    pub data_id: Option<String>,
+    pub group_name: Option<String>,
+    pub namespace_id: Option<String>,
+    pub gray_name: Option<String>,
+}
+
+impl AdminConfigQueryParam {
+    /// `ConfigFormV3#validate`: groupName blank is checked first, then dataId.
+    fn require_data_group(&self) -> std::result::Result<(String, String, String), HttpResponse> {
+        let group = require_non_blank_param(self.group_name.as_deref(), "groupName")?;
+        let data_id = require_non_blank_param(self.data_id.as_deref(), "dataId")?;
+        let namespace_id = normalize_namespace(self.namespace_id.as_deref().unwrap_or_default());
+        Ok((data_id, group, namespace_id))
+    }
+}
+
+/// Parameters for `DELETE /v3/admin/cs/config` (`ConfigFormV3` binding).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct DeleteConfigParam {
+    pub data_id: Option<String>,
+    pub group_name: Option<String>,
+    pub namespace_id: Option<String>,
+    pub tag: Option<String>,
+}
+
+impl DeleteConfigParam {
+    /// Upstream `ConfigControllerV3#deleteConfig`: `ConfigFormV3.validate`
+    /// (groupName then dataId) followed by `ParamUtils.checkParamV2(tag)`.
+    fn validate(&self) -> std::result::Result<(String, String, String, String), HttpResponse> {
+        let group = require_non_blank_param(self.group_name.as_deref(), "groupName")?;
+        let data_id = require_non_blank_param(self.data_id.as_deref(), "dataId")?;
+        let tag = self.tag.clone().unwrap_or_default();
+        validate_tag_v2(&tag)?;
+        let namespace_id = normalize_namespace(self.namespace_id.as_deref().unwrap_or_default());
+        Ok((data_id, group, namespace_id, tag))
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1169,6 +1549,9 @@ fn to_config_gray_info(gray: &ConfigGrayStorageData) -> ConfigGrayInfo {
             encrypted_data_key: gray.encrypted_data_key.clone(),
             create_user: gray.src_user.clone(),
             create_ip: gray.src_ip.clone(),
+            // config_info_gray has no schema column; upstream leaves it null
+            // and Jackson NON_NULL omits it from the response.
+            schema: String::new(),
         },
         gray_name: gray.gray_name.clone(),
         gray_rule: gray.gray_rule.clone(),
@@ -1199,11 +1582,7 @@ async fn list_beta_versions(
             .build()
     );
 
-    let namespace_id = if params.namespace_id.is_empty() {
-        DEFAULT_NAMESPACE_ID.to_string()
-    } else {
-        params.namespace_id.clone()
-    };
+    let namespace_id = normalize_namespace(&params.namespace_id);
 
     match data
         .persistence()
@@ -1214,12 +1593,7 @@ async fn list_beta_versions(
             let items: Vec<ConfigGrayInfo> = grays.iter().map(to_config_gray_info).collect();
             model::common::Result::<Vec<ConfigGrayInfo>>::http_success(items)
         }
-        Err(e) => model::common::Result::<String>::http_response(
-            500,
-            error::SERVER_ERROR.code,
-            e.to_string(),
-            String::new(),
-        ),
+        Err(e) => admin_server_error(e.to_string()),
     }
 }
 
@@ -1244,11 +1618,7 @@ async fn list_beta_configs(
             .build()
     );
 
-    let namespace_id = if params.namespace_id.is_empty() {
-        DEFAULT_NAMESPACE_ID.to_string()
-    } else {
-        params.namespace_id.clone()
-    };
+    let namespace_id = normalize_namespace(&params.namespace_id);
 
     let page_size = if params.page_size == 0 {
         default_page_size_small()
@@ -1270,14 +1640,7 @@ async fn list_beta_configs(
             .await
         {
             Ok(grays) => grays,
-            Err(e) => {
-                return model::common::Result::<String>::http_response(
-                    500,
-                    error::SERVER_ERROR.code,
-                    e.to_string(),
-                    String::new(),
-                );
-            }
+            Err(e) => return admin_server_error(e.to_string()),
         }
     };
 
@@ -1304,7 +1667,7 @@ async fn list_beta_configs(
 async fn get_beta_config(
     req: HttpRequest,
     data: web::Data<AppState>,
-    params: web::Query<BetaQueryParam>,
+    body: web::Bytes,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "")
@@ -1314,41 +1677,88 @@ async fn get_beta_config(
             .build()
     );
 
-    let namespace_id = if params.namespace_id.is_empty() {
-        DEFAULT_NAMESPACE_ID.to_string()
-    } else {
-        params.namespace_id.clone()
+    let params: AdminConfigQueryParam = match parse_admin_params(&req, &body) {
+        Ok(params) => params,
+        Err(resp) => return resp,
+    };
+    let (data_id, group_name, namespace_id) = match params.require_data_group() {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
     };
 
-    let result = match data
+    let gray = match data
         .persistence()
-        .config_find_gray_one(&params.data_id, &params.group_name, &namespace_id)
+        .config_find_gray_by_name(&data_id, &group_name, &namespace_id, "beta")
         .await
     {
-        Ok(config) => config.map(|gray| to_config_gray_info(&gray)),
-        Err(e) => {
-            return model::common::Result::<String>::http_response(
-                500,
-                error::SERVER_ERROR.code,
-                e.to_string(),
-                String::new(),
+        Ok(Some(gray)) => decrypt_gray_for_response(&data, gray).await,
+        Ok(None) => {
+            return model::common::Result::<String>::http_not_found(
+                &error::RESOURCE_NOT_FOUND,
+                "Config is not in beta.",
             );
         }
+        Err(e) => return admin_server_error(e.to_string()),
     };
 
-    gray_query_response(
-        result,
-        "beta",
-        &params.data_id,
-        &params.group_name,
-        &namespace_id,
-    )
+    model::common::Result::<ConfigGrayInfo>::http_success(to_config_gray_info(&gray))
+}
+
+/// GET /v3/admin/cs/config/gray?grayName=...
+///
+/// Upstream `ConfigControllerV3#queryGray`; exact lookup by `grayName`.
+#[get("gray")]
+async fn get_gray_config(
+    req: HttpRequest,
+    data: web::Data<AppState>,
+    body: web::Bytes,
+) -> impl Responder {
+    secured!(
+        Secured::builder(&req, &data, "")
+            .action(ActionTypes::Read)
+            .sign_type(SignType::Config)
+            .api_type(ApiType::AdminApi)
+            .build()
+    );
+
+    let params: AdminConfigQueryParam = match parse_admin_params(&req, &body) {
+        Ok(params) => params,
+        Err(resp) => return resp,
+    };
+    let (data_id, group_name, namespace_id) = match params.require_data_group() {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
+    };
+    let gray_name = match require_non_blank_param(params.gray_name.as_deref(), "grayName") {
+        Ok(name) => name,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = validate_gray_name_controller(&gray_name) {
+        return resp;
+    }
+    // Upstream validates `grayName.trim()` but looks up the raw value.
+    let gray = match data
+        .persistence()
+        .config_find_gray_by_name(&data_id, &group_name, &namespace_id, &gray_name)
+        .await
+    {
+        Ok(Some(gray)) => decrypt_gray_for_response(&data, gray).await,
+        Ok(None) => {
+            return model::common::Result::<String>::http_not_found(
+                &error::RESOURCE_NOT_FOUND,
+                "Config gray version not found.",
+            );
+        }
+        Err(e) => return admin_server_error(e.to_string()),
+    };
+
+    model::common::Result::<ConfigGrayInfo>::http_success(to_config_gray_info(&gray))
 }
 
 /// GET /v3/admin/cs/config/gray/info
 ///
-/// Query gray config info by dataId, groupName, and namespaceId.
-/// Returns the gray config details including gray name and rule.
+/// Batata extension: query a gray config row without naming the gray version.
+/// Route is non-conflicting with upstream `/gray`.
 #[get("gray/info")]
 async fn get_gray_config_info(
     req: HttpRequest,
@@ -1363,26 +1773,19 @@ async fn get_gray_config_info(
             .build()
     );
 
-    let namespace_id = if params.namespace_id.is_empty() {
-        DEFAULT_NAMESPACE_ID.to_string()
-    } else {
-        params.namespace_id.clone()
-    };
+    let namespace_id = normalize_namespace(&params.namespace_id);
 
     let result = match data
         .persistence()
         .config_find_gray_one(&params.data_id, &params.group_name, &namespace_id)
         .await
     {
-        Ok(config) => config.map(|gray| to_config_gray_info(&gray)),
-        Err(e) => {
-            return model::common::Result::<String>::http_response(
-                500,
-                error::SERVER_ERROR.code,
-                e.to_string(),
-                String::new(),
-            );
+        Ok(Some(gray)) => {
+            let gray = decrypt_gray_for_response(&data, gray).await;
+            Some(to_config_gray_info(&gray))
         }
+        Ok(None) => None,
+        Err(e) => return admin_server_error(e.to_string()),
     };
 
     gray_query_response(
@@ -1396,31 +1799,36 @@ async fn get_gray_config_info(
 
 /// Upstream Nacos 3.3.1 `ConfigControllerV3#queryBeta` and `#queryGray` throw
 /// `NacosApiException(NOT_FOUND, RESOURCE_NOT_FOUND, ...)` when no gray version
-/// exists. Returning `200 + data:null` diverges from upstream wire behavior.
+/// exists.
 fn gray_query_response(
     result: Option<ConfigGrayInfo>,
     kind: &str,
-    data_id: &str,
-    group: &str,
-    namespace_id: &str,
+    _data_id: &str,
+    _group: &str,
+    _namespace_id: &str,
 ) -> HttpResponse {
     match result {
         Some(gray) => model::common::Result::<ConfigGrayInfo>::http_success(gray),
-        None => model::common::Result::<String>::http_not_found(
-            &error::RESOURCE_NOT_FOUND,
-            format!(
-                "Config {kind} version not found, dataId={data_id}, group={group}, namespaceId={namespace_id}"
-            ),
-        ),
+        None => {
+            let detail = if kind == "beta" {
+                "Config is not in beta."
+            } else {
+                "Config gray version not found."
+            };
+            model::common::Result::<String>::http_not_found(&error::RESOURCE_NOT_FOUND, detail)
+        }
     }
 }
 
 /// POST /v3/admin/cs/config/beta
+///
+/// Batata extension: publish beta gray with `betaIps` form field.
 #[post("beta")]
 async fn publish_beta_config(
     req: HttpRequest,
     data: web::Data<AppState>,
-    form: web::Form<BetaPublishForm>,
+    notifier: web::Data<Arc<ConfigChangeNotifier>>,
+    body: web::Bytes,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "")
@@ -1429,6 +1837,11 @@ async fn publish_beta_config(
             .api_type(ApiType::AdminApi)
             .build()
     );
+
+    let form: BetaPublishForm = match parse_admin_params(&req, &body) {
+        Ok(form) => form,
+        Err(resp) => return resp,
+    };
 
     if form.data_id.is_empty() || form.content.is_empty() {
         return model::common::Result::<String>::http_response(
@@ -1439,12 +1852,7 @@ async fn publish_beta_config(
         );
     }
 
-    let namespace_id = if form.namespace_id.is_empty() {
-        DEFAULT_NAMESPACE_ID.to_string()
-    } else {
-        form.namespace_id.clone()
-    };
-
+    let namespace_id = normalize_namespace(&form.namespace_id);
     let group_name = if form.group_name.is_empty() {
         "DEFAULT_GROUP".to_string()
     } else {
@@ -1452,79 +1860,78 @@ async fn publish_beta_config(
     };
 
     let src_user = if form.src_user.is_empty() {
-        req.extensions()
-            .get::<IdentityContext>()
-            .map(|ctx| ctx.username.clone())
-            .unwrap_or_default()
+        request_src_user_from_identity(&req)
     } else {
         form.src_user.clone()
     };
+    let src_ip = request_src_ip(&req);
 
-    let src_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned();
-
-    // Check max gray version count
-    if let Ok(grays) = data
-        .persistence()
-        .config_find_all_grays(&form.data_id, &group_name, &namespace_id)
-        .await
-        && !grays.iter().any(|g| g.gray_name == "beta")
-        && grays.len() >= 10
+    let max_gray_count = data.configuration.config_gray_max_version_count();
+    match gray_version_over_max_count(
+        &data,
+        &form.data_id,
+        &group_name,
+        &namespace_id,
+        "beta",
+        max_gray_count,
+    )
+    .await
     {
-        return model::common::Result::<String>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
-            error::CONFIG_GRAY_OVER_MAX_VERSION_COUNT.code,
-            "gray config version is over max count: 10".to_string(),
-            String::new(),
-        );
-    }
-
-    // Build gray rule from betaIps
-    let gray_rule_info = crate::model::gray_rule::GrayRulePersistInfo::new_beta(
-        &form.beta_ips,
-        crate::model::gray_rule::BetaGrayRule::PRIORITY,
-    );
-    let gray_rule = match gray_rule_info.to_json() {
-        Ok(json) => json,
-        Err(e) => {
-            return model::common::Result::<String>::http_response(
-                StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                error::SERVER_ERROR.code,
-                error::SERVER_ERROR.message.to_string(),
-                format!("Failed to serialize gray rule: {}", e),
+        Ok(true) => {
+            return admin_error(
+                StatusCode::BAD_REQUEST.as_u16(),
+                &error::CONFIG_GRAY_OVER_MAX_VERSION_COUNT,
+                format!("gray config version is over max count :{max_gray_count}"),
             );
         }
+        Ok(false) => {}
+        Err(resp) => return resp,
+    }
+
+    let gray_rule = match build_gray_rule_json(
+        crate::model::gray_rule::rule_type::BETA,
+        crate::model::gray_rule::GRAY_RULE_VERSION,
+        &form.beta_ips,
+        crate::model::gray_rule::BetaGrayRule::PRIORITY,
+    ) {
+        Ok(json) => json,
+        Err(resp) => return resp,
     };
 
-    if let Err(e) = data
+    let enc_svc = crate::service::encryption::get_encryption_provider(&data);
+    let (enc_content, enc_key) = if form.encrypted_data_key.is_empty() {
+        enc_svc
+            .encrypt_if_needed(&form.data_id, &form.content)
+            .await
+    } else {
+        (form.content.clone(), form.encrypted_data_key.clone())
+    };
+    let cas_md5 = cas_md5_header(&req);
+
+    match data
         .persistence()
         .config_create_or_update_gray(
             &form.data_id,
             &group_name,
             &namespace_id,
-            &form.content,
+            &enc_content,
             "beta",
             &gray_rule,
             &src_user,
             &src_ip,
             &form.app_name,
-            &form.encrypted_data_key,
-            None,
+            &enc_key,
+            cas_md5.as_deref(),
         )
         .await
     {
-        return model::common::Result::<String>::http_response(
-            500,
-            error::SERVER_ERROR.code,
-            e.to_string(),
-            String::new(),
-        );
+        Ok(_) => {
+            notifier.notify_change(&namespace_id, &group_name, &form.data_id);
+            model::common::Result::<bool>::http_success(true)
+        }
+        Err(e) if e.to_string().contains("CAS conflict") => admin_cas_conflict_message(true),
+        Err(e) => admin_server_error(e.to_string()),
     }
-
-    model::common::Result::<bool>::http_success(true)
 }
 
 /// DELETE /v3/admin/cs/config/beta
@@ -1532,7 +1939,8 @@ async fn publish_beta_config(
 async fn stop_beta_config(
     req: HttpRequest,
     data: web::Data<AppState>,
-    params: web::Query<BetaQueryParam>,
+    notifier: web::Data<Arc<ConfigChangeNotifier>>,
+    body: web::Bytes,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "")
@@ -1542,29 +1950,23 @@ async fn stop_beta_config(
             .build()
     );
 
-    let namespace_id = if params.namespace_id.is_empty() {
-        DEFAULT_NAMESPACE_ID.to_string()
-    } else {
-        params.namespace_id.clone()
+    let params: AdminConfigQueryParam = match parse_admin_params(&req, &body) {
+        Ok(params) => params,
+        Err(resp) => return resp,
+    };
+    let (data_id, group_name, namespace_id) = match params.require_data_group() {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
     };
 
-    let client_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned();
-
-    let src_user = req
-        .extensions()
-        .get::<IdentityContext>()
-        .map(|ctx| ctx.username.clone())
-        .unwrap_or_default();
+    let client_ip = request_src_ip(&req);
+    let src_user = request_src_user_from_identity(&req);
 
     if let Err(e) = data
         .persistence()
         .config_delete_gray(
-            &params.data_id,
-            &params.group_name,
+            &data_id,
+            &group_name,
             &namespace_id,
             "beta",
             &client_ip,
@@ -1572,54 +1974,98 @@ async fn stop_beta_config(
         )
         .await
     {
-        return model::common::Result::<String>::http_response(
-            500,
-            error::SERVER_ERROR.code,
-            e.to_string(),
-            String::new(),
-        );
+        return admin_server_error(e.to_string());
     }
+    notifier.notify_change(&namespace_id, &group_name, &data_id);
 
     model::common::Result::<bool>::http_success(true)
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct GrayPublishForm {
     pub data_id: String,
-    #[serde(default)]
     pub group_name: String,
-    #[serde(default)]
     pub namespace_id: String,
     pub content: String,
-    #[serde(default)]
-    pub beta_ips: String,
-    #[serde(default)]
     pub tag: String,
-    /// Percentage for percentage-based gray release (0-100)
-    #[serde(default)]
-    pub percentage: Option<u8>,
-    /// CIDR ranges for IP-range gray release (comma-separated, e.g. "10.0.0.0/8,172.16.0.0/12")
-    #[serde(default)]
-    pub ip_range: String,
-    #[serde(default)]
     pub app_name: String,
-    #[serde(default)]
     pub src_user: String,
-    #[serde(default)]
+    pub config_tags: String,
+    pub desc: String,
+    pub r#use: String,
+    pub effect: String,
+    pub r#type: String,
+    pub schema: String,
     pub encrypted_data_key: String,
+    /// Upstream `/gray` fields: `grayName`, `grayRuleExp`, `grayVersion`,
+    /// `grayPriority`, and request params `grayType` (default `tagv2`) /
+    /// `grayMatchRuleExp` (overrides `grayRuleExp` when non-blank).
+    pub gray_name: String,
+    pub gray_rule_exp: String,
+    pub gray_version: String,
+    pub gray_priority: i32,
+    pub gray_type: String,
+    pub gray_match_rule_exp: String,
+    /// Batata extension fields accepted only when no upstream gray fields are
+    /// supplied (documented allow-list extension).
+    pub beta_ips: String,
+    pub percentage: Option<u8>,
+    pub ip_range: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_gray_publish_request(
+    form: &GrayPublishForm,
+    max_content: usize,
+) -> std::result::Result<(String, String, String), HttpResponse> {
+    // ConfigFormV3#validateWithContent: groupName -> dataId -> content.
+    let group_name = require_non_blank_param(Some(&form.group_name), "groupName")?;
+    let data_id = require_non_blank_param(Some(&form.data_id), "dataId")?;
+    let content = require_non_blank_param(Some(&form.content), "content")?;
+
+    // validateGrayForm: grayName, grayRuleExp, grayVersion.
+    validate_gray_name_controller(&form.gray_name)?;
+    let rule_exp = if !is_blank(&form.gray_match_rule_exp) {
+        form.gray_match_rule_exp.as_str()
+    } else {
+        form.gray_rule_exp.as_str()
+    };
+    if is_blank(rule_exp) {
+        return Err(admin_param_missing("grayRuleExp"));
+    }
+    if is_blank(&form.gray_version) {
+        return Err(admin_param_missing("grayVersion"));
+    }
+
+    // ParamUtils.checkParam(dataId, group, "datumId", content)
+    validate_core_config_params(max_content, &data_id, &group_name, &content)?;
+
+    // ParamUtils.checkGrayNameV2 + checkParam(configAdvanceInfo)
+    validate_gray_name_v2(&form.gray_name)?;
+    validate_config_advance_info(
+        &form.config_tags,
+        &form.desc,
+        &form.r#use,
+        &form.effect,
+        &form.r#type,
+        &form.schema,
+    )?;
+    Ok((group_name, data_id, content))
 }
 
 /// POST /v3/admin/cs/config/gray
 ///
-/// Publish a gray config. Supports both beta (IP-based) and tag-based gray releases.
-/// If `betaIps` is provided, creates a beta gray config.
-/// If `tag` is provided, creates a tag-based gray config.
+/// Upstream Nacos 3.3.1 `ConfigControllerV3#publishGray`. When no upstream gray
+/// fields are present the legacy Batata extension fields (`betaIps`, `tag`,
+/// `percentage`, `ipRange`) keep working on this same path without changing
+/// upstream request semantics.
 #[post("gray")]
 async fn publish_gray_config(
     req: HttpRequest,
     data: web::Data<AppState>,
-    form: web::Form<GrayPublishForm>,
+    notifier: web::Data<Arc<ConfigChangeNotifier>>,
+    body: web::Bytes,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "")
@@ -1629,6 +2075,123 @@ async fn publish_gray_config(
             .build()
     );
 
+    let form: GrayPublishForm = match parse_admin_params(&req, &body) {
+        Ok(form) => form,
+        Err(resp) => return resp,
+    };
+
+    let uses_upstream_fields = !is_blank(&form.gray_name)
+        || !form.gray_rule_exp.is_empty()
+        || !form.gray_match_rule_exp.is_empty()
+        || !form.gray_version.is_empty()
+        || !form.gray_type.is_empty();
+    let uses_extension_fields = !is_blank(&form.beta_ips)
+        || !is_blank(&form.tag)
+        || form.percentage.is_some()
+        || !is_blank(&form.ip_range);
+
+    if !uses_upstream_fields && uses_extension_fields {
+        return publish_gray_config_extension(req, data, notifier, form).await;
+    }
+
+    let max_content = data.configuration.max_content() as usize;
+    let (group_name, data_id, content) = match validate_gray_publish_request(&form, max_content) {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
+    };
+    let namespace_id = normalize_namespace(&form.namespace_id);
+    let gray_type = if form.gray_type.trim().is_empty() {
+        crate::model::gray_rule::rule_type::TAG_V2
+    } else {
+        form.gray_type.as_str()
+    };
+    let rule_exp = if !is_blank(&form.gray_match_rule_exp) {
+        form.gray_match_rule_exp.as_str()
+    } else {
+        form.gray_rule_exp.as_str()
+    };
+    let gray_rule_json = match build_gray_rule_json(
+        gray_type,
+        form.gray_version.as_str(),
+        rule_exp,
+        form.gray_priority,
+    ) {
+        Ok(json) => json,
+        Err(resp) => return resp,
+    };
+
+    let gray_name = form.gray_name.clone();
+    let max_gray_count = data.configuration.config_gray_max_version_count();
+    match gray_version_over_max_count(
+        &data,
+        &data_id,
+        &group_name,
+        &namespace_id,
+        &gray_name,
+        max_gray_count,
+    )
+    .await
+    {
+        Ok(true) => {
+            return admin_error(
+                StatusCode::BAD_REQUEST.as_u16(),
+                &error::CONFIG_GRAY_OVER_MAX_VERSION_COUNT,
+                format!("gray config version is over max count :{max_gray_count}"),
+            );
+        }
+        Ok(false) => {}
+        Err(resp) => return resp,
+    }
+
+    let src_user = if form.src_user.is_empty() {
+        request_src_user_from_identity(&req)
+    } else {
+        form.src_user.clone()
+    };
+    let src_ip = request_src_ip(&req);
+    let enc_svc = crate::service::encryption::get_encryption_provider(&data);
+    let (enc_content, enc_key) = if form.encrypted_data_key.trim().is_empty() {
+        enc_svc.encrypt_if_needed(&data_id, &content).await
+    } else {
+        (content.clone(), form.encrypted_data_key.clone())
+    };
+    let cas_md5 = cas_md5_header(&req);
+
+    match data
+        .persistence()
+        .config_create_or_update_gray(
+            &data_id,
+            &group_name,
+            &namespace_id,
+            &enc_content,
+            &gray_name,
+            &gray_rule_json,
+            &src_user,
+            &src_ip,
+            &form.app_name,
+            &enc_key,
+            cas_md5.as_deref(),
+        )
+        .await
+    {
+        Ok(_) => {
+            notifier.notify_change(&namespace_id, &group_name, &data_id);
+            model::common::Result::<bool>::http_success(true)
+        }
+        Err(e) if e.to_string().contains("CAS conflict") => admin_cas_conflict_message(true),
+        Err(e) => admin_server_error(e.to_string()),
+    }
+}
+
+/// Batata extension path for `POST /v3/admin/cs/config/gray`: tests and
+/// batata-client expose beta/tag/percentage/ipRange through this endpoint when
+/// no upstream gray fields are supplied.
+async fn publish_gray_config_extension(
+    req: HttpRequest,
+    data: web::Data<AppState>,
+    notifier: web::Data<Arc<ConfigChangeNotifier>>,
+    form: GrayPublishForm,
+) -> HttpResponse {
     if form.data_id.is_empty() || form.content.is_empty() {
         return model::common::Result::<String>::http_response(
             StatusCode::BAD_REQUEST.as_u16(),
@@ -1638,66 +2201,33 @@ async fn publish_gray_config(
         );
     }
 
-    let namespace_id = if form.namespace_id.is_empty() {
-        DEFAULT_NAMESPACE_ID.to_string()
-    } else {
-        form.namespace_id.clone()
-    };
-
+    let namespace_id = normalize_namespace(&form.namespace_id);
     let group_name = if form.group_name.is_empty() {
         "DEFAULT_GROUP".to_string()
     } else {
         form.group_name.clone()
     };
-
     let src_user = if form.src_user.is_empty() {
-        req.extensions()
-            .get::<IdentityContext>()
-            .map(|ctx| ctx.username.clone())
-            .unwrap_or_default()
+        request_src_user_from_identity(&req)
     } else {
         form.src_user.clone()
     };
+    let src_ip = request_src_ip(&req);
 
-    let src_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned();
-
-    // Determine gray type from parameters (priority: beta > tag > percentage > ipRange)
-    let (gray_name, gray_rule_json) = if !form.beta_ips.is_empty() {
-        let rule_info = crate::model::gray_rule::GrayRulePersistInfo::new_beta(
-            &form.beta_ips,
+    let (gray_name, gray_type, rule_exp, priority) = if !form.beta_ips.is_empty() {
+        (
+            "beta".to_string(),
+            crate::model::gray_rule::rule_type::BETA.to_string(),
+            form.beta_ips.clone(),
             crate::model::gray_rule::BetaGrayRule::PRIORITY,
-        );
-        match rule_info.to_json() {
-            Ok(json) => ("beta".to_string(), json),
-            Err(e) => {
-                return model::common::Result::<String>::http_response(
-                    StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error::SERVER_ERROR.code,
-                    error::SERVER_ERROR.message.to_string(),
-                    format!("Failed to serialize gray rule: {}", e),
-                );
-            }
-        }
+        )
     } else if !form.tag.is_empty() {
-        let rule_info = crate::model::gray_rule::GrayRulePersistInfo::new_tag(
-            &form.tag,
+        (
+            format!("tag_{}", form.tag),
+            crate::model::gray_rule::rule_type::TAG.to_string(),
+            form.tag.clone(),
             crate::model::gray_rule::TagGrayRule::PRIORITY,
-        );
-        match rule_info.to_json() {
-            Ok(json) => (format!("tag_{}", form.tag), json),
-            Err(e) => {
-                return model::common::Result::<String>::http_response(
-                    StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error::SERVER_ERROR.code,
-                    error::SERVER_ERROR.message.to_string(),
-                    format!("Failed to serialize gray rule: {}", e),
-                );
-            }
-        }
+        )
     } else if let Some(pct) = form.percentage {
         if pct > 100 {
             return model::common::Result::<String>::http_response(
@@ -1707,37 +2237,19 @@ async fn publish_gray_config(
                 "Parameter 'percentage' must be between 0 and 100",
             );
         }
-        let rule_info = crate::model::gray_rule::GrayRulePersistInfo::new_percentage(
-            pct,
+        (
+            format!("percentage_{pct}"),
+            crate::model::gray_rule::rule_type::PERCENTAGE.to_string(),
+            pct.to_string(),
             crate::model::gray_rule::PercentageGrayRule::PRIORITY,
-        );
-        match rule_info.to_json() {
-            Ok(json) => (format!("percentage_{}", pct), json),
-            Err(e) => {
-                return model::common::Result::<String>::http_response(
-                    StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error::SERVER_ERROR.code,
-                    error::SERVER_ERROR.message.to_string(),
-                    format!("Failed to serialize gray rule: {}", e),
-                );
-            }
-        }
+        )
     } else if !form.ip_range.is_empty() {
-        let rule_info = crate::model::gray_rule::GrayRulePersistInfo::new_ip_range(
-            &form.ip_range,
+        (
+            "ip_range".to_string(),
+            crate::model::gray_rule::rule_type::IP_RANGE.to_string(),
+            form.ip_range.clone(),
             crate::model::gray_rule::IpRangeGrayRule::PRIORITY,
-        );
-        match rule_info.to_json() {
-            Ok(json) => ("ip_range".to_string(), json),
-            Err(e) => {
-                return model::common::Result::<String>::http_response(
-                    StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
-                    error::SERVER_ERROR.code,
-                    error::SERVER_ERROR.message.to_string(),
-                    format!("Failed to serialize gray rule: {}", e),
-                );
-            }
-        }
+        )
     } else {
         return model::common::Result::<String>::http_response(
             StatusCode::BAD_REQUEST.as_u16(),
@@ -1747,56 +2259,81 @@ async fn publish_gray_config(
         );
     };
 
-    // Check max gray version count
-    if let Ok(grays) = data
-        .persistence()
-        .config_find_all_grays(&form.data_id, &group_name, &namespace_id)
-        .await
-        && !grays.iter().any(|g| g.gray_name == gray_name)
-        && grays.len() >= 10
+    let gray_rule_json = match build_gray_rule_json(
+        &gray_type,
+        crate::model::gray_rule::GRAY_RULE_VERSION,
+        &rule_exp,
+        priority,
+    ) {
+        Ok(json) => json,
+        Err(resp) => return resp,
+    };
+
+    let max_gray_count = data.configuration.config_gray_max_version_count();
+    match gray_version_over_max_count(
+        &data,
+        &form.data_id,
+        &group_name,
+        &namespace_id,
+        &gray_name,
+        max_gray_count,
+    )
+    .await
     {
-        return model::common::Result::<String>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
-            error::CONFIG_GRAY_OVER_MAX_VERSION_COUNT.code,
-            "gray config version is over max count: 10".to_string(),
-            String::new(),
-        );
+        Ok(true) => {
+            return admin_error(
+                StatusCode::BAD_REQUEST.as_u16(),
+                &error::CONFIG_GRAY_OVER_MAX_VERSION_COUNT,
+                format!("gray config version is over max count :{max_gray_count}"),
+            );
+        }
+        Ok(false) => {}
+        Err(resp) => return resp,
     }
 
-    if let Err(e) = data
+    let enc_svc = crate::service::encryption::get_encryption_provider(&data);
+    let (enc_content, enc_key) = if form.encrypted_data_key.is_empty() {
+        enc_svc
+            .encrypt_if_needed(&form.data_id, &form.content)
+            .await
+    } else {
+        (form.content.clone(), form.encrypted_data_key.clone())
+    };
+    let cas_md5 = cas_md5_header(&req);
+
+    match data
         .persistence()
         .config_create_or_update_gray(
             &form.data_id,
             &group_name,
             &namespace_id,
-            &form.content,
+            &enc_content,
             &gray_name,
             &gray_rule_json,
             &src_user,
             &src_ip,
             &form.app_name,
-            &form.encrypted_data_key,
-            None,
+            &enc_key,
+            cas_md5.as_deref(),
         )
         .await
     {
-        return model::common::Result::<String>::http_response(
-            500,
-            error::SERVER_ERROR.code,
-            e.to_string(),
-            String::new(),
-        );
+        Ok(_) => {
+            notifier.notify_change(&namespace_id, &group_name, &form.data_id);
+            model::common::Result::<bool>::http_success(true)
+        }
+        Err(e) if e.to_string().contains("CAS conflict") => admin_cas_conflict_message(true),
+        Err(e) => admin_server_error(e.to_string()),
     }
-
-    model::common::Result::<bool>::http_success(true)
 }
 
-/// DELETE /v3/admin/cs/config/gray
+/// DELETE /v3/admin/cs/config/gray?grayName=...
 #[delete("gray")]
 async fn stop_gray_config(
     req: HttpRequest,
     data: web::Data<AppState>,
-    params: web::Query<GrayDeleteParam>,
+    notifier: web::Data<Arc<ConfigChangeNotifier>>,
+    body: web::Bytes,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "")
@@ -1806,35 +2343,31 @@ async fn stop_gray_config(
             .build()
     );
 
-    let namespace_id = if params.namespace_id.is_empty() {
-        DEFAULT_NAMESPACE_ID.to_string()
-    } else {
-        params.namespace_id.clone()
+    let params: AdminConfigQueryParam = match parse_admin_params(&req, &body) {
+        Ok(params) => params,
+        Err(resp) => return resp,
     };
-
-    let client_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned();
-
-    let src_user = req
-        .extensions()
-        .get::<IdentityContext>()
-        .map(|ctx| ctx.username.clone())
-        .unwrap_or_default();
-
-    let gray_name = if !params.gray_name.is_empty() {
-        params.gray_name.clone()
-    } else {
-        "beta".to_string()
+    let (data_id, group_name, namespace_id) = match params.require_data_group() {
+        Ok(parts) => parts,
+        Err(resp) => return resp,
     };
+    let gray_name = match require_non_blank_param(params.gray_name.as_deref(), "grayName") {
+        Ok(name) => name,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = validate_gray_name_controller(&gray_name) {
+        return resp;
+    }
+    // Upstream validates `grayName.trim()` but deletes the raw value.
+
+    let client_ip = request_src_ip(&req);
+    let src_user = request_src_user_from_identity(&req);
 
     if let Err(e) = data
         .persistence()
         .config_delete_gray(
-            &params.data_id,
-            &params.group_name,
+            &data_id,
+            &group_name,
             &namespace_id,
             &gray_name,
             &client_ip,
@@ -1842,27 +2375,11 @@ async fn stop_gray_config(
         )
         .await
     {
-        return model::common::Result::<String>::http_response(
-            500,
-            error::SERVER_ERROR.code,
-            e.to_string(),
-            String::new(),
-        );
+        return admin_server_error(e.to_string());
     }
+    notifier.notify_change(&namespace_id, &group_name, &data_id);
 
     model::common::Result::<bool>::http_success(true)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GrayDeleteParam {
-    pub data_id: String,
-    #[serde(default)]
-    pub group_name: String,
-    #[serde(default)]
-    pub namespace_id: String,
-    #[serde(default)]
-    pub gray_name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1930,26 +2447,26 @@ async fn batch_delete_config(
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct MetadataForm {
     pub data_id: String,
-    #[serde(default)]
     pub group_name: String,
-    #[serde(default)]
     pub namespace_id: String,
-    #[serde(default)]
     pub config_tags: String,
-    #[serde(default)]
     pub desc: String,
 }
 
 /// PUT /v3/admin/cs/config/metadata
+///
+/// Upstream `ConfigControllerV3#publishConfigMetadata`: `ConfigFormV3.validate`
+/// (groupName then dataId) then update metadata and notify change.
 #[put("metadata")]
 async fn update_metadata(
     req: HttpRequest,
     data: web::Data<AppState>,
-    form: web::Form<MetadataForm>,
+    notifier: web::Data<Arc<ConfigChangeNotifier>>,
+    body: web::Bytes,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "")
@@ -1959,20 +2476,18 @@ async fn update_metadata(
             .build()
     );
 
-    if form.data_id.is_empty() || form.group_name.is_empty() {
-        return model::common::Result::<String>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
-            error::PARAMETER_MISSING.code,
-            error::PARAMETER_MISSING.message.to_string(),
-            "Required parameters 'dataId' and 'groupName' must be present",
-        );
+    let form: MetadataForm = match parse_admin_params(&req, &body) {
+        Ok(form) => form,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = require_non_blank_param(Some(&form.group_name), "groupName") {
+        return resp;
+    }
+    if let Err(resp) = require_non_blank_param(Some(&form.data_id), "dataId") {
+        return resp;
     }
 
-    let namespace_id = if form.namespace_id.is_empty() {
-        DEFAULT_NAMESPACE_ID.to_string()
-    } else {
-        form.namespace_id.clone()
-    };
+    let namespace_id = normalize_namespace(&form.namespace_id);
 
     match data
         .persistence()
@@ -1985,7 +2500,10 @@ async fn update_metadata(
         )
         .await
     {
-        Ok(_) => model::common::Result::<bool>::http_success(true),
+        Ok(_) => {
+            notifier.notify_change(&namespace_id, &form.group_name, &form.data_id);
+            model::common::Result::<bool>::http_success(true)
+        }
         Err(e) => {
             tracing::error!(error = %e, "Failed to update config metadata");
             model::common::Result::<String>::http_response(
@@ -2164,6 +2682,7 @@ pub fn routes() -> actix_web::Scope {
         .service(import_config)
         .service(export_config)
         .service(get_beta_config)
+        .service(get_gray_config)
         .service(publish_beta_config)
         .service(stop_beta_config)
         .service(publish_gray_config)
@@ -2203,12 +2722,12 @@ mod tests {
             let body = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
             let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(parsed["code"], error::RESOURCE_NOT_FOUND.code);
-            assert!(
-                parsed["data"]
-                    .as_str()
-                    .unwrap()
-                    .contains("version not found")
-            );
+            let expected = if kind == "beta" {
+                "Config is not in beta."
+            } else {
+                "Config gray version not found."
+            };
+            assert_eq!(parsed["data"].as_str().unwrap(), expected);
         }
     }
 
@@ -2268,5 +2787,427 @@ mod tests {
             read_import_upload(payload).await,
             Err(ImportUploadError::Read(_))
         ));
+    }
+
+    // ==================== Upstream gray contract tests ====================
+
+    async fn admin_error_parts(resp: HttpResponse) -> (u16, serde_json::Value) {
+        let status = resp.status().as_u16();
+        let body = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        (status, parsed)
+    }
+
+    #[actix_web::test]
+    async fn exported_contract_error_codes_and_messages_match_helpers() {
+        let contract: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../../compat/nacos/gray-contract/contract.json"
+        ))
+        .expect("contract JSON");
+        let codes = &contract["errorCodes"];
+        let (status, body) = admin_error_parts(admin_param_missing("grayName")).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], codes["PARAMETER_MISSING"]["code"]);
+        assert_eq!(body["message"], codes["PARAMETER_MISSING"]["message"]);
+        assert_eq!(
+            body["data"],
+            "Required parameter 'grayName' type String is not present"
+        );
+
+        let (status, body) = admin_error_parts(admin_param_validate("invalid grayName : x")).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], codes["PARAMETER_VALIDATE_ERROR"]["code"]);
+        assert_eq!(
+            body["message"],
+            codes["PARAMETER_VALIDATE_ERROR"]["message"]
+        );
+        assert_eq!(body["data"], "invalid grayName : x");
+
+        let (status, body) = admin_error_parts(admin_cas_conflict_message(true)).await;
+        assert_eq!(status, 500);
+        assert_eq!(body["code"], codes["CAS_PUBLISH_GRAY"]["code"]);
+        assert_eq!(body["data"], codes["CAS_PUBLISH_GRAY"]["detail"]);
+
+        let (status, body) = admin_error_parts(admin_cas_conflict_message(false)).await;
+        assert_eq!(status, 500);
+        assert_eq!(body["code"], codes["CAS_PUBLISH_FORMAL"]["code"]);
+        assert_eq!(body["data"], codes["CAS_PUBLISH_FORMAL"]["detail"]);
+    }
+
+    #[actix_web::test]
+    async fn core_param_validation_matches_upstream_messages() {
+        let cases: [(&str, &str, &str, &str); 5] = [
+            ("bad/id", "G", "c", "invalid dataId : bad/id"),
+            ("d", "bad group", "c", "invalid group : bad group"),
+            ("d", "G", "   ", "content is blank :    "),
+            ("d", "G", "", "content is blank : "),
+            ("d", "G", "12345", "invalid content, over 4"),
+        ];
+        for (data_id, group, content, expected) in cases {
+            let (status, body) = admin_error_parts(
+                validate_core_config_params(4, data_id, group, content).unwrap_err(),
+            )
+            .await;
+            assert_eq!(status, 400, "{expected}");
+            assert_eq!(body["code"], 20002, "{expected}");
+            assert_eq!(body["data"], expected);
+        }
+        assert!(validate_core_config_params(4, "d", "G", "1234").is_ok());
+    }
+
+    #[actix_web::test]
+    async fn page_validation_matches_upstream_page_form() {
+        assert!(validate_page_params(1, 1).is_ok());
+        assert!(validate_page_params(1, 100).is_ok());
+        let (status, body) = admin_error_parts(validate_page_params(0, 100).unwrap_err()).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], 20002);
+        assert_eq!(
+            body["data"],
+            "Required parameter 'pageNo' should be positive integer, current is 0"
+        );
+        let (status, body) = admin_error_parts(validate_page_params(-1, 100).unwrap_err()).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body["data"],
+            "Required parameter 'pageNo' should be positive integer, current is -1"
+        );
+        let (status, body) = admin_error_parts(validate_page_params(1, 0).unwrap_err()).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], 20002);
+        assert_eq!(
+            body["data"],
+            "Required parameter 'pageSize' should be positive integer, current is 0"
+        );
+    }
+
+    #[actix_web::test]
+    async fn tag_validation_matches_upstream_check_param_v2() {
+        assert!(validate_tag_v2("").is_ok());
+        assert!(validate_tag_v2("   ").is_ok());
+        assert!(validate_tag_v2("canary-1").is_ok());
+        assert!(validate_tag_v2(&"a".repeat(16)).is_ok());
+
+        let (status, body) = admin_error_parts(validate_tag_v2("bad tag").unwrap_err()).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], 20002);
+        assert_eq!(body["data"], "invalid tag : bad tag");
+
+        let long_tag = "a".repeat(17);
+        let (status, body) = admin_error_parts(validate_tag_v2(&long_tag).unwrap_err()).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], 20002);
+        assert_eq!(body["data"], "too long tag, over 16");
+    }
+
+    #[actix_web::test]
+    async fn gray_name_validation_matches_upstream_boundaries() {
+        assert!(validate_gray_name_controller("gray_1").is_ok());
+        let (status, body) = admin_error_parts(admin_param_missing("grayName")).await;
+        assert_eq!((status, body["code"].as_i64().unwrap()), (400, 10000));
+
+        for invalid in ["invalid name", "..", ".", "a/b"] {
+            let (status, body) =
+                admin_error_parts(validate_gray_name_controller(invalid).unwrap_err()).await;
+            assert_eq!(status, 400, "{invalid}");
+            assert_eq!(body["code"], 20002);
+            assert_eq!(body["data"], format!("invalid grayName : {invalid}"));
+        }
+
+        assert!(validate_gray_name_v2(&"k".repeat(128)).is_ok());
+        let (status, body) =
+            admin_error_parts(validate_gray_name_v2(&"k".repeat(129)).unwrap_err()).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["data"], "too long grayName, over 128");
+
+        // Multibyte names use Java Character.isLetterOrDigit validation;
+        // the filename limit counts bytes on Linux, chars on macOS and UTF-16
+        // code units after Windows path encoding.
+        let cjk85 = "\u{6c49}".repeat(85);
+        assert!(
+            validate_gray_name_v2(&cjk85).is_ok(),
+            "85 CJK chars: 255 UTF-8 bytes"
+        );
+        let cjk_overflow = format!("{cjk85}a");
+        let overflow_result = validate_gray_name_v2(&cjk_overflow);
+        if cfg!(target_os = "linux") {
+            let (status, body) = admin_error_parts(overflow_result.unwrap_err()).await;
+            assert_eq!(status, 400);
+            assert_eq!(
+                body["data"],
+                "too long grayName after path encoding, over 255"
+            );
+        } else {
+            assert!(overflow_result.is_ok(), "char/UTF-16 length 86 fits limit");
+        }
+        let cjk128 = "\u{6c49}".repeat(128);
+        let cjk128_result = validate_gray_name_v2(&cjk128);
+        if cfg!(target_os = "linux") {
+            let (status, body) = admin_error_parts(cjk128_result.unwrap_err()).await;
+            assert_eq!(status, 400);
+            assert_eq!(
+                body["data"],
+                "too long grayName after path encoding, over 255"
+            );
+        } else {
+            assert!(cjk128_result.is_ok(), "128 UTF-16 code units fit limit");
+        }
+
+        // Windows path encoding expands each ':' to four characters.
+        let colons63 = format!("{}abc", ":".repeat(63));
+        let colons64 = ":".repeat(64);
+        if cfg!(windows) {
+            assert!(validate_gray_name_v2(&colons63).is_ok());
+            let (status, body) =
+                admin_error_parts(validate_gray_name_v2(&colons64).unwrap_err()).await;
+            assert_eq!(status, 400);
+            assert_eq!(
+                body["data"],
+                "too long grayName after path encoding, over 255"
+            );
+        } else {
+            assert!(validate_gray_name_v2(&colons63).is_ok());
+            assert!(validate_gray_name_v2(&colons64).is_ok());
+        }
+    }
+
+    #[actix_web::test]
+    async fn advance_info_validation_matches_upstream_limits() {
+        assert!(validate_config_advance_info("", "", "", "", "", "").is_ok());
+        let too_many_tags = "1,2,3,4,5,6";
+        let (status, body) = admin_error_parts(
+            validate_config_advance_info(too_many_tags, "", "", "", "", "").unwrap_err(),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["data"], "too much config_tags, over 5");
+
+        let cases = [
+            (
+                "a".repeat(65),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "too long tag, over 64",
+            ),
+            (
+                String::new(),
+                "d".repeat(129),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "too long desc, over 128",
+            ),
+            (
+                String::new(),
+                String::new(),
+                "u".repeat(33),
+                String::new(),
+                String::new(),
+                String::new(),
+                "too long use, over 32",
+            ),
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                "e".repeat(33),
+                String::new(),
+                String::new(),
+                "too long effect, over 32",
+            ),
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "t".repeat(33),
+                String::new(),
+                "too long type, over 32",
+            ),
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "s".repeat(32769),
+                "too long schema, over 32768",
+            ),
+        ];
+        for (tags, desc, r#use, effect, r#type, schema, expected) in cases {
+            let (status, body) = admin_error_parts(
+                validate_config_advance_info(&tags, &desc, &r#use, &effect, &r#type, &schema)
+                    .unwrap_err(),
+            )
+            .await;
+            assert_eq!(status, 400);
+            assert_eq!(body["code"], 20002);
+            assert_eq!(body["data"], expected);
+        }
+    }
+
+    #[actix_web::test]
+    async fn gray_rule_validation_error_codes_match_upstream() {
+        let (status, body) = admin_error_parts(
+            build_gray_rule_json("unknown", "1.0.0", "region=hz", 0).unwrap_err(),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], 20012);
+        assert_eq!(body["message"], "config gray rule version invalid");
+
+        let (status, body) =
+            admin_error_parts(build_gray_rule_json("tagv2", "1.0.0", "region", 0).unwrap_err())
+                .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["code"], 20011);
+        assert_eq!(body["message"], "config gray rule format invalid");
+
+        let json = build_gray_rule_json("tagv2", "1.0.0", "region=hz,sh", 7).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["type"], "tagv2");
+        assert_eq!(parsed["version"], "1.0.0");
+        assert_eq!(parsed["expr"], "region=hz,sh");
+        assert_eq!(parsed["priority"], 7);
+    }
+
+    #[actix_web::test]
+    async fn gray_publish_validation_order_matches_upstream() {
+        let mut form = GrayPublishForm::default();
+        let (status, body) =
+            admin_error_parts(validate_gray_publish_request(&form, 100).unwrap_err()).await;
+        assert_eq!((status, body["code"].as_i64().unwrap()), (400, 10000));
+        assert_eq!(
+            body["data"],
+            "Required parameter 'groupName' type String is not present"
+        );
+
+        form.group_name = "DEFAULT_GROUP".into();
+        let (_, body) =
+            admin_error_parts(validate_gray_publish_request(&form, 100).unwrap_err()).await;
+        assert_eq!(
+            body["data"],
+            "Required parameter 'dataId' type String is not present"
+        );
+
+        form.data_id = "app.yml".into();
+        let (_, body) =
+            admin_error_parts(validate_gray_publish_request(&form, 100).unwrap_err()).await;
+        assert_eq!(
+            body["data"],
+            "Required parameter 'content' type String is not present"
+        );
+
+        form.content = "k=v".into();
+        let (_, body) =
+            admin_error_parts(validate_gray_publish_request(&form, 100).unwrap_err()).await;
+        assert_eq!(
+            body["data"],
+            "Required parameter 'grayName' type String is not present"
+        );
+
+        form.gray_name = "gray_1".into();
+        let (_, body) =
+            admin_error_parts(validate_gray_publish_request(&form, 100).unwrap_err()).await;
+        assert_eq!(
+            body["data"],
+            "Required parameter 'grayRuleExp' type String is not present"
+        );
+
+        form.gray_rule_exp = "region=hz".into();
+        let (_, body) =
+            admin_error_parts(validate_gray_publish_request(&form, 100).unwrap_err()).await;
+        assert_eq!(
+            body["data"],
+            "Required parameter 'grayVersion' type String is not present"
+        );
+
+        form.gray_version = "1.0.0".into();
+        let (group, data_id, content) = validate_gray_publish_request(&form, 100).unwrap();
+        assert_eq!(
+            (group.as_str(), data_id.as_str(), content.as_str()),
+            ("DEFAULT_GROUP", "app.yml", "k=v")
+        );
+
+        // grayMatchRuleExp overrides grayRuleExp when non-blank.
+        form.gray_rule_exp = "".into();
+        form.gray_match_rule_exp = "region=sh".into();
+        assert!(validate_gray_publish_request(&form, 100).is_ok());
+    }
+
+    #[actix_web::test]
+    async fn admin_params_merge_query_and_form_body() {
+        // Upstream OpenAPI IT posts `/gray?dataId=...&grayType=...` with other
+        // fields in the query; SDKs post a form body. Both must bind.
+        let req = actix_web::test::TestRequest::post()
+            .uri("/v3/admin/cs/config/gray?grayType=tagv2&grayMatchRuleExp=region%3Dsh")
+            .insert_header(("content-type", "application/x-www-form-urlencoded"))
+            .to_http_request();
+        let body = b"dataId=app.yml&groupName=DEFAULT_GROUP&content=v&grayName=g1&grayRuleExp=region%3Dhz&grayVersion=1.0.0";
+        let form: GrayPublishForm = parse_admin_params(&req, body).unwrap();
+        assert_eq!(form.data_id, "app.yml");
+        assert_eq!(form.gray_name, "g1");
+        assert_eq!(form.gray_type, "tagv2");
+        assert_eq!(form.gray_match_rule_exp, "region=sh");
+    }
+
+    #[test]
+    fn gray_info_dto_matches_upstream_visible_fields() {
+        let gray = ConfigGrayStorageData {
+            data_id: "app.yml".into(),
+            group: "DEFAULT_GROUP".into(),
+            tenant: "public".into(),
+            content: "gray".into(),
+            md5: "m1".into(),
+            app_name: "app".into(),
+            gray_name: "tagv2_g1".into(),
+            gray_rule: r#"{"type":"tagv2","version":"1.0.0","expr":"region=hz","priority":0}"#
+                .into(),
+            encrypted_data_key: "".into(),
+            src_user: "alice".into(),
+            src_ip: "127.0.0.1".into(),
+            created_time: 1,
+            modified_time: 2,
+        };
+        let info = to_config_gray_info(&gray);
+        let value = serde_json::to_value(&info).unwrap();
+        assert_eq!(value["dataId"], "app.yml");
+        assert_eq!(value["groupName"], "DEFAULT_GROUP");
+        assert_eq!(value["namespaceId"], "public");
+        assert_eq!(value["content"], "gray");
+        assert_eq!(value["md5"], "m1");
+        assert_eq!(value["grayName"], "tagv2_g1");
+        assert!(
+            value["grayRule"]
+                .as_str()
+                .unwrap()
+                .contains(r#""type":"tagv2""#)
+        );
+        assert_eq!(value["createUser"], "alice");
+        // Upstream `ConfigGrayInfo` schema is absent when not provided; Jackson
+        // serializes null/absent and upstream IT asserts `!hasNonNull("schema")`.
+        assert!(value.get("schema").is_none_or(|v| v.is_null()));
+    }
+
+    #[test]
+    fn contract_route_requirements_are_documented() {
+        let contract: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../../compat/nacos/gray-contract/contract.json"
+        ))
+        .unwrap();
+        let routes = contract["routes"].as_array().unwrap();
+        let gray_get = routes
+            .iter()
+            .find(|r| r["method"] == "GET" && r["path"] == "/nacos/v3/admin/cs/config/gray")
+            .unwrap();
+        assert_eq!(
+            gray_get["required"],
+            serde_json::json!(["groupName", "dataId", "grayName"])
+        );
+        assert_eq!(gray_get["notFound"], "Config gray version not found.");
     }
 }

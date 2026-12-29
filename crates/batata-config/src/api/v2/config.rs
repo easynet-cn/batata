@@ -120,7 +120,8 @@ pub async fn get_config(
     let persistence = data.persistence();
     let enc_svc = crate::service::encryption::get_encryption_provider(&data);
 
-    // Check for matching gray config by client IP
+    // Build client labels: client IP plus tag (query `tag` wins over the
+    // `Vipserver-Tag` header, matching upstream DefaultChainRequestExtractor).
     let client_ip = req
         .connection_info()
         .realip_remote_addr()
@@ -131,34 +132,60 @@ pub async fn get_config(
         crate::model::gray_rule::labels::CLIENT_IP.to_string(),
         client_ip,
     );
+    let explicit_tag = params.tag.as_deref().map(str::trim).unwrap_or("");
+    let header_tag = req
+        .headers()
+        .get("Vipserver-Tag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if !explicit_tag.is_empty() {
+        crate::handler::config_handler::insert_tag_label(&mut labels, explicit_tag);
+    } else if !header_tag.is_empty() {
+        crate::handler::config_handler::insert_tag_label(&mut labels, header_tag);
+    }
 
-    if let Ok(grays) = persistence
-        .config_find_all_grays(&params.data_id, &group, &namespace_id)
-        .await
+    if let Some(matched) = crate::handler::config_handler::find_matching_gray_config(
+        persistence,
+        &params.data_id,
+        &group,
+        &namespace_id,
+        &labels,
+    )
+    .await
     {
-        // Parse and sort by priority (higher priority first)
-        let mut candidates: Vec<_> = grays
-            .iter()
-            .filter_map(|gray| {
-                let rule = crate::model::gray_rule::parse_gray_rule(&gray.gray_rule)?;
-                Some((gray, rule))
-            })
-            .collect();
-        candidates.sort_by(|a, b| b.1.priority().cmp(&a.1.priority()));
-
-        for (gray, rule) in candidates {
-            if rule.matches(&labels) {
-                let decrypted = enc_svc
-                    .decrypt_if_needed(&params.data_id, &gray.content, &gray.encrypted_data_key)
-                    .await;
-                return HttpResponse::Ok()
-                    .insert_header(("Config-Type", ""))
-                    .insert_header(("Content-MD5", gray.md5.as_str()))
-                    .insert_header(("Cache-Control", "no-cache"))
-                    .insert_header(("Pragma", "no-cache"))
-                    .json(Result::<String>::success(decrypted));
-            }
+        let decrypted = enc_svc
+            .decrypt_if_needed(
+                &params.data_id,
+                &matched.content,
+                &matched.encrypted_data_key,
+            )
+            .await;
+        let mut builder = HttpResponse::Ok();
+        builder.insert_header(("Config-Type", ""));
+        builder.insert_header(("Content-MD5", matched.md5.as_str()));
+        builder.insert_header(("Cache-Control", "no-cache"));
+        builder.insert_header(("Pragma", "no-cache"));
+        if matched.rule_type == crate::model::gray_rule::rule_type::BETA {
+            builder.insert_header(("isBeta", "true"));
+        } else if matched.rule_type == crate::model::gray_rule::rule_type::TAG {
+            builder.insert_header((
+                "tag",
+                crate::handler::config_handler::java_url_encode(&matched.raw_expr),
+            ));
         }
+        return builder.json(Result::<String>::success(decrypted));
+    }
+
+    // Upstream SpecialTagNotFoundHandler: an explicit query `tag` that matches
+    // no gray rule returns 404 instead of falling back to the formal config.
+    if !explicit_tag.is_empty() {
+        return Result::<String>::http_response(
+            404,
+            error::RESOURCE_NOT_FOUND.code,
+            error::RESOURCE_NOT_FOUND.message.to_string(),
+            "config data not exist".to_string(),
+        );
     }
 
     // Fall through to formal config query
@@ -177,14 +204,11 @@ pub async fn get_config(
                 .insert_header(("Pragma", "no-cache"))
                 .json(Result::<String>::success(decrypted))
         }
-        Ok(None) => Result::<Option<String>>::http_response(
+        Ok(None) => Result::<String>::http_response(
             404,
             error::RESOURCE_NOT_FOUND.code,
-            format!(
-                "config data not exist, dataId={}, group={}, tenant={}",
-                params.data_id, group, namespace_id
-            ),
-            None::<String>,
+            error::RESOURCE_NOT_FOUND.message.to_string(),
+            "config data not exist".to_string(),
         ),
         Err(e) => {
             warn!(error = %e, "Failed to get config");
@@ -347,7 +371,7 @@ pub async fn publish_config(
             return Result::<String>::http_response(
                 400,
                 error::CONFIG_GRAY_OVER_MAX_VERSION_COUNT.code,
-                format!("gray config version is over max count: {}", max_gray_count),
+                format!("gray config version is over max count :{max_gray_count}"),
                 String::new(),
             );
         }
@@ -385,6 +409,7 @@ pub async fn publish_config(
             .await
         {
             Ok(_) => {
+                notifier.notify_change(&namespace_id, &group, &form.data_id);
                 debug!(
                     data_id = %form.data_id,
                     group = %group,
@@ -420,7 +445,7 @@ pub async fn publish_config(
             return Result::<String>::http_response(
                 400,
                 error::CONFIG_GRAY_OVER_MAX_VERSION_COUNT.code,
-                format!("gray config version is over max count: {}", max_gray_count),
+                format!("gray config version is over max count :{max_gray_count}"),
                 String::new(),
             );
         }
@@ -458,6 +483,7 @@ pub async fn publish_config(
             .await
         {
             Ok(_) => {
+                notifier.notify_change(&namespace_id, &group, &form.data_id);
                 debug!(
                     data_id = %form.data_id,
                     group = %group,

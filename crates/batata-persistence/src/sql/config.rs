@@ -91,6 +91,50 @@ fn build_ext_info(tags: &[config_tags_relation::Model], entity: &config_info::Mo
     serde_json::Value::Object(ext).to_string()
 }
 
+/// Build gray history `ext_info`, matching upstream
+/// `ConfigExtInfoUtil.getExtInfoFromGrayInfo`: `gray_name`, `src_user` and a
+/// stringified `gray_rule` object with `type` / `expr` / `version` / `priority`.
+pub(crate) fn build_gray_ext_info(
+    gray_name: &str,
+    gray_rule: &str,
+    src_user: &str,
+) -> Option<String> {
+    let mut node = serde_json::Map::new();
+    if !gray_name.is_empty() {
+        node.insert(
+            "gray_name".to_string(),
+            serde_json::Value::String(gray_name.to_string()),
+        );
+    }
+    if !src_user.is_empty() {
+        node.insert(
+            "src_user".to_string(),
+            serde_json::Value::String(src_user.to_string()),
+        );
+    }
+    if !gray_rule.trim().is_empty() {
+        let parsed: serde_json::Value = match serde_json::from_str(gray_rule) {
+            Ok(value) => value,
+            Err(_) => return None,
+        };
+        let mut gray_rule_node = serde_json::Map::new();
+        for key in ["type", "expr", "version", "priority"] {
+            if let Some(value) = parsed.get(key) {
+                let text = value
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| value.to_string());
+                gray_rule_node.insert(key.to_string(), serde_json::Value::String(text));
+            }
+        }
+        node.insert(
+            "gray_rule".to_string(),
+            serde_json::Value::String(serde_json::Value::Object(gray_rule_node).to_string()),
+        );
+    }
+    Some(serde_json::Value::Object(node).to_string())
+}
+
 fn config_entity_to_storage(model: config_info::Model, tags: String) -> ConfigStorageData {
     ConfigStorageData {
         id: model.id,
@@ -531,6 +575,12 @@ impl ConfigPersistence for ExternalDbPersistService {
         client_ip: &str,
         src_user: &str,
     ) -> anyhow::Result<bool> {
+        if !gray_name.is_empty() {
+            return self
+                .config_delete_gray(data_id, group, namespace_id, gray_name, client_ip, src_user)
+                .await;
+        }
+
         if let Some(entity) = config_info::Entity::find()
             .filter(config_info::Column::DataId.eq(data_id))
             .filter(config_info::Column::GroupId.eq(group))
@@ -556,7 +606,7 @@ impl ConfigPersistence for ExternalDbPersistService {
                     .await?;
             }
 
-            // Record history
+            // Record history (formal delete never carries a gray name upstream)
             let ext_info = build_ext_info(&tags, &entity);
             let now = batata_common::datetime::Utc::now().naive_utc();
             let his = his_config_info::ActiveModel {
@@ -575,7 +625,7 @@ impl ConfigPersistence for ExternalDbPersistService {
                 tenant_id: Set(Some(namespace_id.to_string())),
                 encrypted_data_key: Set(entity.encrypted_data_key.unwrap_or_default()),
                 publish_type: Set(Some("formal".to_string())),
-                gray_name: Set(Some(gray_name.to_string())),
+                gray_name: Set(None),
                 ext_info: Set(Some(ext_info)),
             };
             his_config_info::Entity::insert(his).exec(&tx).await?;
@@ -616,6 +666,38 @@ impl ConfigPersistence for ExternalDbPersistService {
         }))
     }
 
+    async fn config_find_gray_by_name(
+        &self,
+        data_id: &str,
+        group: &str,
+        namespace_id: &str,
+        gray_name: &str,
+    ) -> anyhow::Result<Option<ConfigGrayStorageData>> {
+        let result = config_info_gray::Entity::find()
+            .filter(config_info_gray::Column::DataId.eq(data_id))
+            .filter(config_info_gray::Column::GroupId.eq(group))
+            .filter(config_info_gray::Column::TenantId.eq(namespace_id))
+            .filter(config_info_gray::Column::GrayName.eq(gray_name))
+            .one(&self.db)
+            .await?;
+
+        Ok(result.map(|m| ConfigGrayStorageData {
+            data_id: m.data_id,
+            group: m.group_id,
+            tenant: m.tenant_id.unwrap_or_default(),
+            content: m.content,
+            md5: m.md5.unwrap_or_default(),
+            app_name: m.app_name.unwrap_or_default(),
+            gray_name: m.gray_name,
+            gray_rule: m.gray_rule,
+            encrypted_data_key: m.encrypted_data_key,
+            src_user: m.src_user.unwrap_or_default(),
+            src_ip: m.src_ip.unwrap_or_default(),
+            created_time: m.gmt_create.and_utc().timestamp_millis(),
+            modified_time: m.gmt_modified.and_utc().timestamp_millis(),
+        }))
+    }
+
     async fn config_create_or_update_gray(
         &self,
         data_id: &str,
@@ -632,53 +714,96 @@ impl ConfigPersistence for ExternalDbPersistService {
     ) -> anyhow::Result<bool> {
         let md5_hash = const_hex::encode(md5::Md5::digest(content));
         let now = batata_common::datetime::Utc::now().naive_utc();
+        let tx = self.db.begin().await?;
 
+        // Upstream always keys gray rows on all four columns including grayName.
         let existing = config_info_gray::Entity::find()
             .filter(config_info_gray::Column::DataId.eq(data_id))
             .filter(config_info_gray::Column::GroupId.eq(group_id))
             .filter(config_info_gray::Column::TenantId.eq(tenant_id))
-            .one(&self.db)
+            .filter(config_info_gray::Column::GrayName.eq(gray_name))
+            .lock(sea_orm::sea_query::LockType::Update)
+            .one(&tx)
             .await?;
 
-        // CAS check: if cas_md5 provided, verify current gray MD5 matches before update
-        if let Some(expected_md5) = cas_md5 {
-            if let Some(ref entity) = existing {
-                let current_md5 = entity.md5.as_deref().unwrap_or("");
-                if current_md5 != expected_md5 {
-                    anyhow::bail!(
-                        "CAS conflict: expected md5={}, actual md5={}",
-                        expected_md5,
-                        current_md5
-                    );
-                }
-            } else if !expected_md5.is_empty() {
-                anyhow::bail!("CAS conflict: gray config does not exist");
+        // Upstream `insertOrUpdateGrayCas`: a missing row is inserted even
+        // when casMd5 is supplied; CAS only guards updates of an existing row.
+        if let (Some(expected_md5), Some(entity)) = (cas_md5, &existing) {
+            let current_md5 = entity.md5.as_deref().unwrap_or("");
+            // Upstream `updateConfigInfo4GrayCas` SQL:
+            // `WHERE ... AND (md5 = ? OR md5 IS NULL OR md5 = '')`.
+            // Empty/null stored md5 bypasses the comparison.
+            if !current_md5.is_empty() && current_md5 != expected_md5 {
+                anyhow::bail!(
+                    "CAS conflict: expected md5={}, actual md5={}",
+                    expected_md5,
+                    current_md5
+                );
             }
         }
 
         match existing {
             Some(entity) => {
+                // History records the OLD gray version (upstream updateConfigInfo4Gray).
+                let old_rule = entity.gray_rule.clone();
+                let old_src_user = entity.src_user.clone().unwrap_or_default();
+                let ext_info = build_gray_ext_info(gray_name, &old_rule, &old_src_user);
+                let his = his_config_info::ActiveModel {
+                    id: Set(entity.id),
+                    nid: NotSet,
+                    data_id: Set(entity.data_id.clone()),
+                    group_id: Set(entity.group_id.clone()),
+                    app_name: Set(entity.app_name.clone()),
+                    content: Set(entity.content.clone()),
+                    md5: Set(entity.md5.clone()),
+                    gmt_create: Set(now),
+                    gmt_modified: Set(now),
+                    src_user: Set(Some(src_user.to_string())),
+                    src_ip: Set(Some(src_ip.to_string())),
+                    op_type: Set(Some("U".to_string())),
+                    tenant_id: Set(entity.tenant_id.clone()),
+                    encrypted_data_key: Set(entity.encrypted_data_key.clone()),
+                    publish_type: Set(Some("gray".to_string())),
+                    gray_name: Set(Some(gray_name.to_string())),
+                    ext_info: Set(ext_info),
+                };
+                his_config_info::Entity::insert(his).exec(&tx).await?;
+
                 let mut active: config_info_gray::ActiveModel = entity.into();
-                active.content.set_if_not_equals(content.to_string());
-                active.md5.set_if_not_equals(Some(md5_hash));
-                active.gray_name.set_if_not_equals(gray_name.to_string());
-                active.gray_rule.set_if_not_equals(gray_rule.to_string());
-                active
-                    .src_user
-                    .set_if_not_equals(Some(src_user.to_string()));
-                active.src_ip.set_if_not_equals(Some(src_ip.to_string()));
-                active
-                    .app_name
-                    .set_if_not_equals(Some(app_name.to_string()));
-                active
-                    .encrypted_data_key
-                    .set_if_not_equals(encrypted_data_key.to_string());
-                if active.is_changed() {
-                    active.gmt_modified = Set(now);
-                    active.update(&self.db).await?;
-                }
+                active.content = Set(content.to_string());
+                active.md5 = Set(Some(md5_hash));
+                active.gray_rule = Set(gray_rule.to_string());
+                active.src_user = Set(Some(src_user.to_string()));
+                active.src_ip = Set(Some(src_ip.to_string()));
+                active.app_name = Set(Some(app_name.to_string()));
+                active.encrypted_data_key = Set(encrypted_data_key.to_string());
+                active.gmt_modified = Set(now);
+                active.update(&tx).await?;
             }
             None => {
+                // History records the NEW gray version (upstream addConfigInfo4Gray).
+                let ext_info = build_gray_ext_info(gray_name, gray_rule, src_user);
+                let his = his_config_info::ActiveModel {
+                    id: Set(0),
+                    nid: NotSet,
+                    data_id: Set(data_id.to_string()),
+                    group_id: Set(group_id.to_string()),
+                    app_name: Set(Some(app_name.to_string())),
+                    content: Set(content.to_string()),
+                    md5: Set(Some(md5_hash.clone())),
+                    gmt_create: Set(now),
+                    gmt_modified: Set(now),
+                    src_user: Set(Some(src_user.to_string())),
+                    src_ip: Set(Some(src_ip.to_string())),
+                    op_type: Set(Some("I".to_string())),
+                    tenant_id: Set(Some(tenant_id.to_string())),
+                    encrypted_data_key: Set(encrypted_data_key.to_string()),
+                    publish_type: Set(Some("gray".to_string())),
+                    gray_name: Set(Some(gray_name.to_string())),
+                    ext_info: Set(ext_info),
+                };
+                his_config_info::Entity::insert(his).exec(&tx).await?;
+
                 let entity = config_info_gray::ActiveModel {
                     data_id: Set(data_id.to_string()),
                     group_id: Set(group_id.to_string()),
@@ -695,12 +820,11 @@ impl ConfigPersistence for ExternalDbPersistService {
                     encrypted_data_key: Set(encrypted_data_key.to_string()),
                     ..Default::default()
                 };
-                config_info_gray::Entity::insert(entity)
-                    .exec(&self.db)
-                    .await?;
+                config_info_gray::Entity::insert(entity).exec(&tx).await?;
             }
         }
 
+        tx.commit().await?;
         Ok(true)
     }
 
@@ -746,20 +870,60 @@ impl ConfigPersistence for ExternalDbPersistService {
         client_ip: &str,
         src_user: &str,
     ) -> anyhow::Result<bool> {
-        let mut query = config_info_gray::Entity::delete_many()
+        let tx = self.db.begin().await?;
+        let mut finder = config_info_gray::Entity::find()
             .filter(config_info_gray::Column::DataId.eq(data_id))
             .filter(config_info_gray::Column::GroupId.eq(group))
             .filter(config_info_gray::Column::TenantId.eq(namespace_id));
-
         if !gray_name.is_empty() {
-            query = query.filter(config_info_gray::Column::GrayName.eq(gray_name));
+            finder = finder.filter(config_info_gray::Column::GrayName.eq(gray_name));
+        }
+        let existing = finder.all(&tx).await?;
+        if existing.is_empty() {
+            tx.commit().await?;
+            return Ok(false);
         }
 
-        let result = query.exec(&self.db).await?;
+        let now = batata_common::datetime::Utc::now().naive_utc();
+        for entity in &existing {
+            // Upstream removeConfigInfoGray records one D row per removed gray
+            // version with its OLD content/md5 and publish_type=gray.
+            let ext_info = build_gray_ext_info(
+                &entity.gray_name,
+                &entity.gray_rule,
+                &entity.src_user.clone().unwrap_or_default(),
+            );
+            let his = his_config_info::ActiveModel {
+                id: Set(entity.id),
+                nid: NotSet,
+                data_id: Set(entity.data_id.clone()),
+                group_id: Set(entity.group_id.clone()),
+                app_name: Set(entity.app_name.clone()),
+                content: Set(entity.content.clone()),
+                md5: Set(entity.md5.clone()),
+                gmt_create: Set(now),
+                gmt_modified: Set(now),
+                src_user: Set(Some(src_user.to_string())),
+                src_ip: Set(Some(client_ip.to_string())),
+                op_type: Set(Some("D".to_string())),
+                tenant_id: Set(entity.tenant_id.clone()),
+                encrypted_data_key: Set(entity.encrypted_data_key.clone()),
+                publish_type: Set(Some("gray".to_string())),
+                gray_name: Set(Some(entity.gray_name.clone())),
+                ext_info: Set(ext_info),
+            };
+            his_config_info::Entity::insert(his).exec(&tx).await?;
 
-        let _ = (client_ip, src_user); // Used in history if needed
-
-        Ok(result.rows_affected > 0)
+            config_info_gray::Entity::delete_many()
+                .filter(config_info_gray::Column::DataId.eq(&entity.data_id))
+                .filter(config_info_gray::Column::GroupId.eq(&entity.group_id))
+                .filter(config_info_gray::Column::TenantId.eq(entity.tenant_id.clone()))
+                .filter(config_info_gray::Column::GrayName.eq(&entity.gray_name))
+                .exec(&tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn config_batch_delete(

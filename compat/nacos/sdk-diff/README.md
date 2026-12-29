@@ -69,6 +69,7 @@ output prefix so source-tree moves do not break historical evidence.
 | 5 | `naming-subscribe` | `NamingService.subscribe` → `registerInstance` → callback | gRPC push |
 | 6 | `naming-deregister` | `NamingService.deregisterInstance` → `getAllInstances` | gRPC |
 | 7 | `connection-idle-healthcheck` | idle wait > SDK `connectionKeepAlive` (5s) | gRPC |
+| 8 | `config-beta-admin` | maintainer `publishConfig` → `publishBetaConfig` → `queryBeta` → `stopBeta` → `queryBeta` | HTTP |
 
 The driver prints `SCENARIO|<name>|<PASS|FAIL>|<detail>` and exits non-zero if
 any scenario fails. A scenario failure still produces captures; the A/B runner
@@ -87,7 +88,7 @@ holds the connection open past the SDK's 5s `connectionKeepAlive` so the
 ## Layout
 
 - `proxy/` — trimmed recording proxy (Nacos HTTP `8848` + SDK gRPC `9848`).
-- `scenarios/` — Java driver using `nacos-client` 3.3.1 public APIs.
+- `scenarios/` — Java driver using `nacos-client` and `nacos-maintainer-client` 3.3.1 public APIs.
 - `scripts/` — image builder, compose generator, A/B driver, offline analyzer.
 - Generated compose files are written under the run directory.
 - Runtime: `<repo>/data/compat-sdk-diff/<run>/<side>/` (git-ignored).
@@ -122,6 +123,30 @@ values; `BASELINE_ONLY` / `COMBO_ONLY` are shape-only one-sided differences.
 Latency is diagnostic only and never affects a verdict.
 - `summary.txt` — scenario results + advisory diff headline
 
+## Why gray release went undetected (and how it is closed)
+
+The original 7 scenarios only exercised formal config read/publish/listen and
+naming, all through `ConfigService` / `NamingService`. None of them called the
+beta/tag branches of `POST /v3/admin/cs/config`, `POST/GET/DELETE
+/v3/admin/cs/config/gray`, or `GET/DELETE /v3/admin/cs/config/beta`, so the
+gray response DTOs, validation order, CAS/max-count errors and gray persistence
+never crossed the proxy. On top of that the harness is report-only and is not a
+stage in `scripts/regression.sh --full`, so shape drift could not fail a build.
+
+The gap is now covered at two levels:
+
+- `config-beta-admin` above drives the beta admin lifecycle through the
+  official `nacos-maintainer-client` 3.3.1 APIs (HTTP plane), so the analyzer
+  field-diffs `ConfigGrayInfo` and the beta branch against upstream.
+- 3.3.1 has **no** official SDK wrapper for grayName/tag administration or for
+  reading a tag-matched config (`ConfigMaintainerService` only exposes
+  `publishBetaConfig` / `queryBeta` / `stopBeta`; `ConfigService` has no tag
+  option). Those wire contracts are therefore pinned by the raw-HTTP port of
+  upstream `ConfigGrayAdminApiOpenApiITCase` / `ConfigOpenApiITCase` in
+  `sdk-tests/java-protocol-tests/.../NacosConfigGrayProtocolTest.java`, which
+  asserts status codes, error codes/messages, field presence and CAS/max-count
+  behavior directly.
+
 ## Gate policy
 
 Advisory only. A `MISMATCH` or `INCOMPLETE` **does not fail** any gate. The
@@ -132,6 +157,12 @@ intended progression is:
 2. freeze a dynamic-field allow-list and a known-difference allow-list;
 3. only then consider promoting high-confidence categories to a blocker — and
    never without a pinned upstream source reference, as the yudao harness does.
+
+Gray parity is additionally guarded by blocking gates outside this advisory
+harness: `cargo test -p batata-config --lib` (contract/validation vectors),
+`crates/batata-persistence` (CAS/history), and `scripts/regression.sh --full`
+which runs `sdk-tests/java-protocol-tests` (`java-protocol`) including
+`NacosConfigGrayProtocolTest`.
 
 ## Known constraints
 

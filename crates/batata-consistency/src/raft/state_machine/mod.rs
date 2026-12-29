@@ -1201,6 +1201,7 @@ impl RocksStateMachine {
                     src_user,
                     src_ip,
                     cas_md5,
+                    log_index as i64,
                     now_ms,
                 )
             }
@@ -1210,7 +1211,19 @@ impl RocksStateMachine {
                 group,
                 tenant,
                 gray_name,
-            } => self.apply_config_gray_remove(&data_id, &group, &tenant, &gray_name),
+                src_user,
+                src_ip,
+                now_ms,
+            } => self.apply_config_gray_remove(
+                &data_id,
+                &group,
+                &tenant,
+                &gray_name,
+                &src_user,
+                &src_ip,
+                log_index as i64,
+                now_ms,
+            ),
 
             RaftRequest::NamespaceCreate {
                 namespace_id,
@@ -3311,6 +3324,7 @@ mod tests {
             None,
             None,
             Some("anything".to_string()), // cas_md5 triggers the read+decode path
+            1,
             TEST_NOW_MS,
         );
         assert!(
