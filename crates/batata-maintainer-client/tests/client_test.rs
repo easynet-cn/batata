@@ -586,7 +586,7 @@ async fn test_config_search() {
 
     let client = make_client(&server).await;
     let page = client
-        .config_search(1, 10, "", "", "DEFAULT_GROUP", "", "", "", "")
+        .config_search(1, 10, "", "", "DEFAULT_GROUP", "", "", "", "", "blur")
         .await
         .unwrap();
     assert_eq!(page.total_count, 1);

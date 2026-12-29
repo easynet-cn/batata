@@ -373,7 +373,13 @@ public class NacosConfigGrayProtocolTest {
         String beta = "beta=1";
         String tagContent = "tag=1";
         try {
-            publishFormal(dataId, formal);
+            // Publish formal with a non-default type so that contentType on
+            // gray matches can be verified against upstream's CacheItem.type.
+            HttpResponse<String> formalPublish = send("POST", ADMIN_CONFIG,
+                    form("dataId", dataId, "groupName", GROUP, "content", formal,
+                            "type", "json"), Map.of());
+            assertEquals(200, formalPublish.statusCode(), formalPublish.body());
+            assertEquals(0, json(formalPublish).path("code").asInt(-1), formalPublish.body());
 
             // Beta publish via POST /config with betaIps header.
             HttpResponse<String> betaPublish = send("POST", ADMIN_CONFIG,
@@ -398,6 +404,8 @@ public class NacosConfigGrayProtocolTest {
             JsonNode betaClientBody = json(clientBeta);
             assertEquals(0, betaClientBody.path("code").asInt(-1), clientBeta.body());
             assertEquals(beta, betaClientBody.path("data").path("content").asText());
+            assertEquals("json", betaClientBody.path("data").path("contentType").asText(),
+                    clientBeta.body());
             assertTrue(betaClientBody.path("data").path("beta").asBoolean(),
                     clientBeta.body());
 
@@ -413,6 +421,8 @@ public class NacosConfigGrayProtocolTest {
             HttpResponse<String> clientFormal = send("GET", CLIENT_CONFIG,
                     form("dataId", dataId, "groupName", GROUP), Map.of());
             assertEquals(formal, json(clientFormal).path("data").path("content").asText());
+            assertEquals("json", json(clientFormal).path("data").path("contentType").asText(),
+                    clientFormal.body());
             assertFalse(json(clientFormal).path("data").path("beta").asBoolean(false),
                     clientFormal.body());
 

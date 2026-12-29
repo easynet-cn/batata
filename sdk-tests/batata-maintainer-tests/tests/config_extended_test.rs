@@ -192,7 +192,7 @@ async fn test_config_clone() {
     if cfg_id > 0 {
         // Clone to target namespace (requires DB mode with auto-increment IDs)
         let clone_result = client
-            .config_clone(&[cfg_id], &target_ns_id, "OVERWRITE")
+            .config_clone_from(&[cfg_id], &target_ns_id, Some(src_ns), "OVERWRITE")
             .await
             .unwrap();
         assert!(
