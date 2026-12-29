@@ -4340,6 +4340,14 @@ have different id", no semantic meaning). Final A/B: 8/8 scenarios pass on
 both sides, `CAPTURE_HEALTH=OK`, `MISMATCH=0`, beta admin HTTP exchanges
 `RAW_EQUAL`.
 
+**Matrix SQL grayName boundary.** The first `--full` matrix run exposed that
+upstream `his_config_info.gray_name` is `varchar(50)` while
+`ParamUtils.checkGrayNameV2` allows up to 128 chars; publishing a 128-char or
+85-CJK gray name therefore fails with a DB error on MySQL/Postgres in both
+upstream and Batata. The raw-HTTP protocol test now uses backend-neutral
+50-ASCII/16-CJK valid boundaries plus the 129-char validation rejection, so
+SQL and embedded modes agree.
+
 **Client DTO null tolerance and regression follow-up.** The first `--full`
 run after the DTO alignment caught 10 `batata-maintainer-tests` failures:
 `batata-client`'s `ConfigAllInfo` / `ConfigBasicInfo` / `ConfigGrayInfo` and

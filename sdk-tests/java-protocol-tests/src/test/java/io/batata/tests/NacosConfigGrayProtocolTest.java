@@ -197,10 +197,14 @@ public class NacosConfigGrayProtocolTest {
     void testGrayNameBoundariesAndValidation() throws Exception {
         String dataId = uniqueId("gray-bounds");
 
-        // 128 ASCII characters and 85 CJK characters (255 UTF-8 bytes) are valid.
-        String ascii128 = "k".repeat(128);
-        String cjk85 = "\u6c49".repeat(85);
-        for (String grayName : new String[] {ascii128, cjk85}) {
+        // Upstream checkGrayNameV2 allows up to 128 Java chars, but its SQL
+        // his_config_info.gray_name column is varchar(50) and gray history
+        // stores that name, so 50 ASCII chars / 16 CJK chars are the backend-
+        // neutral valid boundaries (embedded stores accept up to 128 chars).
+        // BMP CJK letters are accepted by ParamUtils.isValid.
+        String ascii50 = "k".repeat(50);
+        String cjk16 = "\u6c49".repeat(16);
+        for (String grayName : new String[] {ascii50, cjk16}) {
             try {
                 HttpResponse<String> publish = send("POST", ADMIN_GRAY,
                         form("dataId", dataId, "groupName", GROUP, "content", "boundary",

@@ -64,7 +64,7 @@ non-conflicting paths or non-conflicting fields and are listed in
 - **Baseline / OpenAPI scenarios**: ported upstream `ConfigGrayAdminApiOpenApiITCase`
   and `ConfigOpenApiITCase` scenarios in
   `sdk-tests/java-protocol-tests/.../NacosConfigGrayProtocolTest.java`
-  (publish/query/delete gray, 128-char and multibyte grayName boundaries,
+  (publish/query/delete gray, backend-neutral grayName boundaries and 129-char rejection,
   validation errors and order, rule version/format/override, CAS and
   max-count, beta/tag admin branches, client `beta`/`tag` flags, absent 404,
   validation 400s).
