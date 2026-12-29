@@ -690,6 +690,60 @@ impl A2aServerOperationService {
         }
     }
 
+    /// Enrich the upstream `/v3/console/ai/a2a/list` card with the latest
+    /// online version's `AgentCardBasicInfo` fields and upstream registration
+    /// type (`SERVICE` for runtime endpoints, `URL` otherwise).
+    async fn project_console_card(&self, summary: &AgentSummary) -> ConsoleAgentCardVersionInfo {
+        let mut card = ConsoleAgentCardVersionInfo::from_agent_summary(summary);
+        let Some(version) = card.latest_published_version.clone() else {
+            return card;
+        };
+        let Ok(detail) = self
+            .version_row(&summary.namespace_id, &summary.agent_name, &version)
+            .await
+        else {
+            return card;
+        };
+        let a2a_interface = detail.call_interfaces.as_ref().and_then(|interfaces| {
+            interfaces
+                .iter()
+                .find(|ci| ci.protocol.eq_ignore_ascii_case("a2a"))
+        });
+        let parsed: AgentCardDetailInfo = a2a_interface
+            .and_then(|ci| ci.native_descriptor.as_ref())
+            .and_then(|v| serde_json::from_value::<AgentCardDetailInfo>(v.clone()).ok())
+            .unwrap_or_default();
+        let source_card = parsed.agent_card.as_ref();
+        card.protocol_version = source_card
+            .map(|c| c.protocol_version.clone())
+            .unwrap_or_default();
+        card.capabilities = source_card
+            .map(|c| c.capabilities.clone())
+            .unwrap_or_else(|| parsed.capabilities.clone());
+        card.skills = source_card
+            .map(|c| c.skills.clone())
+            .unwrap_or_else(|| parsed.skills.clone());
+        card.icon_url = source_card
+            .and_then(|c| c.icon_url.clone())
+            .or_else(|| card.icon_url.clone());
+        if card.description.is_empty() {
+            card.description = parsed.description.clone();
+        }
+        card.registration_type = a2a_interface
+            .and_then(|ci| ci.endpoint_source_order.as_ref())
+            .and_then(|order| order.first())
+            .map(|src| {
+                if *src == EndpointSource::Runtime {
+                    "SERVICE"
+                } else {
+                    "URL"
+                }
+                .to_string()
+            })
+            .unwrap_or_else(|| "URL".to_string());
+        card
+    }
+
     /// List versions for a specific agent
     pub async fn list_versions(
         &self,
@@ -1317,6 +1371,30 @@ impl super::traits::A2aAgentService for A2aServerOperationService {
     ) -> anyhow::Result<batata_common::model::Page<AgentSummary>> {
         self.list_agents(namespace, agent_name, search_type, page_no, page_size, user)
             .await
+    }
+
+    async fn list_agent_card_version_infos(
+        &self,
+        namespace: &str,
+        agent_name: Option<&str>,
+        search_type: &str,
+        page_no: u32,
+        page_size: u32,
+        user: Option<&str>,
+    ) -> anyhow::Result<batata_common::model::Page<ConsoleAgentCardVersionInfo>> {
+        let page = self
+            .list_agents(namespace, agent_name, search_type, page_no, page_size, user)
+            .await?;
+        let mut items = Vec::with_capacity(page.page_items.len());
+        for summary in &page.page_items {
+            items.push(self.project_console_card(summary).await);
+        }
+        Ok(batata_common::model::Page::new(
+            page.total_count,
+            page.page_number,
+            page_size.max(1) as u64,
+            items,
+        ))
     }
 
     async fn list_versions(

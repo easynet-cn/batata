@@ -563,3 +563,12 @@ deserialization regression in gRPC naming deregister/batch requests. See
 > interop; HTTP rows were verified against `console-ui-next` (`src/api/*.ts`)
 > and the upstream test suite. Update statuses per actual implementation and
 > sync this table.
+
+> **2026-12-29 correction (upstream server anchoring):** the Batch 12 note above
+> attributed GA `Page<AgentSummary>` to `/v3/console/ai/a2a/list` `listAgents`;
+> in Nacos 3.3.1 `ConsoleA2aController.listAgents` returns
+> `Page<AgentCardVersionInfo>` (`name`, `latestPublishedVersion`,
+> `versionDetails`, `capabilities`, `skills`, `registrationType`), while
+> `Page<AgentSummary>` belongs to `/v3/console/ai/agents/list`
+> (`ConsoleAgentController`). Batata `/a2a/list` now returns
+> `ConsoleAgentCardVersionInfo` matching the upstream server wire shape.

@@ -3037,7 +3037,23 @@ pub fn configure_admin_routes(cfg: &mut actix_web::web::ServiceConfig) {
     )
     .service(
         web::resource("/configs/import").wrap(crate::middleware::auth::AdminAuthMiddleware::new())
+            .route(web::post().guard(actix_web::guard::fn_guard(crate::route::import_export::is_multipart))
+                .to(crate::route::import_export::import_zip))
             .route(web::post().to(import_configs))
+    )
+    .service(
+        web::resource("/configs/export").wrap(crate::middleware::auth::AdminAuthMiddleware::new())
+            .route(web::get().to(crate::route::import_export::export_zip))
+    )
+    .service(
+        web::resource("/apps/{app_id}/envs/{env}/clusters/{cluster_name}/namespaces/{namespace_name}/items/export")
+            .wrap(crate::middleware::auth::AdminAuthMiddleware::new())
+            .route(web::get().to(crate::route::import_export::export_items_legacy))
+    )
+    .service(
+        web::resource("/apps/{app_id}/envs/{env}/clusters/{cluster_name}/namespaces/{namespace_name}/items/import")
+            .wrap(crate::middleware::auth::AdminAuthMiddleware::new())
+            .route(web::post().to(crate::route::import_export::import_items_legacy))
     )
     .service(
         web::resource("/favorites").wrap(crate::middleware::auth::AdminAuthMiddleware::new())

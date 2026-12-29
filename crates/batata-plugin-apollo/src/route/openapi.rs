@@ -4206,7 +4206,13 @@ pub fn configure_openapi_routes(cfg: &mut web::ServiceConfig) {
     )
     .service(
         web::resource("/openapi/v1/configs/import").wrap(crate::middleware::auth::OpenApiAuthMiddleware::new())
+            .route(web::post().guard(actix_web::guard::fn_guard(crate::route::import_export::is_multipart))
+                .to(crate::route::import_export::import_zip))
             .route(web::post().to(import_configs_openapi)),
+    )
+    .service(
+        web::resource("/openapi/v1/configs/export").wrap(crate::middleware::auth::OpenApiAuthMiddleware::new())
+            .route(web::get().to(crate::route::import_export::export_zip)),
     )
     .service(
         web::resource("/openapi/v1/import").wrap(crate::middleware::auth::OpenApiAuthMiddleware::new())

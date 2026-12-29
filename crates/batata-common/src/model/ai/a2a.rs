@@ -1112,6 +1112,87 @@ pub struct AgentCardVersionInfo {
     pub version_details: Vec<VersionDetail>,
 }
 
+/// Upstream `GET /v3/console/ai/a2a/list` response item.
+///
+/// Mirrors Nacos 3.3.1 `com.alibaba.nacos.api.ai.model.a2a.AgentCardVersionInfo`
+/// (extends `AgentCardBasicInfo`): flat card fields plus `latestPublishedVersion`,
+/// `versionDetails` and `registrationType`. Distinct from the config-backed
+/// `AgentCardVersionInfo` index above so the console wire shape stays exact.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleAgentCardVersionInfo {
+    /// Deprecated A2A 0.x protocol version carried by the card.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub protocol_version: String,
+    /// Agent card name (upstream `name`, NOT `agentName`).
+    #[serde(default)]
+    pub name: String,
+    /// Agent card description.
+    #[serde(default)]
+    pub description: String,
+    /// Current card version.
+    #[serde(default)]
+    pub version: String,
+    /// Optional icon URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_url: Option<String>,
+    /// Declared A2A agent capabilities.
+    #[serde(default)]
+    pub capabilities: AgentCapabilities,
+    /// Declared agent skills.
+    #[serde(default)]
+    pub skills: Vec<AgentSkill>,
+    /// Latest published A2A version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_published_version: Option<String>,
+    /// Online version rows with `latest` / `isLatest` flags.
+    #[serde(default)]
+    pub version_details: Vec<A2aAgentVersionDetail>,
+    /// Upstream `URL` or `SERVICE`.
+    #[serde(default = "default_a2a_registration_type")]
+    pub registration_type: String,
+}
+
+fn default_a2a_registration_type() -> String {
+    "URL".to_string()
+}
+
+impl ConsoleAgentCardVersionInfo {
+    /// Project a GA `AgentSummary` onto upstream's flat `AgentCardVersionInfo`
+    /// when no richer per-version card detail is available.
+    pub fn from_agent_summary(summary: &AgentSummary) -> Self {
+        let online = summary
+            .version_info
+            .as_ref()
+            .and_then(|vi| vi.online_versions.as_deref())
+            .unwrap_or(&[]);
+        let latest = online
+            .iter()
+            .find(|v| {
+                v.labels
+                    .as_deref()
+                    .is_some_and(|labels| labels.iter().any(|label| label == "latest"))
+            })
+            .or_else(|| online.first());
+        let version_details = A2aAgentVersionDetail::from_page(&crate::model::Page::new(
+            online.len() as u64,
+            1,
+            online.len().max(1) as u64,
+            online.to_vec(),
+        ));
+        Self {
+            name: summary.agent_name.clone(),
+            description: summary.description.clone().unwrap_or_default(),
+            version: latest.map(|v| v.version.clone()).unwrap_or_default(),
+            icon_url: summary.icon_url.clone(),
+            latest_published_version: latest.map(|v| v.version.clone()),
+            version_details,
+            registration_type: default_a2a_registration_type(),
+            ..Default::default()
+        }
+    }
+}
+
 /// One agent version as returned by the version lifecycle endpoints.
 ///
 /// Mirrors `McpServerVersionDetail` for MCP: the lifecycle endpoints answer
@@ -1324,8 +1405,12 @@ mod runtime_snapshot_tests {
 
 #[cfg(test)]
 mod a2a_version_detail_tests {
-    use super::{A2aAgentVersionDetail, AgentCard, AgentVersionSummary, RegisteredAgent};
+    use super::{
+        A2aAgentVersionDetail, AgentCard, AgentVersionSummary, ConsoleAgentCardVersionInfo,
+        RegisteredAgent,
+    };
     use crate::model::Page;
+    use crate::model::ai::AgentSummary;
     use crate::model::ai::HealthStatus;
 
     fn summary(version: &str, status: &str) -> AgentVersionSummary {
@@ -1428,5 +1513,83 @@ mod a2a_version_detail_tests {
         assert_eq!(json["version"], "3.2.0");
         assert!(json.get("isLatest").is_some() && json.get("latest").is_some());
         assert!(json.get("card").is_none(), "no registry wrapper may leak");
+    }
+
+    #[test]
+    fn console_a2a_list_card_uses_upstream_flat_basic_info_fields() {
+        let card = ConsoleAgentCardVersionInfo {
+            name: "demo".to_string(),
+            description: "desc".to_string(),
+            version: "1.0.0".to_string(),
+            latest_published_version: Some("1.0.0".to_string()),
+            registration_type: "URL".to_string(),
+            version_details: vec![A2aAgentVersionDetail {
+                version: "1.0.0".to_string(),
+                is_latest: true,
+                latest: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&card).unwrap();
+        assert_eq!(json["name"], "demo", "upstream uses name, not agentName");
+        assert_eq!(json["latestPublishedVersion"], "1.0.0");
+        assert_eq!(json["registrationType"], "URL");
+        assert_eq!(json["versionDetails"][0]["version"], "1.0.0");
+        assert_eq!(json["versionDetails"][0]["latest"], true);
+        assert!(
+            json.get("agentName").is_none(),
+            "GA AgentSummary key must not leak"
+        );
+        assert!(
+            json.get("namespaceId").is_none(),
+            "GA AgentSummary key must not leak"
+        );
+        assert!(
+            json.get("capabilities").is_some(),
+            "AgentCardBasicInfo capabilities required"
+        );
+        assert!(
+            json.get("skills").is_some(),
+            "AgentCardBasicInfo skills required"
+        );
+    }
+
+    #[test]
+    fn console_a2a_list_card_projects_summary_online_versions() {
+        use crate::model::ai::a2a::{AgentVersionInfo, AgentVersionSummary};
+        let summary = AgentSummary {
+            agent_name: "demo".to_string(),
+            description: Some("desc".to_string()),
+            version_info: Some(AgentVersionInfo {
+                editing_version: None,
+                reviewing_version: None,
+                online_versions: Some(vec![
+                    AgentVersionSummary {
+                        version: "2.0.0".to_string(),
+                        labels: Some(vec!["latest".to_string()]),
+                        status: "online".to_string(),
+                        ..Default::default()
+                    },
+                    AgentVersionSummary {
+                        version: "1.0.0".to_string(),
+                        status: "online".to_string(),
+                        ..Default::default()
+                    },
+                ]),
+                labels: None,
+            }),
+            ..Default::default()
+        };
+        let card = ConsoleAgentCardVersionInfo::from_agent_summary(&summary);
+        assert_eq!(card.name, "demo");
+        assert_eq!(card.description, "desc");
+        assert_eq!(card.latest_published_version.as_deref(), Some("2.0.0"));
+        assert_eq!(card.version, "2.0.0");
+        assert_eq!(card.version_details.len(), 2);
+        assert!(
+            card.version_details[0].latest,
+            "latest label marks the published version"
+        );
     }
 }

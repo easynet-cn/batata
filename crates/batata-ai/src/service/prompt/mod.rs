@@ -1122,6 +1122,36 @@ impl batata_common::PromptService for PromptOperationService {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn create_draft_with_options(
+        &self,
+        namespace_id: &str,
+        prompt_key: &str,
+        target_version: Option<&str>,
+        based_on_version: Option<&str>,
+        template: &str,
+        description: Option<&str>,
+        commit_msg: Option<&str>,
+        biz_tags: Option<&str>,
+        variables: Option<Vec<PromptVariable>>,
+        src_user: &str,
+    ) -> anyhow::Result<String> {
+        PromptOperationService::create_draft_with_options(
+            self,
+            namespace_id,
+            prompt_key,
+            target_version,
+            based_on_version,
+            template,
+            description,
+            commit_msg,
+            biz_tags,
+            variables,
+            src_user,
+        )
+        .await
+    }
+
     async fn update_draft(
         &self,
         namespace_id: &str,

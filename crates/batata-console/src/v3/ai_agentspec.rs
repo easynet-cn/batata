@@ -327,7 +327,7 @@ async fn create_draft(
     req: HttpRequest,
     data: web::Data<AppState>,
     agentspec_service: web::Data<Arc<dyn AgentSpecService>>,
-    body: web::Json<AgentSpecDraftCreateForm>,
+    body: super::form_body::ConsoleFormOrJson<AgentSpecDraftCreateForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/agentspecs")

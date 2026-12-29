@@ -107,6 +107,9 @@ pub struct PromptVersionsQuery {
 pub struct PromptDraftCreateForm {
     /// Prompt key (identifier).
     pub prompt_key: String,
+    /// Version to fork template/variables from (upstream `basedOnVersion`).
+    #[serde(default)]
+    pub based_on_version: Option<String>,
     /// Prompt template content.
     #[serde(default)]
     pub template: String,
@@ -416,7 +419,7 @@ async fn create_draft(
     req: HttpRequest,
     data: web::Data<AppState>,
     prompt_service: web::Data<Arc<dyn PromptService>>,
-    body: web::Form<PromptDraftCreateForm>,
+    body: super::form_body::ConsoleFormOrJson<PromptDraftCreateForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/prompt")
@@ -434,12 +437,15 @@ async fn create_draft(
         .and_then(|v| serde_json::from_str(v).ok());
 
     let result = prompt_service
-        .create_draft(
+        .create_draft_with_options(
             ns,
             &form.prompt_key,
             form.target_version.as_deref(),
+            form.based_on_version.as_deref(),
             &form.template,
             form.description.as_deref(),
+            form.commit_msg.as_deref(),
+            form.biz_tags.as_deref(),
             variables,
             &get_username(&req),
         )
@@ -467,7 +473,7 @@ async fn update_draft(
     req: HttpRequest,
     data: web::Data<AppState>,
     prompt_service: web::Data<Arc<dyn PromptService>>,
-    body: web::Form<PromptDraftUpdateForm>,
+    body: super::form_body::ConsoleFormOrJson<PromptDraftUpdateForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/prompt")
@@ -553,7 +559,7 @@ async fn submit(
     req: HttpRequest,
     data: web::Data<AppState>,
     prompt_service: web::Data<Arc<dyn PromptService>>,
-    body: web::Form<PromptSubmitForm>,
+    body: super::form_body::ConsoleFormOrJson<PromptSubmitForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/prompt")
@@ -596,7 +602,7 @@ async fn publish(
     req: HttpRequest,
     data: web::Data<AppState>,
     prompt_service: web::Data<Arc<dyn PromptService>>,
-    body: web::Form<PromptVersionActionForm>,
+    body: super::form_body::ConsoleFormOrJson<PromptVersionActionForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/prompt")
@@ -634,7 +640,7 @@ async fn force_publish(
     req: HttpRequest,
     data: web::Data<AppState>,
     prompt_service: web::Data<Arc<dyn PromptService>>,
-    body: web::Form<PromptVersionActionForm>,
+    body: super::form_body::ConsoleFormOrJson<PromptVersionActionForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/prompt")
@@ -672,7 +678,7 @@ async fn redraft(
     req: HttpRequest,
     data: web::Data<AppState>,
     prompt_service: web::Data<Arc<dyn PromptService>>,
-    body: web::Form<PromptVersionActionForm>,
+    body: super::form_body::ConsoleFormOrJson<PromptVersionActionForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/prompt")
@@ -710,7 +716,7 @@ async fn online(
     req: HttpRequest,
     data: web::Data<AppState>,
     prompt_service: web::Data<Arc<dyn PromptService>>,
-    body: web::Form<PromptVersionActionForm>,
+    body: super::form_body::ConsoleFormOrJson<PromptVersionActionForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/prompt")
@@ -748,7 +754,7 @@ async fn offline(
     req: HttpRequest,
     data: web::Data<AppState>,
     prompt_service: web::Data<Arc<dyn PromptService>>,
-    body: web::Form<PromptVersionActionForm>,
+    body: super::form_body::ConsoleFormOrJson<PromptVersionActionForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/prompt")
@@ -790,7 +796,7 @@ async fn update_labels(
     req: HttpRequest,
     data: web::Data<AppState>,
     prompt_service: web::Data<Arc<dyn PromptService>>,
-    body: web::Form<PromptLabelsForm>,
+    body: super::form_body::ConsoleFormOrJson<PromptLabelsForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/prompt")
@@ -834,7 +840,7 @@ async fn update_description(
     req: HttpRequest,
     data: web::Data<AppState>,
     prompt_service: web::Data<Arc<dyn PromptService>>,
-    body: web::Form<PromptDescriptionForm>,
+    body: super::form_body::ConsoleFormOrJson<PromptDescriptionForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/prompt")
@@ -872,7 +878,7 @@ async fn update_biz_tags(
     req: HttpRequest,
     data: web::Data<AppState>,
     prompt_service: web::Data<Arc<dyn PromptService>>,
-    body: web::Form<PromptBizTagsForm>,
+    body: super::form_body::ConsoleFormOrJson<PromptBizTagsForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/prompt")

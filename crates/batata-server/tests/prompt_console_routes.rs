@@ -209,6 +209,65 @@ async fn draft_lifecycle_over_console_http() {
     store.clean(KEY).await;
 }
 
+/// Upstream `ConsolePromptController` binds form objects from query strings
+/// too, and `basedOnVersion` forks the base version's template.
+#[actix_web::test]
+async fn draft_create_accepts_query_params_and_based_on_version() {
+    let (store, svc) = setup().await;
+    store.clean(KEY).await;
+    let app = build_app(store.store(), svc.clone()).await;
+
+    let (status, body) = post_form(
+        &app,
+        &format!(
+            "/v3/console/ai/prompt/draft?promptKey={KEY}&template=base-template&targetVersion=1.0.0"
+        ),
+        "",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "query-only draft failed: {body}");
+
+    let base = "/v3/console/ai/prompt";
+    let (status, body) = post_form(
+        &app,
+        &format!("{base}/submit"),
+        &format!("promptKey={KEY}&version=1.0.0"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "submit failed: {body}");
+    let (status, body) = post_form(
+        &app,
+        &format!("{base}/publish"),
+        &format!("promptKey={KEY}&version=1.0.0"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "publish failed: {body}");
+
+    let (status, body) = post_form(
+        &app,
+        "/v3/console/ai/prompt/draft",
+        &format!("promptKey={KEY}&basedOnVersion=1.0.0&targetVersion=1.0.1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "fork draft failed: {body}");
+    assert!(body.contains("1.0.1"), "fork returns new version: {body}");
+
+    let req = test::TestRequest::get()
+        .uri(&format!(
+            "/v3/console/ai/prompt/version?promptKey={KEY}&version=1.0.1"
+        ))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let detail = String::from_utf8_lossy(&test::read_body(resp).await).to_string();
+    assert!(
+        detail.contains("base-template"),
+        "fork inherits template: {detail}"
+    );
+
+    store.clean(KEY).await;
+}
+
 /// The governance view exposes the state the UI needs to drive the lifecycle.
 #[actix_web::test]
 async fn governance_reports_lifecycle_state() {

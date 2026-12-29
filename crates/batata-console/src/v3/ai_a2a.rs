@@ -10,10 +10,12 @@ use actix_web::{HttpRequest, Responder, Scope, delete, get, post, put, web};
 use super::ai_trace::{self, get_username, trace_write};
 
 use batata_common::A2aAgentService;
+use batata_common::model::Page;
 use batata_common::model::ai::a2a::{
-    A2aAgentVersionDetail, AgentDeleteQuery, AgentDetailQuery, AgentListQuery, AgentListResponse,
+    A2aAgentVersionDetail, AgentDeleteQuery, AgentDetailQuery, AgentListQuery,
     AgentRegistrationRequest, AgentRegistryStats, AgentVersionListQuery,
-    BatchAgentRegistrationRequest, BatchRegistrationResponse, RegisteredAgent,
+    BatchAgentRegistrationRequest, BatchRegistrationResponse, ConsoleAgentCardVersionInfo,
+    RegisteredAgent,
 };
 use batata_server_common::error;
 use batata_server_common::model::app_state::AppState;
@@ -42,10 +44,11 @@ async fn list_agents(
     let namespace = q.namespace_id.as_deref().unwrap_or("public");
     let search_type = q.search.as_deref().unwrap_or("blur");
     let page_no = q.page_no.unwrap_or(1);
-    let page_size = q.page_size.unwrap_or(20);
+    // Upstream `PageForm.pageSize` defaults to 100.
+    let page_size = q.page_size.unwrap_or(100);
     let user = get_username(&req);
     match svc
-        .list_agents(
+        .list_agent_card_version_infos(
             namespace,
             q.agent_name.as_deref(),
             search_type,
@@ -55,7 +58,9 @@ async fn list_agents(
         )
         .await
     {
-        Ok(result) => common_response::Result::<AgentListResponse>::http_success(result),
+        Ok(result) => {
+            common_response::Result::<Page<ConsoleAgentCardVersionInfo>>::http_success(result)
+        }
         Err(e) => common_response::Result::<String>::http_response(
             500,
             error::SERVER_ERROR.code,

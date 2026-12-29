@@ -16,6 +16,8 @@ pub mod cluster_service;
 pub mod commit_service;
 /// Config sync service.
 pub mod config_sync_service;
+/// Upstream Apollo portal ZIP import/export service.
+pub mod config_zip_service;
 /// Consumer service.
 pub mod consumer_service;
 /// Consumer token service.

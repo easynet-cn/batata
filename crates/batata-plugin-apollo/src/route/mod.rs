@@ -4,6 +4,8 @@ use actix_web::{HttpResponse, Responder, web};
 pub mod admin;
 /// Config route handlers.
 pub mod config;
+/// Upstream Apollo ZIP import/export handlers.
+pub mod import_export;
 /// OpenAPI route handlers.
 pub mod openapi;
 /// Shared user-management helpers.

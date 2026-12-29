@@ -32,7 +32,7 @@ where
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 /// Represents the `AppDTO` entity.
 pub struct AppDTO {
@@ -68,7 +68,7 @@ pub struct AppDTO {
     pub data_change_last_time: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 /// Represents the `NamespaceDTO` entity.
 pub struct NamespaceDTO {
@@ -107,7 +107,7 @@ pub struct NamespaceDTO {
     pub data_change_last_time: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 /// Represents the `ItemDTO` entity.
 pub struct ItemDTO {
@@ -259,7 +259,7 @@ pub struct ErrorResponse {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 /// Represents the `ClusterDTO` entity.
 pub struct ClusterDTO {

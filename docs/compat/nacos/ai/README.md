@@ -1261,3 +1261,7 @@ surfaced three real backend defects that route-level tests could not see:
 Both service changes are covered by `tests/mcp_persistence.rs
 ::mcp_first_draft_creates_the_resource`, which was red under two independent
 mutants (bootstrap removed, fallback removed).
+
+### 2026-12-29 server anchoring correction
+- `GET /v3/console/ai/a2a/list` now emits upstream 3.3.1 `Page<AgentCardVersionInfo>` (`ConsoleAgentCardVersionInfo`) with `name`, `latestPublishedVersion`, `versionDetails`, `capabilities`, `skills`, `registrationType`, and `pageItems` (default `pageSize=100`). Upstream `Page<AgentSummary>` is returned by `/v3/console/ai/agents/list`, not `/a2a/list`; the earlier note claiming `listAgents` returned GA `Page<AgentSummary>` was anchored to the wrong path.
+- `POST /v3/console/ai/agentspecs/draft` accepts upstream form-urlencoded/query (`namespaceId`, `agentSpecName`, `basedOnVersion`, `targetVersion`) in addition to batata's JSON + `agentSpecCard` extension. `POST /v3/console/ai/prompt/draft` now forwards `basedOnVersion` / `commitMsg` / `bizTags`; all `/v3/console/ai/prompt/*` write handlers accept query, form-urlencoded, and JSON.

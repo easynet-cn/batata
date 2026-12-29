@@ -18,6 +18,7 @@ pub mod cluster;
 pub mod cmdb;
 pub mod config;
 pub mod control;
+pub(crate) mod form_body;
 pub mod health;
 pub mod history;
 pub mod instance;

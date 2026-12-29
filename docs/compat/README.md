@@ -739,3 +739,9 @@ A module = a composable feature domain from the upstream project (not a server p
 ### System-level (SYS)
 
 SHARED domains implemented independently of a single protocol: `CONSOLE` · `AUTH`(server) · `CLUSTER` · `MESH`(xDS/ADS via the Consul Connect path; Nacos MCP not ported) · `AI`(server) · `ENCRYPT` · `AUDIT`
+
+## 2026-12-29 server-side upstream anchoring correction
+- Compatibility baseline is **upstream server implementations**, not upstream console UIs; `batata-ui` is a downstream consumer of the batata server.
+- `/v3/console/ai/a2a/list` now returns upstream 3.3.1 `Page<AgentCardVersionInfo>` (`ConsoleAgentCardVersionInfo`: flat `name/description/version/protocolVersion/iconUrl/capabilities/skills`, `latestPublishedVersion`, `versionDetails`, `registrationType`, `Page.pageItems`, default `pageSize=100`). The earlier Batch 12 note below that attributed GA `Page<AgentSummary>` to `listAgents` was anchored to the wrong endpoint: upstream `Page<AgentSummary>` belongs to `/v3/console/ai/agents/list` (`ConsoleAgentController`), while `/v3/console/ai/a2a/list` (`ConsoleA2aController`) returns `Page<AgentCardVersionInfo>`.
+- Apollo `/configs/import`, `/openapi/v1/configs/import` now additionally accept upstream `multipart/form-data` ZIP (`envs`, lowercase `conflictAction=ignore|cover`, `file`); `/configs/export`, `/openapi/v1/configs/export` emit upstream ZIP; legacy `/apps/{appId}/envs/{env}/clusters/{cluster}/namespaces/{ns}/items/import|export` implement the portal file contract. Existing batata JSON `ConfigImportDTO` handlers remain on non-multipart requests so `batata-ui` keeps working.
+- `POST /v3/console/ai/agentspecs/draft` now binds upstream form-urlencoded/query parameters while retaining the JSON + `agentSpecCard` extension; `/v3/console/ai/prompt/*` handlers bind query/form/JSON and `POST /draft` now forwards upstream `basedOnVersion`, `commitMsg`, `bizTags` to `PromptOperationService::create_draft_with_options`.

@@ -7,7 +7,8 @@ use crate::model::Page;
 use crate::model::ai::a2a::{
     AgentCallInterface, AgentCard, AgentRegistryStats, AgentSummary, AgentVersionDetail,
     AgentVersionSummary, BatchAgentRegistrationRequest, BatchRegistrationResponse,
-    ConsoleRuntimeEndpointView, GaRuntimeEndpointSnapshot, RegisteredAgent,
+    ConsoleAgentCardVersionInfo, ConsoleRuntimeEndpointView, GaRuntimeEndpointSnapshot,
+    RegisteredAgent,
 };
 use crate::model::ai::agentspec::{AgentSpec, AgentSpecBasicInfo, AgentSpecMeta, AgentSpecSummary};
 use crate::model::ai::mcp::McpRegistryStats;
@@ -79,6 +80,36 @@ pub trait PromptService: Send + Sync {
         variables: Option<Vec<PromptVariable>>,
         src_user: &str,
     ) -> anyhow::Result<String>;
+
+    /// Create a draft with upstream console-only fields (`basedOnVersion`,
+    /// `commitMsg`, `bizTags`). Default delegates to [`Self::create_draft`]
+    /// for implementations that only support the core fields.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_draft_with_options(
+        &self,
+        namespace_id: &str,
+        prompt_key: &str,
+        target_version: Option<&str>,
+        based_on_version: Option<&str>,
+        template: &str,
+        description: Option<&str>,
+        commit_msg: Option<&str>,
+        biz_tags: Option<&str>,
+        variables: Option<Vec<PromptVariable>>,
+        src_user: &str,
+    ) -> anyhow::Result<String> {
+        let _ = (based_on_version, commit_msg, biz_tags);
+        self.create_draft(
+            namespace_id,
+            prompt_key,
+            target_version,
+            template,
+            description,
+            variables,
+            src_user,
+        )
+        .await
+    }
 
     /// Replace the draft content.
     async fn update_draft(
@@ -806,6 +837,35 @@ pub trait A2aAgentService: Send + Sync {
         page_size: u32,
         user: Option<&str>,
     ) -> anyhow::Result<Page<AgentSummary>>;
+
+    /// Upstream `/v3/console/ai/a2a/list` projection (`Page<AgentCardVersionInfo>`).
+    ///
+    /// The default projects the GA `AgentSummary` page; the config-backed A2A
+    /// service overrides it to enrich `capabilities`, `skills` and version rows.
+    async fn list_agent_card_version_infos(
+        &self,
+        namespace: &str,
+        agent_name: Option<&str>,
+        search_type: &str,
+        page_no: u32,
+        page_size: u32,
+        user: Option<&str>,
+    ) -> anyhow::Result<Page<ConsoleAgentCardVersionInfo>> {
+        let page = self
+            .list_agents(namespace, agent_name, search_type, page_no, page_size, user)
+            .await?;
+        let items = page
+            .page_items
+            .iter()
+            .map(ConsoleAgentCardVersionInfo::from_agent_summary)
+            .collect();
+        Ok(Page::new(
+            page.total_count,
+            page.page_number,
+            page_size.max(1) as u64,
+            items,
+        ))
+    }
 
     /// The `list_versions` method.
     async fn list_versions(
