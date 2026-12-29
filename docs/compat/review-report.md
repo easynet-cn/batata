@@ -4368,3 +4368,73 @@ unit tests `batata-api` (64), `batata-common` (186), `batata-config` (158),
 (55), `batata-console` (72), `api_config_model_contract` (3); live standalone
 run of `NacosConfigGrayProtocolTest` 6/6 pass against the rebuilt debug
 server; container A/B `sdk-diff` 8/8 pass with `MISMATCH=0`.
+
+## 50. Comprehensive Nacos 3.3.1 config field & processing parity
+
+Read-only audit of every upstream config form/model/DTO/controller/service/gRPC
+handler/row mapper and SQL schema against batata produced 18 concrete
+differences (1 P1, 10 P2, 7 P3), all now resolved in order with layered tests.
+
+**P1 — gray query `contentType`.** `try_find_matching_gray_config` now resolves
+the formal config's `config_type` (`CacheItem.getType()` in upstream
+`GrayRuleMatchHandler`) and returns it in `MatchedGrayConfig`; both
+`GET /v3/client/cs/config` and gRPC `ConfigQueryRequestHandler` set
+`response.content_type` on matched gray responses.
+
+**P2 — fields, wire shape and logic.**
+- `ConfigGrayStorageData.id` (SQL) / stable synthetic id (embedded), mapped to
+  `ConfigGrayInfo.id` instead of the hardcoded `"0"`.
+- `ConfigHistoryDetailInfo.schema` added to server-common, `batata-config`,
+  `batata-client` and `batata-maintainer-client`, read from `ext_info["c_schema"]`.
+- History `ext_info` keys aligned to upstream `ConfigExtInfoUtil` (`c_desc`,
+  `c_use`, `c_schema`) for both create (`I`) and update (`U`) rows on SQL,
+  embedded and distributed stores; history DTO null/empty serialization aligned
+  with `ResponseUtil` (no `type`/`desc`/`configTags` population; explicit `null`
+  for `changeMessage`), and both Rust client DTOs tolerate upstream explicit
+  `null` fields.
+- `search=accurate` wired end-to-end (`ListConfigParam.search` → persistence
+  `config_search_page` → SQL `=` / RocksDB exact filter); `search=blur` keeps
+  wildcard stripping.
+- `PUT /v3/admin/cs/config/metadata`: omitted `desc`/`configTags` no longer
+  clear existing values; missing config returns HTTP 404 with code `30000`
+  (`SERVER_ERROR`); both SQL and embedded/distributed (via new Raft
+  `ConfigMetadataUpdate`) refresh `gmt_modified` without appending history.
+- Formal publish resolves omitted `desc` from the existing config so an
+  omitted description is preserved (explicit `""` clears it).
+- gRPC publish validates `changeMessage` only on the formal branch, matching
+  `ConfigOperationService.publishConfig`.
+- `DELETE /v3/admin/cs/config/batch` accepts repeated `ids=` and comma lists,
+  honours `namespaceId`, deletes by resolved config and notifies listeners;
+  `GET /export?ids=` takes precedence over other filters.
+- `POST /clone` supports `sourceNamespaceId`, returns HTTP 200 with
+  `NAMESPACE_NOT_EXIST` / `DATA_EMPTY` and `{"succCount":0}` on failure;
+  `ImportResult` uses upstream `succCount`/`skipCount`/`failData`/`skipData`
+  (Consul import keeps its own `ConsulImportResult`); both
+  `batata-client::ImportResult` and `batata-maintainer-client::ImportResult`
+  accept the upstream wire shape while remaining backwards-compatible with
+  legacy `successCount`/`failCount`, `batata-maintainer-client`'s history DTOs
+  tolerate upstream explicit `null` fields, and `DELETE /batch` also accepts
+  the legacy JSON-array `ids=[1,2]` form sent by the Rust maintainer client.
+- `GET /v3/admin/cs/config/listener` registered (`ActionTypes.WRITE`), sharing
+  the listener state implementation.
+- `ConfigCloneInfo.targetGroupName`/`targetDataId` default when omitted.
+
+**P3 — remaining wire details.**
+`ConfigType::Unset("unset")` is valid and persisted verbatim; `srcUser`
+`StringUtils.isBlank` fallback to authenticated identity on publish, gray,
+import and clone; `config_tags` validation uses Java `split(",")` trailing
+empty semantics; gRPC CAS conflicts return upstream's fixed
+`"Cas publish fail, server md5 may have changed."` /
+`"Cas publish gray config fail, server md5 may have changed."`; export uses
+`nacos_config_export_<yyyyMMddHHmmss>.zip` with
+`attachment;filename=...` (unquoted); extension `PUT /config` now returns 500
+on persistence errors instead of `true`.
+
+**Test layers added.** Unit/contract tests for `ConfigType::unset`,
+`java_split_comma`, `parse_batch_delete_ids`, `ImportResult` wire keys,
+`cas_publish_error_message`, accurate search embedded filtering, history DTO
+`c_schema`/`changeMessage` null, ext_info keys and gray `id`; 9 real-route
+integration tests in `crates/batata-server/tests/config_v3_admin_parity.rs`;
+9 raw-HTTP live protocol tests in
+`sdk-tests/java-protocol-tests/.../NacosConfigFieldParityProtocolTest.java`
+asserting upstream 3.3.1 behavior; sdk-diff A/B 8/8 `MISMATCH=0`.
