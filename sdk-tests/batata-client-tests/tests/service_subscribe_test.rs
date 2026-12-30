@@ -17,6 +17,34 @@ use batata_client::naming::listener::{EventListener, NamingEvent};
 use tokio::sync::Notify;
 use tokio::time::sleep;
 
+/// Wait for a pushed snapshot satisfying `predicate`.
+///
+/// Upstream Nacos sends an initial delayed snapshot push on subscribe even
+/// when the service has no instances yet. That push can leave a stale `Notify`
+/// permit behind, so callers must wait for the desired snapshot content rather
+/// than assuming the first wake-up carries the newly registered instance.
+async fn wait_for_snapshot(
+    notify: &Notify,
+    last_instances: &std::sync::Mutex<Vec<Instance>>,
+    timeout: Duration,
+    mut predicate: impl FnMut(&[Instance]) -> bool,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if predicate(&last_instances.lock().unwrap()) {
+            return true;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero()
+            || tokio::time::timeout(remaining, notify.notified())
+                .await
+                .is_err()
+        {
+            return false;
+        }
+    }
+}
+
 fn make_instance(ip: &str, port: i32) -> Instance {
     Instance {
         ip: ip.to_string(),
@@ -88,19 +116,11 @@ async fn test_basic_subscribe() {
     .await
     .unwrap();
 
-    let received = tokio::time::timeout(Duration::from_secs(20), notify.notified())
-        .await
-        .is_ok();
+    let received = wait_for_snapshot(&notify, &last_instances, Duration::from_secs(20), |hosts| {
+        hosts.iter().any(|i| i.ip == "192.168.1.1" && i.port == 8080)
+    })
+    .await;
     assert!(received, "Should receive notification within 20s");
-
-    // Scope the guard: listener callbacks run on the same runtime thread, so
-    // holding this lock across the cleanup `await`s deadlocks the runtime.
-    {
-        let instances = last_instances.lock().unwrap();
-        assert!(!instances.is_empty(), "Instance list should not be empty");
-        assert_eq!(instances[0].ip, "192.168.1.1");
-        assert_eq!(instances[0].port, 8080);
-    }
 
     // Cleanup
     svc.deregister_instance(
@@ -189,19 +209,14 @@ async fn test_subscribe_non_existent_service() {
     .await
     .unwrap();
 
-    let received = tokio::time::timeout(Duration::from_secs(20), notify.notified())
-        .await
-        .is_ok();
+    let received = wait_for_snapshot(&notify, &last_instances, Duration::from_secs(20), |hosts| {
+        hosts.iter().any(|i| i.ip == "192.168.1.3")
+    })
+    .await;
     assert!(
         received,
         "Should receive notification when service is created"
     );
-
-    {
-        let instances = last_instances.lock().unwrap();
-        assert!(!instances.is_empty());
-        assert_eq!(instances[0].ip, "192.168.1.3");
-    }
 
     svc.deregister_instance(
         "",
@@ -387,16 +402,11 @@ async fn test_subscribe_empty_cluster_list() {
     .await
     .unwrap();
 
-    let received = tokio::time::timeout(Duration::from_secs(20), notify.notified())
-        .await
-        .is_ok();
+    let received = wait_for_snapshot(&notify, &last_instances, Duration::from_secs(20), |hosts| {
+        hosts.iter().any(|i| i.ip == "192.168.3.3")
+    })
+    .await;
     assert!(received);
-
-    {
-        let instances = last_instances.lock().unwrap();
-        assert!(!instances.is_empty());
-        assert_eq!(instances[0].ip, "192.168.3.3");
-    }
 
     svc.deregister_instance(
         "",
