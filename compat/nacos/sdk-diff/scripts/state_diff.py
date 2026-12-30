@@ -33,16 +33,27 @@ ALL_ENTITIES = PERSISTED_ENTITIES + RUNTIME_ENTITIES
 
 # Report-layer labels only; no field is ever dropped from the diff files.
 # All keys are LOWERCASE leaf names because field_label lowercases before lookup.
-# Source-verified upstream 3.3.1 artifacts (not batata defects):
-#   id / nid              RocksDB has no numeric `config_info.id`; upstream uses
-#                         a relational identity (ConfigBasicInfo#id Javadoc).
+# Report-layer labels for source-verified upstream 3.3.1 artifacts (not batata
+# defects). Labels never filter or normalize evidence rows in state-diff.tsv /
+# state-diff.jsonl; every field difference is still emitted and counted.
+#   id / nid              RocksDB now persists a stable monotonic numeric
+#                         `config_info.id` in CF_CONFIG_ID; upstream allocates
+#                         Snowflake-style 19-digit IDs (ConfigBasicInfo#id
+#                         Javadoc), so only concrete values differ across
+#                         independent installations.
 #   createTime et al.     Dynamic wall clock; Derby `his_config_info.gmt_create`
 #                         defaults to '2010-05-05 00:00:00', and the v3 admin
 #                         config list mapper leaves basic create/modify time 0.
 #   opType                Derby `his_config_info.op_type CHAR(10)` pads with
 #                         trailing spaces; batata emits trimmed operation codes.
-#   configCount           Upstream Docker image ships ~2271 seed configs;
-#                         state probes scope formal configs to `sdkdiff-*`.
+#   configCount           Upstream Docker image bootstraps built-in config and
+#                         AI resource assets (nacos.ai.*, nacos_internal,
+#                         agentspec__enc.*); the count grows during startup
+#                         (hundreds to ~2.3k). State probes scope formal
+#                         configs to `sdkdiff-*`, so the namespace count is
+#                         upstream seed-data skew, not a batata count bug.
+#                         Batata reports its own actual config row count;
+#                         never fabricate upstream's seed count to match.
 SCHEMA_SKEW_FIELDS = {
     "id", "nid", "lastid", "createtime", "modifytime", "createdtime",
     "lastmodifiedtime", "gmtcreate", "gmtmodified", "pagesavailable",

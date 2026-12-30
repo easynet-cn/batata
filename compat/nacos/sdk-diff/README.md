@@ -186,9 +186,10 @@ then emits **every** differing field verbatim — `id`, `srcUser`, `srcIp`,
 `content`, `md5`, `configTags`, `appName`, `desc`, `type`, `extInfo`,
 timestamps, one-sided fields and one-sided entities. Nothing is whitelisted or
 normalized away at collection or diff time. `state-diff-summary.txt` only
-*labels* rows (`EXPECTED_SCHEMA_SKEW` vs `DEFECT_CANDIDATE`) so timestamps and
-auto-increment ids do not bury genuine semantic defects, while every row
-remains in `state-diff.tsv` / `state-diff.jsonl`.
+*labels* rows (`EXPECTED_SCHEMA_SKEW` vs `DEFECT_CANDIDATE`) so timestamps,
+id-allocation differences and upstream seed-data counts do not bury genuine
+semantic defects, while every row remains in `state-diff.tsv` /
+`state-diff.jsonl`.
 
 Restart consistency is checked on each side before the A/B comparison:
 `pre.json` is captured, the registry container is restarted, `post.json` is
@@ -234,7 +235,7 @@ below was checked against the upstream Nacos 3.3.1 source, not against the UI:
 | `configs.basic.createTime` / `modifyTime` | `ConfigRowMapperInjector.ConfigInfoBaseRowMapper` does not set `createTime`; `ResponseUtil.transferToConfigBasicInfo` copies `ConfigInfo` defaults (`0`). Both servers emit real timestamps in `detail`. | `EXPECTED_SCHEMA_SKEW` |
 | `history.basic.opType` / `detail.opType` | Derby `his_config_info.op_type CHAR(10)` right-pads values (`"I         "`); batata emits trimmed `"I"`. | `EXPECTED_SCHEMA_SKEW` |
 | `history.detail.extInfo`, `grayRule` | Identical JSON objects/values with different key order (including nested escaped `gray_rule`). No semantic difference. | `EXPECTED_SCHEMA_SKEW` (canonical JSON comparison) |
-| `namespaces.configCount` | Upstream 3.3.1 Docker image ships ~2,271 seed configs; state probe scopes comparisons to `--config-prefix sdkdiff-`. | `EXPECTED_SCHEMA_SKEW` |
+| `namespaces.configCount` | Upstream 3.3.1 Docker image bootstraps built-in config and AI resource assets (`nacos.ai.*`, `nacos_internal`, `agentspec__enc.*`); the count grows during startup (observed 613 shortly after boot, ~2,271 at steady state). State probes scope formal configs to `--config-prefix sdkdiff-`, so `configCount` reflects upstream-only seed data. Batata reports its actual row count; the count is never fabricated to match upstream. | `EXPECTED_SCHEMA_SKEW` |
 | `instances.*` (`ENTITY_ONLY_BASELINE`) | Two ephemeral SDK subscription instances created only on upstream in one scenario; naming registrations are runtime/memory-only and excluded from restart consistency. | `DEFECT_CANDIDATE` (runtime-only) |
 
 Server defects that **were** found and fixed by this comparison (all now
