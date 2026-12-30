@@ -7,10 +7,16 @@
 
 use super::RocksStateMachine;
 
+/// Raw config key string (`tenant@@group@@data_id`), shared with the
+/// numeric config ID index so both sides derive identical bytes.
+pub(super) fn config_key_bytes(data_id: &str, group: &str, tenant: &str) -> String {
+    format!("{}@@{}@@{}", tenant, group, data_id)
+}
+
 impl RocksStateMachine {
     /// Generate config key
     pub fn config_key(data_id: &str, group: &str, tenant: &str) -> String {
-        format!("{}@@{}@@{}", tenant, group, data_id)
+        config_key_bytes(data_id, group, tenant)
     }
 
     /// Generate config history key

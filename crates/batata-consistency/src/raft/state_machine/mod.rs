@@ -156,6 +156,7 @@ pub struct RestoreStats {
 /// them, so a plugin's data can never be silently omitted from snapshots.
 pub(super) const CORE_SNAPSHOT_CF_NAMES: &[&str] = &[
     CF_CONFIG,
+    CF_CONFIG_ID,
     CF_CONFIG_HISTORY,
     CF_CONFIG_GRAY,
     CF_NAMESPACE,
@@ -298,6 +299,8 @@ where
 // Column family names for state machine
 /// RocksDB column family holding published configuration entries.
 pub const CF_CONFIG: &str = "batata_config";
+/// RocksDB column family holding the reversible numeric config ID index.
+pub use config_id::CF_CONFIG_ID;
 /// RocksDB column family holding configuration change history entries.
 pub const CF_CONFIG_HISTORY: &str = "batata_config_history";
 /// RocksDB column family holding gray (beta) configuration entries.
@@ -464,6 +467,7 @@ pub(super) fn json_to_bytes(value: &serde_json::Value) -> Vec<u8> {
 mod apply_ai;
 mod apply_config;
 mod apply_lock;
+pub mod config_id;
 mod keys;
 mod records;
 pub use records::{
@@ -907,6 +911,7 @@ impl RocksStateMachine {
 
         let mut cfs = vec![
             ColumnFamilyDescriptor::new(CF_CONFIG, cf_opts.clone()),
+            ColumnFamilyDescriptor::new(CF_CONFIG_ID, cf_opts.clone()),
             ColumnFamilyDescriptor::new(CF_CONFIG_HISTORY, history_cf_opts),
             ColumnFamilyDescriptor::new(CF_CONFIG_GRAY, cf_opts.clone()),
             ColumnFamilyDescriptor::new(CF_NAMESPACE, cf_opts.clone()),
@@ -1004,6 +1009,16 @@ impl RocksStateMachine {
         {
             let membership: StoredMembership = bincode::deserialize(&bytes).map_err(io_error)?;
             *self.last_membership.write().await = membership;
+        }
+
+        // Backfill numeric IDs for configs persisted before CF_CONFIG_ID
+        // existed. Key-order iteration keeps the assignment deterministic.
+        let db = Arc::clone(&self.db);
+        let backfilled =
+            blocking_snapshot_io(move || config_id::backfill_config_ids(&db).map_err(io_error))
+                .await?;
+        if backfilled > 0 {
+            info!("Backfilled {} numeric config IDs", backfilled);
         }
 
         Ok(())
@@ -2458,6 +2473,10 @@ impl RaftStateMachine<TypeConfig> for RocksStateMachine {
 
         let stats = self.restore_from_file(&body).await?;
 
+        // Snapshots from older builds may lack the numeric ID CF entries.
+        let db = Arc::clone(&self.db);
+        blocking_snapshot_io(move || config_id::backfill_config_ids(&db).map_err(io_error)).await?;
+
         // Update metadata
         if let Some(log_id) = meta.last_log_id {
             self.save_last_applied(log_id).await?;
@@ -3187,6 +3206,18 @@ mod tests {
         let history: StoredConfigHistory = bincode::deserialize(&ha).expect("decode history");
         assert_eq!(history.created_time, TEST_NOW_MS);
         assert_eq!(history.modified_time, TEST_NOW_MS);
+
+        let id_a = config_id::lookup_config_id(&a.db, "app.properties", "DEFAULT_GROUP", "public")
+            .expect("id a")
+            .expect("numeric config id on replica a");
+        let id_b = config_id::lookup_config_id(&b.db, "app.properties", "DEFAULT_GROUP", "public")
+            .expect("id b")
+            .expect("numeric config id on replica b");
+        assert!(id_a > 0);
+        assert_eq!(
+            id_a, id_b,
+            "replicas must assign identical numeric config IDs"
+        );
     }
 
     /// A corrupt persisted value must not be treated as "config absent":

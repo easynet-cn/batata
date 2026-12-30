@@ -229,7 +229,7 @@ below was checked against the upstream Nacos 3.3.1 source, not against the UI:
 
 | Difference | Upstream source evidence | Label |
 | --- | --- | --- |
-| `configs.basic.id`, `history.basic.id` / `detail.id` | `ConfigBasicInfo#id` Javadoc: actual storage identity; Derby `config_info.id` / `his_config_info.nid` auto-increment. RocksDB has no integer `config_info.id` (read paths emit `"0"`), so numeric ID compatibility remains an open storage-schema gap, not a normalizable dynamic field. | `EXPECTED_SCHEMA_SKEW` (recorded as open defect candidate in docs) |
+| `configs.basic.id`, `history.basic.id` / `detail.id` | `ConfigBasicInfo#id` Javadoc: actual storage identity; Derby `config_info.id` uses a Snowflake-style 19-digit ID and `his_config_info.id` auto-increments. RocksDB now persists a stable monotonic numeric `config_info.id` in `CF_CONFIG_ID` and history IDs are unique, but the concrete values differ between independent installations / allocation schemes, so only the numeric values (not the presence of a stable identity) are schema skew. | `EXPECTED_SCHEMA_SKEW` (numeric value differs; functional ID compatibility implemented) |
 | `history.basic.createTime` / `detail.createTime` | Derby `derby-schema.sql`: `his_config_info.gmt_create TIMESTAMP NOT NULL DEFAULT '2010-05-05 00:00:00.000'`; `EmbeddedHistoryConfigInfoPersistServiceImpl#insertConfigHistoryAtomic` never supplies `gmt_create`, so upstream persists that constant (`1272988800000`) on every history row. | `EXPECTED_SCHEMA_SKEW` |
 | `configs.basic.createTime` / `modifyTime` | `ConfigRowMapperInjector.ConfigInfoBaseRowMapper` does not set `createTime`; `ResponseUtil.transferToConfigBasicInfo` copies `ConfigInfo` defaults (`0`). Both servers emit real timestamps in `detail`. | `EXPECTED_SCHEMA_SKEW` |
 | `history.basic.opType` / `detail.opType` | Derby `his_config_info.op_type CHAR(10)` right-pads values (`"I         "`); batata emits trimmed `"I"`. | `EXPECTED_SCHEMA_SKEW` |
@@ -240,6 +240,11 @@ below was checked against the upstream Nacos 3.3.1 source, not against the UI:
 Server defects that **were** found and fixed by this comparison (all now
 eliminated from the diff, with route-level regression tests guarding them):
 
+- RocksDB/embedded configs emitted numeric `id: "0"` and `config_find_by_ids`
+  returned an empty list, breaking `export2?ids=`, `DELETE .../batch?ids=`
+  and `clone.cfgId`. Fixed by adding the reversible, Raft-deterministic
+  `CF_CONFIG_ID` numeric ID index (atomic with publish/delete, backfilled on
+  startup and snapshot install).
 - `srcUser` was empty on config publish/update/delete/history when auth was
   disabled; upstream `RequestUtil.getSrcUserName` falls back to the `username`
   parameter. Fixed via `batata-config::api::request_identity`.
@@ -292,6 +297,18 @@ built from the fixed source):
   and no `ConfigChangeNotifyRequest` on baseline) and sequential-run wall
   clock (2 dynamic `createTime` values, `HealthCheckRequest` 5 vs 4 over
   20.8s vs 17.1s run duration).
+
+Follow-up convergence run `20261230-state-v13` after adding stable numeric
+config IDs to the RocksDB-backed backends (`CF_CONFIG_ID`): 9/9 PASS on both
+sides, `callbackFired=true content=v2`, `STATE_HEALTH=OK`, restart consistency
+`OK` on both sides, persisted `configs.basic.id` / `detail.id` now non-zero
+(`1`, `2`) and identical before/after restart, `RAW_EQUAL=346`,
+`FIELD_DIFF=98` (all `EXPECTED_SCHEMA_SKEW`), `DEFECT_CANDIDATE=2`
+(baseline-only runtime instances), wire `RAW_EQUAL=39` / `MISMATCH=3`.
+The `id` diffs remain `EXPECTED_SCHEMA_SKEW` only because upstream allocates
+Snowflake-style 19-digit values while batata uses a monotonic sequence; the
+functional numeric identity contract (`export2?ids=`, `DELETE .../batch?ids=`,
+`clone.cfgId`, `config_find_by_ids`) is now implemented on every backend.
 
 ## Gate policy
 

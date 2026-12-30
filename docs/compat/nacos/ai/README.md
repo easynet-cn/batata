@@ -334,8 +334,10 @@ Goal: introduce the upstream layering before adding endpoints.
       - Agent `callInterfaces`: parsed and stored in the version definition
         rather than `AgentCard`; `runtime-endpoints` is aligned.
       - `GET /v3/console/cs/config/export2` is implemented with numeric `ids`
-        filtering on SQL backends; embedded/RocksDB does not persist integer
-        config IDs, so `ids` export returns 404 there.
+        filtering on all backends. RocksDB/embedded persists stable numeric
+        config IDs in `CF_CONFIG_ID` (reversible index written atomically with
+        each config publish, backfilled on startup), so `export2?ids=`,
+        `DELETE .../batch?ids=` and `clone.cfgId` no longer require SQL.
 - [x] **Fixed: Skill, AgentSpec and Pipeline routes never worked at runtime.**
       `AIServices::with_persistence` left `skill_service`, `agentspec_service`
       and `pipeline_service` as `None`, so their `web::Data` was never

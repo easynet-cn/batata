@@ -196,6 +196,14 @@ impl RocksStateMachine {
             );
         }
 
+        // Assign (or reuse) a persistent numeric config ID in the same
+        // atomic batch, matching upstream's stable `config_info.id`.
+        if let Err(e) =
+            super::config_id::ensure_config_id_ops(&self.db, data_id, group, tenant, &mut batch)
+        {
+            return RaftResponse::failure(format!("config id allocation failed: {}", e));
+        }
+
         match self.db.write_opt(batch, &self.write_opts) {
             Ok(_) => {
                 debug!("Config published: {}", key);
@@ -248,6 +256,12 @@ impl RocksStateMachine {
                 Err(e) => return RaftResponse::failure(format!("history encode error: {}", e)),
             };
             batch.put_cf(self.cf_config_history(), history_key.as_bytes(), encoded);
+        }
+
+        if let Err(e) =
+            super::config_id::delete_config_id_ops(&self.db, data_id, group, tenant, &mut batch)
+        {
+            return RaftResponse::failure(format!("config id cleanup failed: {}", e));
         }
 
         match self.db.write_opt(batch, &self.write_opts) {

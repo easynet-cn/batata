@@ -474,6 +474,9 @@ async fn export_header_and_batch_delete_repeated_ids_match_upstream() {
     .await;
     let id1 = detail1["data"]["id"].as_str().unwrap();
     let id2 = detail2["data"]["id"].as_str().unwrap();
+    assert_ne!(id1, "0", "upstream numeric config id must be assigned");
+    assert_ne!(id2, "0", "upstream numeric config id must be assigned");
+    assert_ne!(id1, id2, "each config must receive a distinct numeric id");
 
     let (status, _, headers) = call(
         &app,
@@ -513,9 +516,8 @@ async fn export_header_and_batch_delete_repeated_ids_match_upstream() {
             .is_some()
     );
 
-    // Repeated ids in the right namespace are accepted. The embedded backend
-    // stores id=0 for every config and `config_find_by_ids` returns empty, so
-    // row-level deletion is only asserted on SQL-backed stores.
+    // Repeated ids in the right namespace delete both rows on SQL and
+    // RocksDB-backed stores.
     let (status, body, _) = call(
         &app,
         test::TestRequest::delete()
@@ -526,28 +528,20 @@ async fn export_header_and_batch_delete_repeated_ids_match_upstream() {
     )
     .await;
     assert_eq!(status, 200, "{body:?}");
-    if !ts
-        .store()
-        .config_find_by_ids(&[id1.parse::<i64>().unwrap()])
-        .await
-        .unwrap()
-        .is_empty()
-    {
-        assert!(
-            ts.store()
-                .config_find_one("del-1.yaml", "DEFAULT_GROUP", "public")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            ts.store()
-                .config_find_one("del-2.yaml", "DEFAULT_GROUP", "public")
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
+    assert!(
+        ts.store()
+            .config_find_one("del-1.yaml", "DEFAULT_GROUP", "public")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        ts.store()
+            .config_find_one("del-2.yaml", "DEFAULT_GROUP", "public")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[actix_web::test]
@@ -565,6 +559,7 @@ async fn clone_supports_source_namespace_and_upstream_result_keys() {
     )
     .await;
     let id = detail["data"]["id"].as_str().unwrap().to_string();
+    assert_ne!(id, "0", "upstream numeric config id must be assigned");
 
     let (status, body, _) = call(
         &app,
@@ -575,27 +570,14 @@ async fn clone_supports_source_namespace_and_upstream_result_keys() {
     )
     .await;
     assert_eq!(status, 200, "{body:?}");
-    // The embedded backend has no integer config ids, so `config_find_by_ids`
-    // yields DATA_EMPTY; SQL-backed stores clone the config successfully.
-    if ts
+    assert_eq!(body["data"]["succCount"], 1, "{body:?}");
+    assert!(body["data"].get("successCount").is_none(), "{body:?}");
+    let copied = ts
         .store()
-        .config_find_by_ids(&[id.parse::<i64>().unwrap()])
+        .config_find_one("clone-dst.yaml", "DEFAULT_GROUP", "public")
         .await
-        .unwrap()
-        .is_empty()
-    {
-        assert_eq!(body["code"], 100005, "{body:?}");
-        assert_eq!(body["data"]["succCount"], 0, "{body:?}");
-    } else {
-        assert_eq!(body["data"]["succCount"], 1, "{body:?}");
-        assert!(body["data"].get("successCount").is_none(), "{body:?}");
-        let copied = ts
-            .store()
-            .config_find_one("clone-dst.yaml", "DEFAULT_GROUP", "public")
-            .await
-            .unwrap();
-        assert_eq!(copied.map(|c| c.content), Some("v1".to_string()));
-    }
+        .unwrap();
+    assert_eq!(copied.map(|c| c.content), Some("v1".to_string()));
 
     // Clone from a nonexistent source namespace returns HTTP 200 with
     // NAMESPACE_NOT_EXIST and `succCount: 0` (upstream ConfigCloneService).

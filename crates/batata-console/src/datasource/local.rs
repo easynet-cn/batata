@@ -445,9 +445,9 @@ impl ConsoleDataSource for LocalDataSource {
             .unwrap_or(SameConfigPolicy::Abort);
         let mut result = ImportResult::default();
 
-        // SQL backends resolve configs by integer id. The embedded backend
-        // returns `id: 0` on reads and an empty list from `config_find_by_ids`,
-        // so those configs must be resolved by their natural key instead.
+        // Prefer upstream numeric ID lookup (supported by both SQL and
+        // RocksDB backends). Fall back to the natural key for legacy entries
+        // that have no assigned ID or when the UI sends `cfgId: 0`.
         let ids: Vec<i64> = sources
             .iter()
             .map(|s| s.cfg_id)

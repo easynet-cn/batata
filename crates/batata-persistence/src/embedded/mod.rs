@@ -14,7 +14,7 @@ use rocksdb::DB;
 use batata_consistency::raft::reader::RocksDbReader;
 use batata_consistency::raft::state_machine::{
     CF_CONFIG, CF_CONFIG_GRAY, CF_CONFIG_HISTORY, CF_NAMESPACE, CF_PERMISSIONS, CF_ROLES, CF_USERS,
-    RocksStateMachine,
+    RocksStateMachine, config_id,
 };
 
 use crate::model::{
@@ -70,6 +70,10 @@ pub struct EmbeddedPersistService {
     /// guarded methods contain no `.await`, so a `std::sync` guard is safe and
     /// deadlock-free (no other lock is taken while it is held).
     config_cas_locks: Vec<Mutex<()>>,
+    /// Serializes numeric config ID sequence allocation with the atomic
+    /// config WriteBatch. Acquired *after* `config_cas_shard` so lock order is
+    /// always shard -> id sequence; never awaited while held.
+    config_id_lock: Mutex<()>,
     /// Short-TTL cache of `config_find_all_grays` results, keyed by
     /// `(data_id, group, tenant)`. Lives here rather than in the handler so a
     /// local gray write can invalidate it synchronously.
@@ -109,6 +113,7 @@ impl EmbeddedPersistService {
             db,
             task_lock: Mutex::new(()),
             config_cas_locks: (0..shards).map(|_| Mutex::new(())).collect(),
+            config_id_lock: Mutex::new(()),
             gray_cache: crate::new_gray_cache(),
         }
     }
@@ -205,7 +210,7 @@ impl EmbeddedPersistService {
     /// Convert a JSON value from RocksDB into a [`ConfigStorageData`].
     pub fn json_to_config(v: &serde_json::Value) -> ConfigStorageData {
         ConfigStorageData {
-            id: 0,
+            id: v["id"].as_i64().unwrap_or(0),
             data_id: v["data_id"].as_str().unwrap_or("").to_string(),
             group: v["group"].as_str().unwrap_or("").to_string(),
             tenant: v["tenant"].as_str().unwrap_or("").to_string(),
@@ -503,7 +508,11 @@ impl EmbeddedPersistService {
             }
             let stored: batata_consistency::raft::state_machine::StoredConfig =
                 bincode::deserialize(&value)?;
-            let json = serde_json::to_value(&stored)?;
+            let mut json = serde_json::to_value(&stored)?;
+            let id = config_id::lookup_config_id_by_config_key(db, &key)?.unwrap_or(0);
+            if let Some(obj) = json.as_object_mut() {
+                obj.insert("id".to_string(), serde_json::Value::from(id));
+            }
             results.push(Self::json_to_config(&json));
         }
         Ok(results)
@@ -536,7 +545,16 @@ impl ConfigPersistence for EmbeddedPersistService {
         namespace_id: &str,
     ) -> anyhow::Result<Option<ConfigStorageData>> {
         let stored = self.reader.get_config_typed(data_id, group, namespace_id)?;
-        Ok(stored.map(ConfigStorageData::from))
+        match stored {
+            Some(stored) => {
+                let id = self
+                    .reader
+                    .get_config_id(data_id, group, namespace_id)?
+                    .unwrap_or(0);
+                Ok(Some(ConfigStorageData::from_stored_with_id(stored, id)))
+            }
+            None => Ok(None),
+        }
     }
 
     async fn config_search_page(
@@ -732,6 +750,13 @@ impl ConfigPersistence for EmbeddedPersistService {
         let mut batch = rocksdb::WriteBatch::default();
         batch.put_cf(&cf_config, key.as_bytes(), &config_bytes);
         batch.put_cf(&cf_history, history_key.as_bytes(), &history_bytes);
+        // Hold the ID sequence lock until the atomic batch commits so no two
+        // concurrent publishes can claim the same numeric config ID.
+        let _id_guard = self
+            .config_id_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        config_id::ensure_config_id_ops(&self.db, data_id, group_id, tenant_id, &mut batch)?;
         self.db.write(batch)?;
 
         Ok(true)
@@ -753,6 +778,16 @@ impl ConfigPersistence for EmbeddedPersistService {
         }
 
         let key = RocksStateMachine::config_key(data_id, group, namespace_id);
+        // Serialize with publishes on the same config key and with all ID
+        // sequence allocations, matching the shard -> id_lock order.
+        let _cas_guard = self
+            .config_cas_shard(data_id, group, namespace_id)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _id_guard = self
+            .config_id_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
 
         // Get existing config for history
         let existing = self.reader.get_config(data_id, group, namespace_id)?;
@@ -809,6 +844,7 @@ impl ConfigPersistence for EmbeddedPersistService {
         let mut batch = rocksdb::WriteBatch::default();
         batch.delete_cf(&cf_config, key.as_bytes());
         batch.put_cf(&cf_history, history_key.as_bytes(), &history_bytes);
+        config_id::delete_config_id_ops(&self.db, data_id, group, namespace_id, &mut batch)?;
         self.db.write(batch)?;
 
         Ok(true)
@@ -1106,15 +1142,29 @@ impl ConfigPersistence for EmbeddedPersistService {
 
     async fn config_batch_delete(
         &self,
-        _ids: &[i64],
-        _client_ip: &str,
-        _src_user: &str,
+        ids: &[i64],
+        client_ip: &str,
+        src_user: &str,
     ) -> anyhow::Result<usize> {
-        // RocksDB configs are keyed by tenant@@group@@data_id, not by integer IDs.
-        // Batch delete by SQL integer ID is not applicable in embedded mode.
-        Err(anyhow::anyhow!(
-            "Batch delete by integer ID is not supported in standalone embedded mode"
-        ))
+        let mut deleted = 0usize;
+        for id in ids {
+            for config in self.config_find_by_ids(&[*id]).await? {
+                if self
+                    .config_delete(
+                        &config.data_id,
+                        &config.group,
+                        &config.tenant,
+                        "",
+                        client_ip,
+                        src_user,
+                    )
+                    .await?
+                {
+                    deleted += 1;
+                }
+            }
+        }
+        Ok(deleted)
     }
 
     async fn config_history_find_by_id(
@@ -1250,9 +1300,16 @@ impl ConfigPersistence for EmbeddedPersistService {
         Ok(results)
     }
 
-    async fn config_find_by_ids(&self, _ids: &[i64]) -> anyhow::Result<Vec<ConfigStorageData>> {
-        // Embedded backend doesn't support integer IDs
-        Ok(Vec::new())
+    async fn config_find_by_ids(&self, ids: &[i64]) -> anyhow::Result<Vec<ConfigStorageData>> {
+        let mut results = Vec::new();
+        for id in ids {
+            if let Some((data_id, group, tenant)) = self.reader.get_config_key_by_id(*id)?
+                && let Some(stored) = self.reader.get_config_typed(&data_id, &group, &tenant)?
+            {
+                results.push(ConfigStorageData::from_stored_with_id(stored, *id));
+            }
+        }
+        Ok(results)
     }
 
     async fn config_update_metadata(
@@ -2508,7 +2565,8 @@ mod tests {
             serde_json::to_value(&typed).unwrap(),
             serde_json::to_value(&legacy).unwrap()
         );
-        assert_eq!(typed.id, 0);
+        assert!(typed.id > 0);
+        assert_eq!(typed.id, legacy.id);
         assert_eq!(typed.md5, crate::content_md5("hello"));
 
         let missing = svc.config_find_one("missing", "G", "T").await.unwrap();

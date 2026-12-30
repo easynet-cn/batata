@@ -495,15 +495,18 @@ pub struct ConfigStorageData {
     pub modified_time: i64,
 }
 
-impl From<batata_consistency::raft::state_machine::StoredConfig> for ConfigStorageData {
-    /// Convert the typed RocksDB record straight into the wire model.
+impl ConfigStorageData {
+    /// Convert a typed RocksDB record with its persistent numeric config ID.
     ///
-    /// Byte-for-byte equivalent to the legacy `serde_json::Value` path
-    /// (`EmbeddedPersistService::json_to_config`): `id` is always zero and
-    /// optional strings collapse to `""` whether stored as `None` or `Some("")`.
-    fn from(stored: batata_consistency::raft::state_machine::StoredConfig) -> Self {
+    /// The ID comes from the reversible `CF_CONFIG_ID` index, not from the
+    /// bincode `StoredConfig` value; optional strings collapse to `""` whether
+    /// stored as `None` or `Some("")`.
+    pub fn from_stored_with_id(
+        stored: batata_consistency::raft::state_machine::StoredConfig,
+        id: i64,
+    ) -> Self {
         Self {
-            id: 0,
+            id,
             data_id: stored.data_id,
             group: stored.group,
             tenant: stored.tenant,
@@ -522,6 +525,38 @@ impl From<batata_consistency::raft::state_machine::StoredConfig> for ConfigStora
             created_time: stored.created_time,
             modified_time: stored.modified_time,
         }
+    }
+}
+
+impl From<batata_consistency::raft::state_machine::StoredConfig> for ConfigStorageData {
+    /// Convert a typed RocksDB record without an ID lookup (`id = 0`).
+    ///
+    /// Only intended for tests and legacy callers; production read paths use
+    /// [`Self::from_stored_with_id`] so upstream numeric IDs are preserved.
+    fn from(stored: batata_consistency::raft::state_machine::StoredConfig) -> Self {
+        Self::from_stored_with_id(stored, 0)
+    }
+}
+
+#[cfg(test)]
+mod stored_config_conversion_tests {
+    use super::*;
+
+    #[test]
+    fn from_stored_with_id_preserves_numeric_identity() {
+        let stored = batata_consistency::raft::state_machine::StoredConfig {
+            data_id: "app.yml".to_string(),
+            group: "DEFAULT_GROUP".to_string(),
+            tenant: "public".to_string(),
+            content: "v1".to_string(),
+            md5: "abc".to_string(),
+            ..Default::default()
+        };
+        let data = ConfigStorageData::from_stored_with_id(stored, 12345);
+        assert_eq!(data.id, 12345);
+        assert_eq!(data.data_id, "app.yml");
+        assert_eq!(data.md5, "abc");
+        assert!(data.app_name.is_empty());
     }
 }
 

@@ -66,9 +66,10 @@ fn decode_history(bytes: &[u8]) -> anyhow::Result<StoredConfigHistory> {
 }
 
 use super::state_machine::{
-    CF_CONFIG, CF_CONFIG_GRAY, CF_CONFIG_HISTORY, CF_INSTANCES, CF_NAMESPACE, CF_PERMISSIONS,
-    CF_ROLES, CF_USERS, RocksStateMachine, StoredConfig, StoredConfigGray, StoredConfigHistory,
-    StoredInstance, StoredNamespace, StoredPermission, StoredRole, StoredUser,
+    CF_CONFIG, CF_CONFIG_GRAY, CF_CONFIG_HISTORY, CF_CONFIG_ID, CF_INSTANCES, CF_NAMESPACE,
+    CF_PERMISSIONS, CF_ROLES, CF_USERS, RocksStateMachine, StoredConfig, StoredConfigGray,
+    StoredConfigHistory, StoredInstance, StoredNamespace, StoredPermission, StoredRole, StoredUser,
+    config_id,
 };
 
 /// Read-only interface for querying data stored in RocksDB
@@ -100,6 +101,53 @@ impl RocksDbReader {
     }
 
     // ==================== Config Operations ====================
+
+    /// Convert a decoded config into the JSON wire representation, attaching
+    /// the persistent numeric `id` from `CF_CONFIG_ID`.
+    ///
+    /// `StoredConfig` itself stays bincode-compatible with databases written
+    /// before numeric IDs existed; the ID lives in the reversible index.
+    fn config_value_with_id(
+        &self,
+        config_key: &[u8],
+        stored: &StoredConfig,
+    ) -> anyhow::Result<serde_json::Value> {
+        let mut value = serde_json::to_value(stored)?;
+        let id = match self.db.cf_handle(CF_CONFIG_ID) {
+            Some(cf) => {
+                let fwd = config_id::forward_key_from_config_key(config_key);
+                self.db
+                    .get_cf(cf, &fwd)
+                    .map_err(|e| anyhow::anyhow!("RocksDB config id read error: {}", e))?
+                    .as_deref()
+                    .and_then(|bytes| config_id::decode_id(bytes).ok())
+                    .unwrap_or(0)
+            }
+            None => 0,
+        };
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("id".to_string(), serde_json::Value::from(id));
+        }
+        Ok(value)
+    }
+
+    /// Resolve the persistent numeric ID of a live config, if issued.
+    pub fn get_config_id(
+        &self,
+        data_id: &str,
+        group: &str,
+        tenant: &str,
+    ) -> anyhow::Result<Option<i64>> {
+        config_id::lookup_config_id(&self.db, data_id, group, tenant)
+    }
+
+    /// Resolve `(data_id, group, tenant)` for a live numeric config ID.
+    pub fn get_config_key_by_id(
+        &self,
+        id: i64,
+    ) -> anyhow::Result<Option<(String, String, String)>> {
+        config_id::lookup_config_key(&self.db, id)
+    }
 
     /// Get a single config as its typed record.
     ///
@@ -140,10 +188,10 @@ impl RocksDbReader {
         group: &str,
         tenant: &str,
     ) -> anyhow::Result<Option<serde_json::Value>> {
+        let key = RocksStateMachine::config_key(data_id, group, tenant);
         self.get_config_typed(data_id, group, tenant)?
-            .map(serde_json::to_value)
+            .map(|stored| self.config_value_with_id(key.as_bytes(), &stored))
             .transpose()
-            .map_err(Into::into)
     }
 
     /// List all configs, optionally filtered by tenant prefix
@@ -186,10 +234,10 @@ impl RocksDbReader {
         if tenant.is_empty() {
             let iter = self.db.iterator_cf(cf, rocksdb::IteratorMode::Start);
             for item in iter {
-                let (_, v) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
+                let (k, v) = item.map_err(|e| anyhow::anyhow!("RocksDB iterator error: {}", e))?;
                 let stored: StoredConfig = bincode::deserialize(&v)
                     .map_err(|e| anyhow::anyhow!("StoredConfig decode error: {}", e))?;
-                values.push(serde_json::to_value(&stored)?);
+                values.push(self.config_value_with_id(&k, &stored)?);
                 if limit.is_some_and(|n| values.len() >= n) {
                     break;
                 }
@@ -204,7 +252,7 @@ impl RocksDbReader {
                 }
                 let stored: StoredConfig = bincode::deserialize(&v)
                     .map_err(|e| anyhow::anyhow!("StoredConfig decode error: {}", e))?;
-                values.push(serde_json::to_value(&stored)?);
+                values.push(self.config_value_with_id(&k, &stored)?);
                 if limit.is_some_and(|n| values.len() >= n) {
                     break;
                 }
@@ -367,7 +415,7 @@ impl RocksDbReader {
 
             // Passed all filters — count toward total and collect if in page window
             if total >= offset && page_items.len() < page_size as usize {
-                page_items.push(serde_json::to_value(&stored)?);
+                page_items.push(self.config_value_with_id(&key, &stored)?);
             }
             total += 1;
         }
@@ -1252,7 +1300,9 @@ mod tests {
             .get_config("typed-data", "DEFAULT_GROUP", "public")
             .unwrap()
             .expect("json config present");
-        assert_eq!(json, serde_json::to_value(&typed).unwrap());
+        let mut expected_json = serde_json::to_value(&typed).unwrap();
+        expected_json["id"] = serde_json::Value::from(0);
+        assert_eq!(json, expected_json);
         assert_eq!(json["content"].as_str(), Some("key=value"));
         assert_eq!(json["r#use"].as_str(), None);
         assert_eq!(json["use"].as_str(), Some("api"));
@@ -1269,6 +1319,49 @@ mod tests {
                 .get_config("missing", "DEFAULT_GROUP", "public")
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn backfilled_config_id_is_exposed_on_json_and_reverse_lookup() {
+        let (db, _tmp_dir) = create_test_db().await;
+        let stored = StoredConfig {
+            data_id: "legacy.yml".to_string(),
+            group: "DEFAULT_GROUP".to_string(),
+            tenant: "public".to_string(),
+            content: "v1".to_string(),
+            md5: "abc".to_string(),
+            ..Default::default()
+        };
+        let key = RocksStateMachine::config_key("legacy.yml", "DEFAULT_GROUP", "public");
+        db.put_cf(
+            db.cf_handle(CF_CONFIG).unwrap(),
+            key.as_bytes(),
+            bincode::serialize(&stored).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config_id::backfill_config_ids(&db).unwrap(), 1);
+
+        let reader = RocksDbReader::new(db);
+        let id = reader
+            .get_config_id("legacy.yml", "DEFAULT_GROUP", "public")
+            .unwrap()
+            .expect("backfilled id");
+        assert!(id > 0);
+        assert_eq!(
+            reader
+                .get_config("legacy.yml", "DEFAULT_GROUP", "public")
+                .unwrap()
+                .unwrap()["id"],
+            id
+        );
+        assert_eq!(
+            reader.get_config_key_by_id(id).unwrap(),
+            Some((
+                "legacy.yml".to_string(),
+                "DEFAULT_GROUP".to_string(),
+                "public".to_string()
+            ))
         );
     }
 

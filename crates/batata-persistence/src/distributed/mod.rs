@@ -195,15 +195,32 @@ impl ConfigPersistence for DistributedPersistService {
                 return Ok(cached);
             }
             // Cache miss — typed read from RocksDB (local read; raft-replicated,
-            // rarely changes). The wire model conversion is shared with the
-            // embedded backend via `From<StoredConfig>`.
+            // rarely changes). Include the persistent numeric config ID.
             let stored = self.reader.get_config_typed(data_id, group, namespace_id)?;
-            let result = stored.map(ConfigStorageData::from);
+            let result = match stored {
+                Some(stored) => {
+                    let id = self
+                        .reader
+                        .get_config_id(data_id, group, namespace_id)?
+                        .unwrap_or(0);
+                    Some(ConfigStorageData::from_stored_with_id(stored, id))
+                }
+                None => None,
+            };
             cache.insert(cache_key, result.clone());
             return Ok(result);
         }
         let stored = self.reader.get_config_typed(data_id, group, namespace_id)?;
-        Ok(stored.map(ConfigStorageData::from))
+        match stored {
+            Some(stored) => {
+                let id = self
+                    .reader
+                    .get_config_id(data_id, group, namespace_id)?
+                    .unwrap_or(0);
+                Ok(Some(ConfigStorageData::from_stored_with_id(stored, id)))
+            }
+            None => Ok(None),
+        }
     }
 
     async fn config_search_page(
@@ -471,15 +488,29 @@ impl ConfigPersistence for DistributedPersistService {
 
     async fn config_batch_delete(
         &self,
-        _ids: &[i64],
-        _client_ip: &str,
-        _src_user: &str,
+        ids: &[i64],
+        client_ip: &str,
+        src_user: &str,
     ) -> anyhow::Result<usize> {
-        // RocksDB configs are keyed by tenant@@group@@data_id, not by integer IDs.
-        // Batch delete by SQL integer ID is not applicable in embedded/distributed mode.
-        Err(anyhow::anyhow!(
-            "Batch delete by integer ID is not supported in distributed embedded mode"
-        ))
+        let mut deleted = 0usize;
+        for id in ids {
+            for config in self.config_find_by_ids(&[*id]).await? {
+                if self
+                    .config_delete(
+                        &config.data_id,
+                        &config.group,
+                        &config.tenant,
+                        "",
+                        client_ip,
+                        src_user,
+                    )
+                    .await?
+                {
+                    deleted += 1;
+                }
+            }
+        }
+        Ok(deleted)
     }
 
     async fn config_history_find_by_id(
@@ -634,9 +665,16 @@ impl ConfigPersistence for DistributedPersistService {
         Ok(filtered)
     }
 
-    async fn config_find_by_ids(&self, _ids: &[i64]) -> anyhow::Result<Vec<ConfigStorageData>> {
-        // Embedded backend doesn't support integer IDs
-        Ok(Vec::new())
+    async fn config_find_by_ids(&self, ids: &[i64]) -> anyhow::Result<Vec<ConfigStorageData>> {
+        let mut results = Vec::new();
+        for id in ids {
+            if let Some((data_id, group, tenant)) = self.reader.get_config_key_by_id(*id)?
+                && let Some(stored) = self.reader.get_config_typed(&data_id, &group, &tenant)?
+            {
+                results.push(ConfigStorageData::from_stored_with_id(stored, *id));
+            }
+        }
+        Ok(results)
     }
 
     async fn config_update_metadata(
