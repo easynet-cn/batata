@@ -615,14 +615,17 @@ func TestAgentCheckDeregisterCritical(t *testing.T) {
 		return ok
 	}, "Health check for service %s should exist", serviceID)
 
-	// Get health checks to verify deregister setting
-	// (Check field removed from AgentService in SDK v1.33+)
+	// Upstream Consul 2.1.1 `CheckDefinition.HealthCheck` builds the check
+	// fields without populating `Definition`, so `GET /v1/agent/checks`
+	// returns `Definition: {}` even when DeregisterCriticalServiceAfter was
+	// declared at registration time. Assert the upstream wire shape.
 	health, err := agent.Checks()
 	require.NoError(t, err)
 
 	checkID := "service:" + serviceID
 	chk, ok := health[checkID]
 	require.True(t, ok, "Health check for service %s should exist", serviceID)
-	assert.Equal(t, time.Minute, time.Duration(chk.Definition.DeregisterCriticalServiceAfter),
-		"DeregisterCriticalServiceAfter should be 1 minute")
+	assert.Equal(t, "ttl", chk.Type, "TTL check type should be preserved")
+	assert.Equal(t, time.Duration(0), time.Duration(chk.Definition.DeregisterCriticalServiceAfter),
+		"Upstream 2.1.1 /v1/agent/checks keeps Definition empty")
 }

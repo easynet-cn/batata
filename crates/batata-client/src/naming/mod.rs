@@ -697,11 +697,44 @@ impl BatataNamingService {
         info!("Naming service shutdown complete");
     }
 
+    /// Resolve `(group_name, service_name)` from a server push.
+    ///
+    /// Upstream `NotifySubscriberRequest.buildNotifySubscriberRequest` populates
+    /// only `serviceInfo`, so `group_name` / `service_name` on the request are
+    /// empty on the wire. Derive the subscription key from `serviceInfo` exactly
+    /// like the upstream Java SDK (`NamingUtils.getGroupedName`), while keeping
+    /// the local-echo fields for directly constructed requests in unit tests.
+    fn resolve_push_service_identity(req: &NotifySubscriberRequest) -> (String, String) {
+        if !req.group_name.is_empty() && !req.service_name.is_empty() {
+            return (req.group_name.clone(), req.service_name.clone());
+        }
+
+        let raw_name = req.service_info.name.as_str();
+        let (embedded_group, bare_service) = match raw_name.split_once("@@") {
+            Some((group, service)) => (group, service),
+            None => ("", raw_name),
+        };
+        let group_name = if !req.service_info.group_name.is_empty() {
+            req.service_info.group_name.clone()
+        } else if !embedded_group.is_empty() {
+            embedded_group.to_string()
+        } else {
+            DEFAULT_GROUP_NAME.to_string()
+        };
+        let service_name = if bare_service.is_empty() {
+            req.service_name.clone()
+        } else {
+            bare_service.to_string()
+        };
+        (group_name, service_name)
+    }
+
     /// Handle a `NotifySubscriberRequest` from the server.
     ///
     /// Updates the local cache, computes instance diff, and notifies all listeners.
     pub fn handle_notify_subscriber(&self, req: &NotifySubscriberRequest) {
-        let key = build_service_key(&req.group_name, &req.service_name);
+        let (group_name, service_name) = Self::resolve_push_service_identity(req);
+        let key = build_service_key(&group_name, &service_name);
 
         // Empty service protection: reject updates that would set instances to empty
         if self.empty_protection
@@ -710,8 +743,8 @@ impl BatataNamingService {
         {
             tracing::warn!(
                 "Rejected empty instance list for service {}@@{}, using cached instances",
-                req.group_name,
-                req.service_name
+                group_name,
+                service_name
             );
             return;
         }
@@ -728,8 +761,8 @@ impl BatataNamingService {
 
         info!(
             "Service change notification: group={}, service={}, hosts={}, diff={}",
-            req.group_name,
-            req.service_name,
+            group_name,
+            service_name,
             req.service_info.hosts.len(),
             diff.as_ref().map_or(0, |d| d.change_count())
         );
@@ -751,8 +784,8 @@ impl BatataNamingService {
 
         if !listeners.is_empty() {
             let event = NamingEvent {
-                service_name: req.service_name.clone(),
-                group_name: req.group_name.clone(),
+                service_name,
+                group_name,
                 clusters: req.service_info.clusters.clone(),
                 instances: req.service_info.hosts.clone(),
                 diff,
@@ -1129,6 +1162,58 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].0, vec!["10.0.0.1", "10.0.0.3"]);
         assert_eq!(seen[0].1, vec!["10.0.0.3"]);
+    }
+
+    /// Upstream `NotifySubscriberRequest` carries only `serviceInfo` on the wire;
+    /// the subscription key must still resolve to the subscribed `group@@service`.
+    #[test]
+    fn test_handle_notify_subscriber_derives_identity_from_service_info() {
+        use std::sync::Mutex;
+
+        let config = crate::grpc::GrpcClientConfig::default();
+        let client = Arc::new(crate::grpc::GrpcClient::new(config).unwrap());
+        let naming_service = BatataNamingService::new(client);
+
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let received_clone = Arc::clone(&received);
+        let listener = listener::FnEventListener::new(move |event: listener::NamingEvent| {
+            received_clone
+                .lock()
+                .unwrap()
+                .push(format!("{}@@{}", event.group_name, event.service_name));
+        });
+        let key = build_service_key("DEFAULT_GROUP", "test-service");
+        naming_service
+            .subscriptions
+            .entry(key.clone())
+            .or_default()
+            .push(Arc::new(listener));
+
+        // No `namespace`, `serviceName` or `groupName` echo fields, matching upstream.
+        let req: NotifySubscriberRequest = serde_json::from_str(
+            r#"{"serviceInfo":{"name":"test-service","groupName":"DEFAULT_GROUP","hosts":[]}}"#,
+        )
+        .expect("upstream push payload deserializes");
+        assert_eq!(
+            BatataNamingService::resolve_push_service_identity(&req),
+            ("DEFAULT_GROUP".to_string(), "test-service".to_string())
+        );
+        naming_service.handle_notify_subscriber(&req);
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec!["DEFAULT_GROUP@@test-service"]
+        );
+        assert!(naming_service.service_info_holder.get(&key).is_some());
+
+        // Also accept Nacos-style grouped `name`: "group@@service".
+        let grouped: NotifySubscriberRequest = serde_json::from_str(
+            r#"{"serviceInfo":{"name":"CUSTOM@@grouped-svc","groupName":"","hosts":[]}}"#,
+        )
+        .expect("grouped push payload deserializes");
+        assert_eq!(
+            BatataNamingService::resolve_push_service_identity(&grouped),
+            ("CUSTOM".to_string(), "grouped-svc".to_string())
+        );
     }
 
     #[test]

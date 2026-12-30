@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use dashmap::DashMap;
 use tonic::{Request, Status};
@@ -83,6 +84,13 @@ pub struct ConnectionManager {
     max_connections: usize,
     /// Atomic counter for connection count, avoids O(shard_count) DashMap::len()
     connection_count: Arc<AtomicUsize>,
+    /// Recent `NotifySubscriberRequest` pushes keyed by `group@@service`,
+    /// recording push time and target connection IDs. Upstream Nacos merges
+    /// `ServiceChangedEvent` and `ServiceSubscribedEvent` into a single
+    /// `PushDelayTask` per service (`PushDelayTask.merge`); tracking recent
+    /// pushes lets the delayed subscribe snapshot collapse into an already
+    /// delivered change push instead of emitting a duplicate.
+    service_snapshot_pushes: Arc<DashMap<String, (Instant, Vec<String>)>>,
 }
 
 impl Default for ConnectionManager {
@@ -103,6 +111,7 @@ impl ConnectionManager {
             max_push_timeouts: DEFAULT_MAX_PUSH_TIMEOUTS,
             max_connections: 0,
             connection_count: Arc::new(AtomicUsize::new(0)),
+            service_snapshot_pushes: Arc::new(DashMap::new()),
         }
     }
 
@@ -118,6 +127,7 @@ impl ConnectionManager {
             max_push_timeouts: DEFAULT_MAX_PUSH_TIMEOUTS,
             max_connections: 0,
             connection_count: Arc::new(AtomicUsize::new(count)),
+            service_snapshot_pushes: Arc::new(DashMap::new()),
         }
     }
 
@@ -253,15 +263,76 @@ impl ConnectionManager {
         self.connection_count.load(Ordering::Relaxed)
     }
 
-    /// Push a message to a specific connection
+    /// Record a delivered `NotifySubscriberRequest` snapshot for upstream-aligned
+    /// subscribe/change push coalescing.
+    fn record_service_snapshot_push(
+        &self,
+        connection_id: &str,
+        payload: &batata_api::grpc::Payload,
+    ) {
+        if payload.metadata.as_ref().map(|m| m.r#type.as_str()) != Some("NotifySubscriberRequest") {
+            return;
+        }
+        let Some(body) = payload.body.as_ref() else {
+            return;
+        };
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body.value) else {
+            return;
+        };
+        let Some(info) = json.get("serviceInfo") else {
+            return;
+        };
+        let group = info.get("groupName").and_then(|v| v.as_str()).unwrap_or("");
+        let name = info.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        if name.is_empty() {
+            return;
+        }
+        let grouped_name = if name.contains("@@") {
+            name.to_string()
+        } else {
+            format!("{}@@{}", group, name)
+        };
+        let now = Instant::now();
+        let mut entry = self
+            .service_snapshot_pushes
+            .entry(grouped_name)
+            .or_insert_with(|| (now, Vec::new()));
+        // Bounded retention: only the most recent push window matters.
+        if now.duration_since(entry.0).as_secs() > 5 {
+            entry.0 = now;
+            entry.1.clear();
+        }
+        if !entry.1.iter().any(|id| id == connection_id) {
+            entry.1.push(connection_id.to_string());
+        }
+    }
+
+    /// True when a `NotifySubscriberRequest` snapshot was pushed to
+    /// `connection_id` for `group@@service` at or after `since`.
+    ///
+    /// Mirrors upstream `PushDelayTask.merge`: a pending delayed subscribe
+    /// push collapses into a service-change push delivered in the same window.
+    pub fn had_recent_service_snapshot_push(
+        &self,
+        grouped_service_name: &str,
+        connection_id: &str,
+        since: Instant,
+    ) -> bool {
+        self.service_snapshot_pushes
+            .get(grouped_service_name)
+            .is_some_and(|entry| entry.0 >= since && entry.1.iter().any(|id| id == connection_id))
+    }
+
+    /// Push a message to a specific connection.
     ///
     /// Returns true if the message was sent successfully, false if the connection doesn't exist
-    /// or the send failed
+    /// or the send failed.
     pub async fn push_message(
         &self,
         connection_id: &str,
         payload: batata_api::grpc::Payload,
     ) -> bool {
+        self.record_service_snapshot_push(connection_id, &payload);
         if let Some(client) = self.clients.get(connection_id) {
             match tokio::time::timeout(self.push_timeout, client.tx.send(Ok(payload))).await {
                 Ok(Ok(_)) => {
@@ -705,6 +776,45 @@ mod tests {
         let mgr = ConnectionManager::new();
         assert_eq!(mgr.connection_count(), 0);
         assert!(mgr.get_all_connection_ids().is_empty());
+    }
+
+    #[test]
+    fn test_recent_service_snapshot_push_coalescing() {
+        let mgr = ConnectionManager::new();
+        let payload = batata_api::grpc::Payload {
+            metadata: Some(batata_api::grpc::Metadata {
+                r#type: "NotifySubscriberRequest".to_string(),
+                ..Default::default()
+            }),
+            body: Some(prost_types::Any {
+                type_url: String::new(),
+                value:
+                    br#"{"serviceInfo":{"name":"my-svc","groupName":"DEFAULT_GROUP","hosts":[]}}"#
+                        .to_vec(),
+            }),
+        };
+        let since = Instant::now();
+        assert!(!mgr.had_recent_service_snapshot_push(
+            "DEFAULT_GROUP@@my-svc",
+            "127.0.0.1_1234",
+            since
+        ));
+        mgr.record_service_snapshot_push("127.0.0.1_1234", &payload);
+        assert!(mgr.had_recent_service_snapshot_push(
+            "DEFAULT_GROUP@@my-svc",
+            "127.0.0.1_1234",
+            since
+        ));
+        assert!(!mgr.had_recent_service_snapshot_push(
+            "DEFAULT_GROUP@@my-svc",
+            "127.0.0.1_9999",
+            since
+        ));
+        assert!(!mgr.had_recent_service_snapshot_push(
+            "DEFAULT_GROUP@@other-svc",
+            "127.0.0.1_1234",
+            since
+        ));
     }
 
     #[test]

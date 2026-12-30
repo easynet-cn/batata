@@ -876,13 +876,15 @@ impl PayloadHandler for SubscribeServiceRequestHandler {
         );
 
         if subscribe {
+            let subscribed_at = std::time::Instant::now();
             self.naming_service
                 .subscribe(connection_id, namespace, group_name, service_name);
             // Upstream NamingSubscriberServiceV2Impl.onEvent(ServiceSubscribedEvent)
-            // schedules PushDelayTask(service, pushTaskDelay, clientId): a newly
-            // subscribed client receives one delayed snapshot push in addition
-            // to the SubscribeServiceResponse. Skipping this push makes the
-            // server's push count diverge from upstream Nacos 3.3.1.
+            // schedules PushDelayTask(service, pushTaskDelay, clientId). Because
+            // PushDelayTaskExecuteEngine merges that task with any
+            // ServiceChangedEvent task for the same service, a service-change
+            // snapshot pushed during the delay window absorbs the delayed
+            // subscribe push (no duplicate notification).
             let cm = self.connection_manager.clone();
             let naming = self.naming_service.clone();
             let conn_id = connection_id.clone();
@@ -890,6 +892,7 @@ impl PayloadHandler for SubscribeServiceRequestHandler {
             let ns = namespace.to_string();
             let group = group_name.to_string();
             let svc = service_name.to_string();
+            let grouped_svc = format!("{}@@{}", group_name, service_name);
             let delay = self.push_delay;
             tokio::spawn(async move {
                 push_delayed_subscribe_snapshot(
@@ -903,6 +906,7 @@ impl PayloadHandler for SubscribeServiceRequestHandler {
                             .iter()
                             .any(|id| id == &conn_id)
                     },
+                    || cm.had_recent_service_snapshot_push(&grouped_svc, &conn_id, subscribed_at),
                     || naming.get_service(&ns, &group, &svc, "", false),
                     |payload| {
                         let cm = cm.clone();
@@ -1636,21 +1640,28 @@ fn divide_into_batches(items: &[String], batch_size: usize) -> Vec<Vec<String>> 
 /// one current service snapshot to the subscribing client only if it is still
 /// subscribed. Kept behind closures so the scheduling contract is testable
 /// without constructing a full `NamingService`.
-pub(crate) async fn push_delayed_subscribe_snapshot<F, G, Fut>(
+pub(crate) async fn push_delayed_subscribe_snapshot<F, H, G, Fut>(
     delay: Duration,
     namespace: &str,
     group_name: &str,
     service_name: &str,
     still_subscribed: F,
+    change_push_absorbed: H,
     current_service: G,
     push: impl FnOnce(Payload) -> Fut,
 ) where
     F: FnOnce() -> bool,
+    H: FnOnce() -> bool,
     G: FnOnce() -> Service,
     Fut: Future<Output = bool>,
 {
     tokio::time::sleep(delay).await;
     if !still_subscribed() {
+        return;
+    }
+    // Upstream PushDelayTask.merge collapses subscribe/change tasks for the
+    // same service into one notification.
+    if change_push_absorbed() {
         return;
     }
     let info = current_service();
@@ -1674,6 +1685,7 @@ mod subscribe_push_tests {
             "DEFAULT_GROUP",
             "svc",
             || true,
+            || false,
             Service::default,
             |payload| {
                 let c = c.clone();
@@ -1699,6 +1711,30 @@ mod subscribe_push_tests {
     }
 
     #[tokio::test]
+    async fn absorbed_change_push_suppresses_delayed_subscribe_push() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        push_delayed_subscribe_snapshot(
+            Duration::from_millis(5),
+            "public",
+            "DEFAULT_GROUP",
+            "svc",
+            || true,
+            || true,
+            Service::default,
+            |_payload| {
+                let c = c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    true
+                }
+            },
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn cancelled_subscription_does_not_receive_delayed_push() {
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
@@ -1707,6 +1743,7 @@ mod subscribe_push_tests {
             "public",
             "DEFAULT_GROUP",
             "svc",
+            || false,
             || false,
             Service::default,
             |_payload| {

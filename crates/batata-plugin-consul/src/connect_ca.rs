@@ -243,6 +243,18 @@ pub struct Intention {
     pub create_index: u64,
     /// The `modify_index` field.
     pub modify_index: u64,
+    /// Upstream `structs.Intention.SourceType` (always "consul" in OSS).
+    #[serde(default = "default_intention_source_type")]
+    pub source_type: String,
+    /// Internal marker: this row was projected from a `service-intentions`
+    /// config entry rather than created by the legacy intention API. Upstream
+    /// omits `ID`, `Description`, `Meta`, `CreatedAt` and `UpdatedAt` on those.
+    #[serde(skip, default)]
+    pub from_config_entry: bool,
+}
+
+fn default_intention_source_type() -> String {
+    "consul".to_string()
 }
 
 /// Upstream `GET /v1/connect/intentions` legacy projection produced from
@@ -285,7 +297,29 @@ impl From<Intention> for IntentionListStub {
             precedence: intention.precedence,
             source_ns: intention.source_ns,
             source_name: intention.source_name,
-            source_type: "consul".to_string(),
+            source_type: intention.source_type,
+        }
+    }
+}
+
+/// Upstream `GET /v1/connect/intentions` returns full legacy `Intention` objects
+/// for legacy API writes, and 9-field stubs for rows projected from
+/// `service-intentions` config entries (`agent/consul/state/intention.go`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum IntentionListProjection {
+    /// Legacy intention API row, including `ID`, `Description`, `Meta` and timestamps.
+    Legacy(Intention),
+    /// Stub row projected from a `service-intentions` config entry.
+    ConfigStub(IntentionListStub),
+}
+
+impl From<Intention> for IntentionListProjection {
+    fn from(intention: Intention) -> Self {
+        if intention.from_config_entry {
+            Self::ConfigStub(IntentionListStub::from(intention))
+        } else {
+            Self::Legacy(intention)
         }
     }
 }
@@ -1209,8 +1243,16 @@ impl ConsulConnectCAService {
     // Intention operations
     // ========================================================================
 
-    /// The `create_intention` method.
+    /// The `create_intention` method (legacy intention API).
     pub async fn create_intention(&self, req: IntentionRequest) -> Intention {
+        self.create_intention_inner(req, false).await
+    }
+
+    async fn create_intention_inner(
+        &self,
+        req: IntentionRequest,
+        from_config_entry: bool,
+    ) -> Intention {
         let id = uuid::Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
         let index = self.index.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1245,6 +1287,8 @@ impl ConsulConnectCAService {
             updated_at: now,
             create_index: index,
             modify_index: index,
+            source_type: default_intention_source_type(),
+            from_config_entry,
         };
 
         self.intentions.insert(id.clone(), intention.clone());
@@ -1268,7 +1312,9 @@ impl ConsulConnectCAService {
         } else {
             self.persist_intention_to_rocks(&id, &intention);
         }
-        self.sync_config_entry(&intention).await;
+        if !from_config_entry {
+            self.sync_config_entry(&intention).await;
+        }
         intention
     }
 
@@ -1351,7 +1397,12 @@ impl ConsulConnectCAService {
     /// `refresh_from_rocks()` -> `intentions.clear()`, which needs every shard
     /// write lock. `peering.rs` already drops its guard explicitly for the
     /// same reason; see `docs/raft-timing.md` §6.2 for the measured outage.
-    fn build_updated_intention(&self, id: &str, req: IntentionRequest) -> Option<Intention> {
+    fn build_updated_intention(
+        &self,
+        id: &str,
+        req: IntentionRequest,
+        from_config_entry: bool,
+    ) -> Option<Intention> {
         let mut entry = self.intentions.get_mut(id)?;
         let index = self.index.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         entry.description = req.description;
@@ -1378,14 +1429,24 @@ impl ConsulConnectCAService {
         );
         entry.updated_at = Utc::now().to_rfc3339();
         entry.modify_index = index;
+        entry.from_config_entry = from_config_entry;
         Some(entry.clone())
     }
 
     /// The `update_intention` method.
     pub async fn update_intention(&self, id: &str, req: IntentionRequest) -> Option<Intention> {
+        self.update_intention_inner(id, req, false).await
+    }
+
+    async fn update_intention_inner(
+        &self,
+        id: &str,
+        req: IntentionRequest,
+        from_config_entry: bool,
+    ) -> Option<Intention> {
         // No DashMap guard is alive at any `.await` below: the mutation happens
         // in a synchronous helper that returns an owned `Intention`.
-        let updated = self.build_updated_intention(id, req)?;
+        let updated = self.build_updated_intention(id, req, from_config_entry)?;
         let id = id.to_string();
         if let Some(ref raft) = self.raft_node {
             let intention_json = serde_json::to_string(&updated).unwrap_or_default();
@@ -1407,7 +1468,9 @@ impl ConsulConnectCAService {
         } else {
             self.persist_intention_to_rocks(&id, &updated);
         }
-        self.sync_config_entry(&updated).await;
+        if !from_config_entry {
+            self.sync_config_entry(&updated).await;
+        }
         Some(updated)
     }
 
@@ -1578,6 +1641,14 @@ impl ConsulConnectCAService {
 
     /// Create or update an intention by exact source and destination name match
     pub async fn upsert_intention_exact(&self, req: IntentionRequest) -> Intention {
+        self.upsert_intention_exact_inner(req, false).await
+    }
+
+    async fn upsert_intention_exact_inner(
+        &self,
+        req: IntentionRequest,
+        from_config_entry: bool,
+    ) -> Intention {
         // Find existing intention with same source/destination
         let existing_id = self
             .intentions
@@ -1590,10 +1661,12 @@ impl ConsulConnectCAService {
 
         if let Some(id) = existing_id {
             // Update existing
-            self.update_intention(&id, req).await.unwrap()
+            self.update_intention_inner(&id, req, from_config_entry)
+                .await
+                .unwrap()
         } else {
             // Create new
-            self.create_intention(req).await
+            self.create_intention_inner(req, from_config_entry).await
         }
     }
 
@@ -1644,7 +1717,7 @@ impl ConsulConnectCAService {
 
         let mut written = 0;
         for req in requests {
-            self.upsert_intention_exact(req).await;
+            self.upsert_intention_exact_inner(req, true).await;
             written += 1;
         }
         written
@@ -2235,13 +2308,13 @@ pub async fn list_intentions(
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
 
-    let stubs: Vec<IntentionListStub> = ca_service
+    let projections: Vec<IntentionListProjection> = ca_service
         .list_intentions()
         .into_iter()
-        .map(IntentionListStub::from)
+        .map(IntentionListProjection::from)
         .collect();
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ConnectCA));
-    consul_ok(&meta).json(stubs)
+    consul_ok(&meta).json(projections)
 }
 
 /// POST /v1/connect/intentions - Create intention
@@ -2738,13 +2811,13 @@ pub async fn list_intentions_persistent(
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
 
-    let stubs: Vec<IntentionListStub> = ca_service
+    let projections: Vec<IntentionListProjection> = ca_service
         .list_intentions()
         .into_iter()
-        .map(IntentionListStub::from)
+        .map(IntentionListProjection::from)
         .collect();
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ConnectCA));
-    consul_ok(&meta).json(stubs)
+    consul_ok(&meta).json(projections)
 }
 
 /// POST /v1/connect/intentions (persistent)
@@ -3247,6 +3320,62 @@ mod tests {
         );
         assert_eq!(obj["Precedence"].as_i64(), Some(9));
         assert_eq!(obj["SourceType"].as_str(), Some("consul"));
+    }
+
+    #[tokio::test]
+    async fn test_intention_list_projection_distinguishes_legacy_and_config_entry_rows() {
+        let service = ConsulConnectCAService::new();
+        let req = || IntentionRequest {
+            description: "legacy-desc".to_string(),
+            source_ns: String::new(),
+            source_name: "web".to_string(),
+            destination_ns: String::new(),
+            destination_name: "api".to_string(),
+            action: IntentionAction::Allow,
+            permissions: vec![],
+            meta: Default::default(),
+        };
+        let legacy = service.create_intention(req()).await;
+        let legacy_projection =
+            serde_json::to_value(IntentionListProjection::from(legacy)).unwrap();
+        assert!(legacy_projection["ID"].as_str().is_some());
+        assert_eq!(
+            legacy_projection["Description"].as_str(),
+            Some("legacy-desc")
+        );
+        assert_eq!(legacy_projection["SourceType"].as_str(), Some("consul"));
+
+        let from_config = service
+            .replace_intentions_for_destination(
+                "default",
+                "cfg-api",
+                vec![IntentionRequest {
+                    description: "config-desc".to_string(),
+                    source_ns: String::new(),
+                    source_name: "cfg-web".to_string(),
+                    destination_ns: String::new(),
+                    destination_name: "cfg-api".to_string(),
+                    action: IntentionAction::Allow,
+                    permissions: vec![],
+                    meta: Default::default(),
+                }],
+            )
+            .await;
+        assert_eq!(from_config, 1);
+        let config_row = service
+            .list_intentions()
+            .into_iter()
+            .find(|i| i.destination_name == "cfg-api")
+            .expect("config-entry derived intention exists");
+        let config_projection =
+            serde_json::to_value(IntentionListProjection::from(config_row)).unwrap();
+        let obj = config_projection.as_object().unwrap();
+        assert!(!obj.contains_key("ID"));
+        assert!(!obj.contains_key("Description"));
+        assert!(!obj.contains_key("CreatedAt"));
+        assert!(!obj.contains_key("Meta"));
+        assert_eq!(obj["SourceType"].as_str(), Some("consul"));
+        assert_eq!(obj["Precedence"].as_i64(), Some(9));
     }
 
     #[tokio::test]
