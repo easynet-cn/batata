@@ -56,8 +56,8 @@ impl NamespacePersistence for ExternalDbPersistService {
             0,
             NamespaceInfo {
                 namespace_id: "public".to_string(),
-                namespace_name: "Public".to_string(),
-                namespace_desc: "Public Namespace".to_string(),
+                namespace_name: "public".to_string(),
+                namespace_desc: "Default Namespace".to_string(),
                 config_count: default_count,
                 quota: 200,
             },
@@ -74,8 +74,8 @@ impl NamespacePersistence for ExternalDbPersistService {
             let count = self.config_count_by_namespace("").await.unwrap_or(0);
             return Ok(Some(NamespaceInfo {
                 namespace_id: "public".to_string(),
-                namespace_name: "Public".to_string(),
-                namespace_desc: "Public Namespace".to_string(),
+                namespace_name: "public".to_string(),
+                namespace_desc: "Default Namespace".to_string(),
                 config_count: count,
                 quota: 200,
             }));

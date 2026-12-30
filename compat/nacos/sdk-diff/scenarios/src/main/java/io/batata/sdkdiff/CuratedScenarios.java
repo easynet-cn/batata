@@ -12,6 +12,12 @@ import com.alibaba.nacos.api.PropertyKeyConst;
 import com.alibaba.nacos.maintainer.client.NacosMaintainerFactory;
 import com.alibaba.nacos.maintainer.client.config.ConfigMaintainerService;
 
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
@@ -225,8 +231,93 @@ public final class CuratedScenarios {
             }
         });
 
-        System.out.println("SUMMARY|total=8|pass=" + (8 - failures) + "|fail=" + failures);
+        // Terminal-state probe scenario: publish/update/delete over the admin
+        // HTTP plane with an explicit `username` parameter and `X-Real-IP`
+        // header. Upstream resolves srcUser from `username` when auth is off
+        // and srcIp via WebUtils.getRemoteIp (which honours X-Real-IP); both
+        // values, plus numeric config ids and I/U/D history rows, are then
+        // compared by state_diff.py against the real persisted state rather
+        // than SDK-visible responses alone.
+        scenario("config-state-metadata", () -> {
+            String dataId = "sdkdiff-curated-metadata";
+            String group = GROUP;
+            String url = "http://" + server + "/nacos/v3/admin/cs/config";
+            boolean created = adminPublish(url, dataId, group, "sdkdiff-metadata-v1",
+                    "sdkdiff-desc-v1", "tag-alpha,tag-beta");
+            boolean readBack = pollAdminContent(url, dataId, group, "sdkdiff-metadata-v1");
+            boolean updated = adminPublish(url, dataId, group, "sdkdiff-metadata-v2",
+                    "sdkdiff-desc-v2", "tag-alpha");
+            boolean updatedBack = pollAdminContent(url, dataId, group, "sdkdiff-metadata-v2");
+            boolean deleted = adminDelete(url, dataId, group);
+            check(created && readBack && updated && updatedBack && deleted,
+                    "create=" + created + " readBack=" + readBack + " update=" + updated
+                            + " updatedBack=" + updatedBack + " delete=" + deleted);
+        });
+
+        System.out.println("SUMMARY|total=9|pass=" + (9 - failures) + "|fail=" + failures);
         System.exit(failures);
+    }
+
+    private static final HttpClient STATE_HTTP = HttpClient.newBuilder()
+            .connectTimeout(java.time.Duration.ofSeconds(5))
+            .build();
+
+    private static String form(String... pairs) {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < pairs.length; i += 2) {
+            if (out.length() > 0) {
+                out.append('&');
+            }
+            out.append(URLEncoder.encode(pairs[i], StandardCharsets.UTF_8))
+                    .append('=')
+                    .append(URLEncoder.encode(pairs[i + 1], StandardCharsets.UTF_8));
+        }
+        return out.toString();
+    }
+
+    private static boolean adminPublish(String url, String dataId, String group,
+                                        String content, String desc, String configTags)
+            throws Exception {
+        String body = form("dataId", dataId, "groupName", group, "content", content,
+                "desc", desc, "configTags", configTags, "type", "text",
+                "username", "sdkdiff-state-probe");
+        HttpRequest request = HttpRequest.newBuilder(URI.create(url))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("X-Real-IP", "203.0.113.9")
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .timeout(java.time.Duration.ofSeconds(10))
+                .build();
+        HttpResponse<String> resp = STATE_HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+        return resp.statusCode() == 200
+                && resp.body().matches("(?s).*\"data\"\\s*:\\s*true.*");
+    }
+
+    private static boolean pollAdminContent(String url, String dataId, String group, String want)
+            throws Exception {
+        String query = form("dataId", dataId, "groupName", group, "namespaceId", "");
+        long deadline = System.currentTimeMillis() + WAIT_MS;
+        while (System.currentTimeMillis() < deadline) {
+            HttpRequest request = HttpRequest.newBuilder(URI.create(url + "?" + query))
+                    .GET()
+                    .timeout(java.time.Duration.ofSeconds(10))
+                    .build();
+            HttpResponse<String> resp = STATE_HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+            if (resp.statusCode() == 200 && resp.body().contains(want)) {
+                return true;
+            }
+            Thread.sleep(500);
+        }
+        return false;
+    }
+
+    private static boolean adminDelete(String url, String dataId, String group) throws Exception {
+        String query = form("dataId", dataId, "groupName", group, "namespaceId", "");
+        HttpRequest request = HttpRequest.newBuilder(URI.create(url + "?" + query))
+                .DELETE()
+                .timeout(java.time.Duration.ofSeconds(10))
+                .build();
+        HttpResponse<String> resp = STATE_HTTP.send(request, HttpResponse.BodyHandlers.ofString());
+        return resp.statusCode() == 200;
     }
 
     private static boolean pollInstances(NamingService naming, String svc, String ip,

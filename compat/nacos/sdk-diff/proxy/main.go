@@ -37,6 +37,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/resolver/dns"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -158,6 +159,16 @@ func startHTTPProxy(addr, upstream, plane string, c *capture) error {
 		req.URL.Scheme = u.Scheme
 		req.URL.Host = u.Host
 		req.Host = u.Host
+		// ReverseProxy injects X-Forwarded-For with its own peer IP by default.
+		// Upstream WebUtils.getRemoteIp prefers X-Forwarded-For over X-Real-IP,
+		// so that injection would overwrite the scenario's X-Real-IP and mask
+		// real srcIp differences. A nil map entry disables injection only when
+		// the client sent no X-Forwarded-For; otherwise the existing value is
+		// kept (its first segment survives the append) so this stays a dumb
+		// recorder.
+		if len(req.Header["X-Forwarded-For"]) == 0 {
+			req.Header["X-Forwarded-For"] = nil
+		}
 	}
 	proxy.ModifyResponse = func(resp *http.Response) error {
 		body, truncated := readBody(resp.Body)
@@ -206,31 +217,56 @@ func startHTTPProxy(addr, upstream, plane string, c *capture) error {
 type grpcProxy struct {
 	capture     *capture
 	mu          sync.RWMutex
-	conn        *grpc.ClientConn
+	clientConns map[string]*grpc.ClientConn
 	target      string
 	payloadDesc protoreflect.MessageDescriptor
 }
 
-func (p *grpcProxy) getConn() *grpc.ClientConn {
+// clientKey identifies the inbound SDK TCP connection. Nacos SDKs open one
+// gRPC channel (and therefore one remote ip:port) per RpcClient: naming and
+// config are distinct channels. A single shared upstream *grpc.ClientConn
+// multiplexes all of them onto one TCP connection to the registry, collapsing
+// distinct logical connections into one server-side connection id and
+// mis-routing config pushes to the naming bi-stream (where the Java SDK has
+// no ConfigChangeNotifyRequest handler). Keep one upstream connection per
+// inbound client address so the dumb recorder stays transport-transparent.
+func clientKey(ctx context.Context) string {
+	if p, ok := peer.FromContext(ctx); ok && p.Addr != nil {
+		return p.Addr.String()
+	}
+	return "unknown"
+}
+
+func (p *grpcProxy) connForClient(client string) *grpc.ClientConn {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.conn
+	conn := p.clientConns[client]
+	p.mu.RUnlock()
+	if conn != nil {
+		return conn
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if conn = p.clientConns[client]; conn != nil {
+		return conn
+	}
+	conn, err := grpc.NewClient(p.target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		log.Printf("create upstream grpc conn failed for %s: %v", client, err)
+		return nil
+	}
+	p.clientConns[client] = conn
+	return conn
 }
 
 func (p *grpcProxy) resetConn() {
-	conn, err := grpc.NewClient(p.target, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		log.Printf("reset upstream grpc conn failed: %v", err)
-		return
-	}
 	p.mu.Lock()
-	old := p.conn
-	p.conn = conn
+	old := p.clientConns
+	p.clientConns = make(map[string]*grpc.ClientConn)
 	p.mu.Unlock()
-	if old != nil {
-		_ = old.Close()
+	for _, conn := range old {
+		_ = conn.Close()
 	}
-	log.Printf("upstream grpc conn reset -> %s", p.target)
+	log.Printf("upstream grpc conns reset (%d) -> %s", len(old), p.target)
 }
 
 type requestService interface {
@@ -285,14 +321,17 @@ func isUpstreamDialError(err error) bool {
 
 func (p *grpcProxy) Request(ctx context.Context, in *dynamicpb.Message) (*dynamicpb.Message, error) {
 	p.recordWith("C2S", "/Request/request", in, 0, "unary_request")
+	client := clientKey(ctx)
+	conn := p.connForClient(client)
 	out := p.newPayload()
-	err := p.getConn().Invoke(ctx, "/Request/request", in, out)
+	err := conn.Invoke(ctx, "/Request/request", in, out)
 	if isUpstreamDialError(err) {
 		p.resetConn()
 		retryCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		conn = p.connForClient(client)
 		out = p.newPayload()
-		err = p.getConn().Invoke(retryCtx, "/Request/request", in, out)
+		err = conn.Invoke(retryCtx, "/Request/request", in, out)
 	}
 	if err != nil {
 		p.capture.write("sdk-grpc", map[string]any{
@@ -308,7 +347,8 @@ func (p *grpcProxy) Request(ctx context.Context, in *dynamicpb.Message) (*dynami
 func (p *grpcProxy) RequestBiStream(stream grpc.ServerStream) error {
 	ctx := stream.Context()
 	streamID := streamSeq.Add(1)
-	upstream, err := p.getConn().NewStream(ctx,
+	conn := p.connForClient(clientKey(ctx))
+	upstream, err := conn.NewStream(ctx,
 		&grpc.StreamDesc{ServerStreams: true, ClientStreams: true},
 		"/BiRequestStream/requestBiStream")
 	if err != nil {
@@ -420,15 +460,10 @@ func main() {
 	dns.SetMinResolutionInterval(2 * time.Second)
 	dns.SetResolvingTimeout(2 * time.Second)
 
-	conn, err := grpc.NewClient(registryGRPC, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		log.Fatalf("create upstream grpc conn: %v", err)
-	}
-
 	fd := nacosFileDescriptor()
 	p := &grpcProxy{
 		capture:     c,
-		conn:        conn,
+		clientConns: make(map[string]*grpc.ClientConn),
 		target:      registryGRPC,
 		payloadDesc: fd.Messages().ByName("Payload"),
 	}
@@ -442,7 +477,7 @@ func main() {
 	}()
 	defer func() {
 		signal.Stop(sigCh)
-		_ = p.getConn().Close()
+		p.resetConn()
 	}()
 
 	grpcServer := grpc.NewServer()

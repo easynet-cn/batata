@@ -60,9 +60,9 @@ async fn list_namespaces(req: HttpRequest, data: web::Data<AppState>) -> impl Re
 
     // Always include the default (public) namespace first, matching Nacos behavior
     namespaces.push(Namespace {
-        namespace: String::new(),
+        namespace: "public".to_string(),
         namespace_show_name: "public".to_string(),
-        namespace_desc: "Public Namespace".to_string(),
+        namespace_desc: "Default Namespace".to_string(),
         quota: 200,
         config_count: 0,
         type_: 0, // GLOBAL type

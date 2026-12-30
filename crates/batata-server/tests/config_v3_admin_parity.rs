@@ -627,3 +627,101 @@ async fn upstream_config_listener_route_is_registered() {
     assert_eq!(status, 200, "{body:?}");
     assert_eq!(body["data"]["queryType"], "config", "{body:?}");
 }
+
+/// Upstream `RequestUtil.getSrcUserName` / `WebUtils.getRemoteIp`: with auth
+/// disabled, `username` form parameter and `X-Real-IP` header must populate
+/// `createUser` / `createIp` / history `srcUser` / `srcIp`; the "U" history
+/// row must carry the pre-update `extInfo` metadata.
+#[actix_web::test]
+async fn publish_resolves_x_real_ip_and_username_fallback() {
+    let ts = TestStore::open().await;
+    let app = build_app(ts.store()).await;
+    let mut form = publish_form("identity-test.yaml", "v1");
+    form["username"] = json!("sdkdiff-state-probe");
+    form["desc"] = json!("old desc");
+    form["configTags"] = json!("tag-alpha");
+
+    let (status, body, _) = call(
+        &app,
+        test::TestRequest::post()
+            .uri("/nacos/v3/admin/cs/config")
+            .insert_header(("X-Real-IP", "203.0.113.9"))
+            .set_form(form.clone())
+            .to_request(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body:?}");
+    assert_eq!(body["data"], true, "{body:?}");
+
+    let (_, detail, _) = call(
+        &app,
+        test::TestRequest::get()
+            .uri("/nacos/v3/admin/cs/config?dataId=identity-test.yaml&groupName=DEFAULT_GROUP&namespaceId=public")
+            .to_request(),
+    )
+    .await;
+    assert_eq!(detail["data"]["createIp"], "203.0.113.9", "{detail:?}");
+    assert_eq!(
+        detail["data"]["createUser"], "sdkdiff-state-probe",
+        "{detail:?}"
+    );
+    assert_eq!(
+        detail["data"]["encryptedDataKey"], "",
+        "upstream emits empty encryptedDataKey when encryption is off: {detail:?}"
+    );
+
+    form["content"] = json!("v2");
+    form["desc"] = json!("new desc");
+    form["configTags"] = json!("tag-beta");
+    let (status, body, _) = call(
+        &app,
+        test::TestRequest::post()
+            .uri("/nacos/v3/admin/cs/config")
+            .insert_header(("X-Real-IP", "203.0.113.9"))
+            .set_form(form)
+            .to_request(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body:?}");
+
+    let (_, history, _) = call(
+        &app,
+        test::TestRequest::get()
+            .uri("/nacos/v3/admin/cs/history/list?dataId=identity-test.yaml&groupName=DEFAULT_GROUP&namespaceId=public")
+            .to_request(),
+    )
+    .await;
+    let items = history["data"]["pageItems"]
+        .as_array()
+        .unwrap_or_else(|| panic!("history pageItems missing: {history:?}"));
+    assert_eq!(items.len(), 2, "{history:?}");
+    let update = items
+        .iter()
+        .find(|item| item["opType"] == "U")
+        .expect("update history row");
+    assert_eq!(update["srcIp"], "203.0.113.9", "{update:?}");
+    assert_eq!(update["srcUser"], "sdkdiff-state-probe", "{update:?}");
+    assert!(
+        update["md5"].is_null(),
+        "upstream history list mapper omits md5: {update:?}"
+    );
+    let nid = update["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("history id missing: {update:?}"));
+    let (_, detail, _) = call(
+        &app,
+        test::TestRequest::get()
+            .uri(&format!(
+                "/nacos/v3/admin/cs/history?dataId=identity-test.yaml&groupName=DEFAULT_GROUP&namespaceId=public&nid={nid}"
+            ))
+            .to_request(),
+    )
+    .await;
+    assert!(
+        detail["data"]["md5"].is_string(),
+        "upstream history detail mapper populates md5: {detail:?}"
+    );
+    let ext: Value = serde_json::from_str(detail["data"]["extInfo"].as_str().unwrap()).unwrap();
+    assert_eq!(ext["c_desc"], "old desc", "{ext:?}");
+    assert_eq!(ext["config_tags"], "tag-alpha", "{ext:?}");
+}

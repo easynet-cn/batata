@@ -647,11 +647,15 @@ pub struct NotifySubscriberRequest {
     #[serde(flatten)]
     /// The `server_request` field.
     pub server_request: ServerRequest,
-    /// The `namespace` field.
+    /// Local echo of the namespace; upstream `NotifySubscriberRequest.buildNotifySubscriberRequest`
+    /// populates only `serviceInfo`, so these fields are never emitted on the wire.
+    #[serde(default, skip_serializing)]
     pub namespace: String,
-    /// The `service_name` field.
+    /// Local echo of the service name; omitted on the upstream wire.
+    #[serde(default, skip_serializing)]
     pub service_name: String,
-    /// The `group_name` field.
+    /// Local echo of the group name; omitted on the upstream wire.
+    #[serde(default, skip_serializing)]
     pub group_name: String,
     /// The `service_info` field.
     pub service_info: Service,

@@ -656,7 +656,9 @@ pub struct ConfigQueryResponse {
     /// always emit `beta` to match upstream 3.3.1.
     #[serde(rename = "beta", alias = "isBeta")]
     pub is_beta: bool,
-    /// The `tag` field.
+    /// The `tag` field. Upstream `JacksonUtils` omits null fields, so a plain
+    /// config query carries no `tag` key at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
 }
 

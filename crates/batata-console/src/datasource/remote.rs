@@ -97,7 +97,7 @@ fn convert_config_gray_info(v: batata_maintainer_client::model::ConfigGrayInfo) 
         config_detail_info: ConfigDetailInfo {
             config_basic_info: convert_config_basic_info(v.config_detail_info.config_basic_info),
             content: v.config_detail_info.content,
-            encrypted_data_key: v.config_detail_info.encrypted_data_key,
+            encrypted_data_key: nonempty_option(v.config_detail_info.encrypted_data_key),
             create_user: v.config_detail_info.create_user,
             create_ip: v.config_detail_info.create_ip,
             schema: v.config_detail_info.schema,
@@ -204,13 +204,19 @@ fn convert_self_member(
     }
 }
 
+/// Map a maintainer-client encrypted key into the upstream-nullable console
+/// DTO field: upstream emits NULL for an unset gray `encrypted_data_key`.
+fn nonempty_option(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
+}
+
 fn convert_config_detail_info(
     v: batata_maintainer_client::model::ConfigDetailInfo,
 ) -> ConfigDetailInfo {
     ConfigDetailInfo {
         config_basic_info: convert_config_basic_info(v.config_basic_info),
         content: v.content,
-        encrypted_data_key: v.encrypted_data_key,
+        encrypted_data_key: nonempty_option(v.encrypted_data_key),
         create_user: v.create_user,
         create_ip: v.create_ip,
         schema: v.schema,
@@ -1236,7 +1242,10 @@ mod tests {
             src.config_basic_info.config_tags
         );
         assert_eq!(dst.content, src.content);
-        assert_eq!(dst.encrypted_data_key, src.encrypted_data_key);
+        assert_eq!(
+            dst.encrypted_data_key.as_deref(),
+            Some(src.encrypted_data_key.as_str())
+        );
         assert_eq!(dst.create_user, src.create_user);
         assert_eq!(dst.create_ip, src.create_ip);
     }

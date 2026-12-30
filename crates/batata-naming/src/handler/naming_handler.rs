@@ -4,7 +4,9 @@
 
 use batata_common::datetime::DateTimeExt;
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::Semaphore;
 
@@ -25,8 +27,8 @@ use batata_api::{
         NamingContext, NamingFuzzyWatchChangeNotifyRequest, NamingFuzzyWatchChangeNotifyResponse,
         NamingFuzzyWatchRequest, NamingFuzzyWatchResponse, NamingFuzzyWatchSyncRequest,
         NamingFuzzyWatchSyncResponse, NotifySubscriberRequest, NotifySubscriberResponse,
-        PersistentInstanceRequest, QueryServiceResponse, REGISTER_INSTANCE, ServiceListRequest,
-        ServiceListResponse, ServiceQueryRequest, SubscribeServiceRequest,
+        PersistentInstanceRequest, QueryServiceResponse, REGISTER_INSTANCE, Service,
+        ServiceListRequest, ServiceListResponse, ServiceQueryRequest, SubscribeServiceRequest,
         SubscribeServiceResponse,
     },
     remote::model::{RequestTrait, ResponseCode, ResponseTrait},
@@ -42,6 +44,10 @@ const MAX_CONCURRENT_PUSH_TASKS: usize = 1024;
 /// Shared semaphore for limiting concurrent push notification tasks.
 static PUSH_SEMAPHORE: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PUSH_TASKS)));
+
+/// Upstream `PushConstants.DEFAULT_PUSH_TASK_DELAY`: a new subscription
+/// receives one delayed snapshot push via `ServiceSubscribedEvent`.
+const DEFAULT_SUBSCRIBE_PUSH_DELAY: Duration = Duration::from_millis(500);
 
 // Handler for InstanceRequest - registers or deregisters a service instance
 #[derive(Clone)]
@@ -830,6 +836,24 @@ impl PayloadHandler for ServiceQueryRequestHandler {
 pub struct SubscribeServiceRequestHandler {
     /// The `naming_service` value.
     pub naming_service: Arc<dyn NamingServiceProvider>,
+    /// Connection manager for the upstream-aligned delayed subscribe push.
+    pub connection_manager: Arc<batata_core::service::remote::ConnectionManager>,
+    /// Delay before pushing the initial snapshot to a new subscriber.
+    pub push_delay: Duration,
+}
+
+impl SubscribeServiceRequestHandler {
+    /// Creates a handler with upstream's default 500ms subscribe push delay.
+    pub fn new(
+        naming_service: Arc<dyn NamingServiceProvider>,
+        connection_manager: Arc<batata_core::service::remote::ConnectionManager>,
+    ) -> Self {
+        Self {
+            naming_service,
+            connection_manager,
+            push_delay: DEFAULT_SUBSCRIBE_PUSH_DELAY,
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -854,6 +878,40 @@ impl PayloadHandler for SubscribeServiceRequestHandler {
         if subscribe {
             self.naming_service
                 .subscribe(connection_id, namespace, group_name, service_name);
+            // Upstream NamingSubscriberServiceV2Impl.onEvent(ServiceSubscribedEvent)
+            // schedules PushDelayTask(service, pushTaskDelay, clientId): a newly
+            // subscribed client receives one delayed snapshot push in addition
+            // to the SubscribeServiceResponse. Skipping this push makes the
+            // server's push count diverge from upstream Nacos 3.3.1.
+            let cm = self.connection_manager.clone();
+            let naming = self.naming_service.clone();
+            let conn_id = connection_id.clone();
+            let push_conn_id = connection_id.clone();
+            let ns = namespace.to_string();
+            let group = group_name.to_string();
+            let svc = service_name.to_string();
+            let delay = self.push_delay;
+            tokio::spawn(async move {
+                push_delayed_subscribe_snapshot(
+                    delay,
+                    &ns,
+                    &group,
+                    &svc,
+                    || {
+                        naming
+                            .get_subscribers(&ns, &group, &svc)
+                            .iter()
+                            .any(|id| id == &conn_id)
+                    },
+                    || naming.get_service(&ns, &group, &svc, "", false),
+                    |payload| {
+                        let cm = cm.clone();
+                        let push_conn_id = push_conn_id.clone();
+                        async move { cm.push_message(&push_conn_id, payload).await }
+                    },
+                )
+                .await;
+            });
         } else {
             self.naming_service
                 .unsubscribe(connection_id, namespace, group_name, service_name);
@@ -1572,4 +1630,94 @@ fn divide_into_batches(items: &[String], batch_size: usize) -> Vec<Vec<String>> 
         .chunks(batch_size)
         .map(|chunk| chunk.to_vec())
         .collect()
+}
+
+/// Upstream `PushDelayTask` for `ServiceSubscribedEvent`: after `delay`, push
+/// one current service snapshot to the subscribing client only if it is still
+/// subscribed. Kept behind closures so the scheduling contract is testable
+/// without constructing a full `NamingService`.
+pub(crate) async fn push_delayed_subscribe_snapshot<F, G, Fut>(
+    delay: Duration,
+    namespace: &str,
+    group_name: &str,
+    service_name: &str,
+    still_subscribed: F,
+    current_service: G,
+    push: impl FnOnce(Payload) -> Fut,
+) where
+    F: FnOnce() -> bool,
+    G: FnOnce() -> Service,
+    Fut: Future<Output = bool>,
+{
+    tokio::time::sleep(delay).await;
+    if !still_subscribed() {
+        return;
+    }
+    let info = current_service();
+    let notification =
+        NotifySubscriberRequest::for_service(namespace, group_name, service_name, info);
+    push(notification.build_server_push_payload()).await;
+}
+
+#[cfg(test)]
+mod subscribe_push_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn delayed_subscribe_push_sends_upstream_wire_shape() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        push_delayed_subscribe_snapshot(
+            Duration::from_millis(5),
+            "public",
+            "DEFAULT_GROUP",
+            "svc",
+            || true,
+            Service::default,
+            |payload| {
+                let c = c.clone();
+                async move {
+                    assert_eq!(
+                        payload.metadata.as_ref().unwrap().r#type,
+                        "NotifySubscriberRequest"
+                    );
+                    let body = payload.body.as_ref().expect("body");
+                    let json: serde_json::Value =
+                        serde_json::from_slice(&body.value).expect("valid json");
+                    assert!(json.get("namespace").is_none(), "{json}");
+                    assert!(json.get("serviceName").is_none(), "{json}");
+                    assert!(json.get("groupName").is_none(), "{json}");
+                    assert!(json.get("serviceInfo").is_some(), "{json}");
+                    c.fetch_add(1, Ordering::SeqCst);
+                    true
+                }
+            },
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_subscription_does_not_receive_delayed_push() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        push_delayed_subscribe_snapshot(
+            Duration::from_millis(5),
+            "public",
+            "DEFAULT_GROUP",
+            "svc",
+            || false,
+            Service::default,
+            |_payload| {
+                let c = c.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    true
+                }
+            },
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
 }

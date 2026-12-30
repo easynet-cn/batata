@@ -21,7 +21,10 @@ pub struct ConfigBasicInfo {
     pub group_name: String,
     /// The data ID of the config.
     pub data_id: String,
-    /// The MD5 checksum of the config content.
+    /// The MD5 checksum of the config content. Upstream Jackson emits JSON
+    /// `null` when unset (for example `ConfigHistoryRowMapper`, the v3 admin
+    /// history list row mapper, never populates `md5`).
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub md5: String,
     /// The config content type.
     #[serde(default, with = "batata_api::serde_ext::nullable_string")]
@@ -81,9 +84,12 @@ pub struct ConfigDetailInfo {
     pub config_basic_info: ConfigBasicInfo,
     /// The config content.
     pub content: String,
-    /// The encrypted data key.
-    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
-    pub encrypted_data_key: String,
+    /// The encrypted data key. Upstream `ConfigControllerV3#publishConfig`
+    /// stores `EncryptionHandler.encryptHandler`'s empty string on formal
+    /// configs (JSON `""`), whereas `config_info_gray.encrypted_data_key`
+    /// defaults to SQL NULL (JSON `null`). `Option` preserves that distinction.
+    #[serde(default)]
+    pub encrypted_data_key: Option<String>,
     /// The user who created the config.
     #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub create_user: String,
@@ -112,7 +118,7 @@ impl From<batata_persistence::ConfigStorageData> for ConfigDetailInfo {
                 config_tags: value.config_tags,
             },
             content: value.content,
-            encrypted_data_key: value.encrypted_data_key,
+            encrypted_data_key: Some(value.encrypted_data_key),
             create_user: value.src_user,
             create_ip: value.src_ip,
             schema: value.schema,
@@ -162,7 +168,9 @@ impl From<batata_persistence::ConfigHistoryStorageData> for ConfigHistoryBasicIn
                 namespace_id: value.tenant,
                 group_name: value.group,
                 data_id: value.data_id,
-                md5: value.md5,
+                // Upstream `ConfigRowMapperInjector.HISTORY_LIST_ROW_MAPPER`
+                // never maps `md5`; only `HISTORY_DETAIL_ROW_MAPPER` does.
+                md5: String::default(),
                 r#type: String::default(),
                 app_name: value.app_name,
                 create_time: value.created_time,
@@ -423,8 +431,14 @@ mod tests {
         let detail: ConfigDetailInfo = storage.into();
         assert_eq!(detail.config_basic_info.desc, "storage desc");
         assert_eq!(detail.config_basic_info.config_tags, "s1,s2");
+        let detail_wire = serde_json::to_value(&detail).unwrap();
+        assert_eq!(
+            detail_wire["encryptedDataKey"], "",
+            "unencrypted config detail must emit upstream empty string"
+        );
 
         let history = ConfigHistoryStorageData {
+            md5: "abc123".to_string(),
             ext_info: r#"{"c_desc":"old desc","config_tags":"h1","c_schema":"v1"}"#.to_string(),
             ..Default::default()
         };
@@ -433,12 +447,23 @@ mod tests {
         // Upstream ResponseUtil leaves type/desc/configTags null on history DTOs.
         assert_eq!(basic.desc, "");
         assert_eq!(basic.config_tags, "");
+        let basic_wire = serde_json::to_value(&basic).unwrap();
+        assert!(
+            basic_wire.get("md5").is_some_and(|v| v.is_null()),
+            "upstream history list omits md5 from its row mapper: {basic_wire}"
+        );
+        let decoded: ConfigBasicInfo = serde_json::from_str(
+            r#"{"id":"42","namespaceId":"public","groupName":"DEFAULT_GROUP","dataId":"d","md5":null,"type":null,"appName":"","createTime":0,"modifyTime":0,"desc":null,"configTags":null}"#,
+        )
+        .unwrap();
+        assert_eq!(decoded.md5, "");
         let detail: ConfigHistoryDetailInfo = history.into();
         assert_eq!(detail.schema, "v1");
         let wire = serde_json::to_value(&detail).unwrap();
         assert!(wire.get("desc").is_some_and(|v| v.is_null()));
         assert!(wire.get("configTags").is_some_and(|v| v.is_null()));
         assert!(wire.get("changeMessage").is_some_and(|v| v.is_null()));
+        assert_eq!(wire["md5"], "abc123", "history detail maps md5");
         assert_eq!(wire["schema"], "v1");
     }
 }

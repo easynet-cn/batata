@@ -27,15 +27,16 @@ run_side() {
 
   python3 "$SCRIPTS/gen_compose.py" "$combo" "$work/compose.yml" || return 1
 
-  local reg_port
+  local reg_port state_port
   case "$combo" in
-    baseline) reg_port=18948 ;;
-    batata)   reg_port=18949 ;;
+    baseline) reg_port=18948; state_port=19048 ;;
+    batata)   reg_port=18949; state_port=19049 ;;
   esac
 
   cat > "$work/compose.env" <<EOF
 CAPTURE_DIR=${report}/captures
 REGISTRY_PORT=${reg_port}
+REGISTRY_DIRECT_PORT=${state_port}
 COMPOSE_PROJECT_NAME=sdkdiff-${combo}-${RUN_ID}
 EOF
 
@@ -59,6 +60,18 @@ EOF
   sleep 2
   echo "[$combo] scenario exit=${runner_rc}; captures:"
   wc -l "$report"/captures/*.jsonl 2>/dev/null || true
+
+  # Persisted terminal state: probe the registry directly (bypass proxy and
+  # SDK cache), restart it, then probe again to prove the state survived.
+  mkdir -p "$report/state"
+  echo "[$combo] capturing persisted state (pre-restart) ..."
+  python3 "$SCRIPTS/state_probe.py" "http://127.0.0.1:${state_port}" \
+    "$report/state/pre.json" 2>&1 | tee "$report/state/probe-pre.log" || true
+  "${compose[@]}" restart nacos >/dev/null 2>&1 || true
+  echo "[$combo] capturing persisted state (post-restart) ..."
+  python3 "$SCRIPTS/state_probe.py" "http://127.0.0.1:${state_port}" \
+    "$report/state/post.json" --wait-seconds 90 2>&1 | tee "$report/state/probe-post.log" || true
+
   down
   return 0
 }
@@ -68,15 +81,20 @@ BAT_RC=0
 run_side baseline || BASE_RC=1
 run_side batata || BAT_RC=1
 
-echo "[analyze] baseline vs batata ..."
+echo "[analyze] baseline vs batata (wire) ..."
 python3 "$SCRIPTS/analyze.py" "$REPORT_ROOT" batata | tee "$REPORT_ROOT/analyzer.txt"
 ANALYZER_RC=${PIPESTATUS[0]}
+
+echo "[state-analyze] baseline vs batata (persisted terminal state) ..."
+python3 "$SCRIPTS/state_diff.py" "$REPORT_ROOT" batata | tee "$REPORT_ROOT/state-analyzer.txt"
+STATE_ANALYZER_RC=${PIPESTATUS[0]}
 
 {
   echo "run=${RUN_ID}"
   echo "baseline_rc=${BASE_RC}"
   echo "batata_rc=${BAT_RC}"
   echo "analyzer_rc=${ANALYZER_RC}"
+  echo "state_analyzer_rc=${STATE_ANALYZER_RC}"
   echo "note=advisory only; verdicts do not affect any gate"
   echo "--- baseline scenario ---"
   grep -E '^(SCENARIO|SUMMARY)' "$REPORT_ROOT/baseline/scenario.log" 2>/dev/null || true
@@ -84,6 +102,8 @@ ANALYZER_RC=${PIPESTATUS[0]}
   grep -E '^(SCENARIO|SUMMARY)' "$REPORT_ROOT/batata/scenario.log" 2>/dev/null || true
   echo "--- analyzer ---"
   cat "$REPORT_ROOT/analyzer.txt" 2>/dev/null || true
+  echo "--- state analyzer ---"
+  cat "$REPORT_ROOT/state-analyzer.txt" 2>/dev/null || true
 } > "$REPORT_ROOT/summary.txt"
 
 echo "=== done; report: $REPORT_ROOT/summary.txt ==="

@@ -390,9 +390,10 @@ fn register_naming_handlers(
     registry.register_handler(Arc::new(ServiceQueryRequestHandler {
         naming_service: naming_service.clone(),
     }));
-    registry.register_handler(Arc::new(SubscribeServiceRequestHandler {
-        naming_service: naming_service.clone(),
-    }));
+    registry.register_handler(Arc::new(SubscribeServiceRequestHandler::new(
+        naming_service.clone(),
+        connection_manager.clone(),
+    )));
     registry.register_handler(Arc::new(PersistentInstanceRequestHandler {
         naming_service: naming_service.clone(),
         connection_manager: connection_manager.clone(),

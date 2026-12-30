@@ -130,29 +130,58 @@ impl RocksStateMachine {
         let mut batch = rocksdb::WriteBatch::default();
         batch.put_cf(self.cf_config(), key.as_bytes(), encoded);
 
-        // If history info is provided, add history entry to the same batch
+        // If history info is provided, add history entry to the same batch.
+        // Upstream inserts the "U" row from the OLD ConfigAllInfo plus the new
+        // operation's srcIp/srcUser/changeMessage; see
+        // `EmbeddedConfigInfoPersistServiceImpl#updateConfigInfo`.
         if let Some(hi) = history {
             let op_type = if hi.op_type.is_empty() {
                 if is_update { "U" } else { "I" }.to_string()
             } else {
                 hi.op_type
             };
+            let incoming_ext: serde_json::Value = hi
+                .ext_info
+                .as_deref()
+                .and_then(|raw| serde_json::from_str(raw).ok())
+                .unwrap_or_default();
+            let change_message = incoming_ext.get("change_message").cloned();
+            let (history_content, history_md5, history_app, history_enc_key, mut ext_info) =
+                match &existing_stored {
+                    Some(ex) if is_update => (
+                        ex.content.clone(),
+                        ex.md5.clone(),
+                        ex.app_name.clone().unwrap_or_default(),
+                        ex.encrypted_data_key.clone().unwrap_or_default(),
+                        Self::formal_history_ext_info(ex),
+                    ),
+                    _ => (
+                        content.to_string(),
+                        md5.to_string(),
+                        app_name.clone().unwrap_or_default(),
+                        encrypted_data_key.clone().unwrap_or_default(),
+                        incoming_ext,
+                    ),
+                };
+            if let Some(message) = change_message {
+                ext_info["change_message"] = message;
+            }
             let history_key = Self::config_history_key(data_id, group, tenant, history_id as u64);
             let history = StoredConfigHistory {
                 id: history_id,
                 data_id: data_id.to_string(),
                 group: group.to_string(),
                 tenant: tenant.to_string(),
-                content: content.to_string(),
-                md5: md5.to_string(),
-                app_name: app_name.clone().unwrap_or_default(),
+                content: history_content,
+                md5: history_md5,
+                app_name: history_app,
                 src_user: src_user.clone(),
                 src_ip: src_ip.clone(),
                 op_type,
                 publish_type: hi.publish_type.unwrap_or_else(|| "formal".to_string()),
                 gray_name: String::new(),
-                ext_info: hi.ext_info.unwrap_or_default(),
-                encrypted_data_key: encrypted_data_key.clone().unwrap_or_default(),
+                ext_info: ext_info.to_string(),
+                encrypted_data_key: history_enc_key,
                 created_time: now_ms,
                 modified_time: now_ms,
             };
@@ -234,6 +263,30 @@ impl RocksStateMachine {
     }
 
     /// Build gray history `ext_info` (upstream `getExtInfoFromGrayInfo`).
+    /// Upstream `ConfigExtInfoUtil.getExtInfoFromAllInfo` for formal config
+    /// history rows, built from the pre-update `StoredConfig`.
+    fn formal_history_ext_info(ex: &StoredConfig) -> serde_json::Value {
+        let mut node = serde_json::Map::new();
+        for (key, value) in [
+            ("type", ex.config_type.as_deref().unwrap_or("")),
+            ("config_tags", ex.config_tags.as_deref().unwrap_or("")),
+            ("effect", ex.effect.as_deref().unwrap_or("")),
+            ("src_user", ex.src_user.as_deref().unwrap_or("")),
+            ("c_desc", ex.desc.as_deref().unwrap_or("")),
+            ("c_use", ex.r#use.as_deref().unwrap_or("")),
+            ("c_schema", ex.schema.as_deref().unwrap_or("")),
+        ] {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                node.insert(
+                    key.to_string(),
+                    serde_json::Value::String(trimmed.to_string()),
+                );
+            }
+        }
+        serde_json::Value::Object(node)
+    }
+
     fn gray_history_ext_info(gray_name: &str, gray_rule: &str, src_user: &str) -> String {
         let mut node = serde_json::Map::new();
         if !gray_name.is_empty() {

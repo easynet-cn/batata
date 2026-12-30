@@ -11,7 +11,9 @@ The generated stack has three services:
 
 A capture bind mount (CAPTURE_DIR environment variable) is written by the
 runner; the generator leaves env substitution to compose so each run can point
-at a fresh report directory.
+at a fresh report directory. The registry's HTTP port is also exposed directly
+on the host (REGISTRY_DIRECT_PORT) so the persisted-state probe can read the
+backing store without going through the recording proxy or the SDK cache.
 """
 from __future__ import annotations
 
@@ -54,6 +56,8 @@ def registry_baseline() -> str:
       timeout: 5s
       retries: 45
       start_period: 40s
+    ports:
+      - "127.0.0.1:${{REGISTRY_DIRECT_PORT:-19048}}:8848"
     networks:
       sdkdiff:
         aliases: [nacos-upstream]
@@ -79,6 +83,8 @@ def registry_batata() -> str:
 {cmd}
     volumes:
       - nacos-data:/app/data
+    ports:
+      - "127.0.0.1:${{REGISTRY_DIRECT_PORT:-19048}}:8848"
     networks:
       sdkdiff:
         aliases: [nacos-upstream]

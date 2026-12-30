@@ -78,7 +78,7 @@ fn api_facade_config_detail_info_flattens_inherited_metadata_once() {
     let detail = ConfigDetailInfo {
         config_basic_info: basic_info(),
         content: "key: value".into(),
-        encrypted_data_key: String::new(),
+        encrypted_data_key: Some(String::new()),
         create_user: "u".into(),
         create_ip: "127.0.0.1".into(),
         schema: "s".into(),
@@ -90,6 +90,10 @@ fn api_facade_config_detail_info_flattens_inherited_metadata_once() {
     assert_eq!(json.matches("\"desc\"").count(), 1, "{json}");
     assert_eq!(json.matches("\"configTags\"").count(), 1, "{json}");
     assert!(json.contains(r#""id":"42""#), "{json}");
+    assert!(
+        json.contains(r#""encryptedDataKey":"""#),
+        "upstream emits an empty string for an unencrypted config detail: {json}"
+    );
 
     let decoded: ConfigDetailInfo =
         serde_json::from_str(&json).expect("flattened façade JSON must round-trip");

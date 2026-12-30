@@ -1,6 +1,6 @@
 //! V3 Admin config history endpoints
 
-use actix_web::{HttpMessage, HttpRequest, Responder, get, web};
+use actix_web::{HttpRequest, Responder, get, web};
 use serde::Deserialize;
 use tracing::warn;
 
@@ -13,6 +13,7 @@ use batata_server_common::{
 };
 
 use crate::api::config_model::{ConfigBasicInfo, ConfigHistoryBasicInfo, ConfigHistoryDetailInfo};
+use crate::api::request_identity::{request_src_ip, request_src_user};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -131,16 +132,8 @@ async fn list_history(
     let namespace_id = params.resolved_namespace_id();
 
     // Execute ConfigChangePluginV2 Before hook for History
-    let src_user = req
-        .extensions()
-        .get::<batata_common::IdentityContext>()
-        .map(|ctx| ctx.username.clone())
-        .unwrap_or_default();
-    let src_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned();
+    let src_user = request_src_user(&req, &[]);
+    let src_ip = request_src_ip(&req);
     let operator = if src_user.is_empty() {
         "anonymous"
     } else {

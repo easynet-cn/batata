@@ -20,6 +20,7 @@ use batata_server_common::{
 };
 
 use crate::api::config_model::ConfigQueryResponse;
+use crate::api::request_identity::request_src_ip;
 use crate::handler::config_handler::{java_url_encode, try_find_matching_gray_config};
 
 /// Query parameters for `GET /v3/client/cs/config`.
@@ -125,11 +126,12 @@ async fn get_config(req: HttpRequest, data: web::Data<AppState>) -> impl Respond
 
     // Client OpenAPI query chain only supplies ClientIp; `Vipserver-Tag` is not
     // populated from the request in `ConfigOpenApiController`.
-    let client_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or("127.0.0.1")
-        .to_string();
+    let resolved_ip = request_src_ip(&req);
+    let client_ip = if resolved_ip == "unknown" {
+        "127.0.0.1".to_string()
+    } else {
+        resolved_ip
+    };
     let mut labels = HashMap::new();
     labels.insert(
         crate::model::gray_rule::labels::CLIENT_IP.to_string(),

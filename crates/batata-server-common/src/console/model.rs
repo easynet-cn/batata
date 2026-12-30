@@ -27,10 +27,10 @@ pub struct Namespace {
     pub type_: i32,
 }
 
-/// Default namespace display name
-pub const DEFAULT_NAMESPACE_SHOW_NAME: &str = "Public";
-/// Default namespace description
-pub const DEFAULT_NAMESPACE_DESCRIPTION: &str = "Public Namespace";
+/// Default namespace display name (upstream `NamespaceOperationService`)
+pub const DEFAULT_NAMESPACE_SHOW_NAME: &str = "public";
+/// Default namespace description (upstream `NamespaceOperationService`)
+pub const DEFAULT_NAMESPACE_DESCRIPTION: &str = "Default Namespace";
 /// Default namespace quota
 pub const DEFAULT_NAMESPACE_QUOTA: i32 = 200;
 

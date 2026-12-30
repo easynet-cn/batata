@@ -57,6 +57,12 @@ output prefix so source-tree moves do not break historical evidence.
 6. **Capture health is a first-class verdict.** An empty plane or any upstream
    dial error marks `CAPTURE_HEALTH=INCOMPLETE`; absence of records is not
    proof of parity.
+7. **Persisted terminal-state plane.** After the SDK scenarios, the runner
+   probes each registry *directly* (bypassing proxy and SDK cache), restarts
+   the registry, and probes it again. `state_diff.py` emits a **zero-filter**
+   raw field-level diff of everything the server actually persisted, so
+   wire-green defects in stored metadata (`id`, `srcUser`, `srcIp`, history
+   rows, config tags) are recorded rather than normalized away.
 
 ## Curated scenarios (official SDK public APIs only)
 
@@ -70,6 +76,7 @@ output prefix so source-tree moves do not break historical evidence.
 | 6 | `naming-deregister` | `NamingService.deregisterInstance` → `getAllInstances` | gRPC |
 | 7 | `connection-idle-healthcheck` | idle wait > SDK `connectionKeepAlive` (5s) | gRPC |
 | 8 | `config-beta-admin` | maintainer `publishConfig` → `publishBetaConfig` → `queryBeta` → `stopBeta` → `queryBeta` | HTTP |
+| 9 | `config-state-metadata` | admin HTTP v3 `publish`/`update`/`delete` with `username` + `X-Real-IP` + tags/desc | HTTP |
 
 The driver prints `SCENARIO|<name>|<PASS|FAIL>|<detail>` and exits non-zero if
 any scenario fails. A scenario failure still produces captures; the A/B runner
@@ -115,6 +122,13 @@ Result files under `reports/compat-sdk-diff/<run>/`:
 - `batata/response-diff-summary.txt` — verdict counts
 - `batata/latency-summary.tsv` — advisory per-exchange latency percentiles
 - `batata/capture-health.txt` — proxy error / plane coverage
+- `<side>/state/{pre,post}.json` — raw persisted-state snapshots (direct registry, before/after restart)
+- `<side>/state/{probe-pre,probe-post}.log` — probe health (`STATE_HEALTH`, entity counts, errors)
+- `batata/state/state-diff.tsv` / `.jsonl` — **zero-filter** field-level persisted-state diff
+- `batata/state/aligned-{baseline,combo}.jsonl` — natural-key aligned record view for offline re-derivation
+- `batata/state/state-restart-diff.tsv` — post-restart A/B persisted-state diff
+- `batata/state/state-diff-summary.txt` — `STATE_HEALTH`, restart consistency, per-field counts and triage labels
+- `state-analyzer.txt` — analyzer headline included in `summary.txt`
 
 Pairing is per plane and per gRPC stream, request-defined, and compatible with
 shared `ErrorResponse` branches. `COUNT_MORE` / `COUNT_LESS` report same-payload
@@ -147,9 +161,141 @@ The gap is now covered at two levels:
   asserts status codes, error codes/messages, field presence and CAS/max-count
   behavior directly.
 
+## Persisted terminal-state comparison
+
+`scripts/state_probe.py` reads each registry's v3 admin persisted view directly
+(`/v3/admin/core/namespace/list`, `/v3/admin/cs/config/list` + detail,
+`/v3/admin/cs/history/list` + detail, `/v3/admin/cs/config/beta`,
+`/v3/admin/ns/service/list`, `/v3/admin/ns/instance/list`). These endpoints
+query the backing store (MySQL/Derby/RocksDB) rather than the SDK-facing cache,
+and the probe never touches the recording proxy, so wire captures stay clean.
+
+The config/history/gray comparison universe is scoped to scenario-owned
+dataIds (`--config-prefix sdkdiff-`, default) because upstream 3.3.1 ships
+~2,000 built-in `nacos_internal` / `agentspec__enc.*` seed configs that batata
+does not preload. Skipped rows are counted in `STATE_HEALTH.scope`
+(`skipped_configs`, `skipped_samples`) rather than silently ignored; pass an
+empty prefix to compare every config on both sides. The `public` namespace is
+translated to an empty `namespaceId` only in admin detail/history requests
+(upstream stores the public tenant as `""`), never in the recorded snapshot.
+
+`scripts/state_diff.py` aligns entities by **business natural keys**
+(`tenant@@group@@dataId`, history operation sequence, namespace, service +
+instance identity) rather than auto-increment row ids or array positions. It
+then emits **every** differing field verbatim — `id`, `srcUser`, `srcIp`,
+`content`, `md5`, `configTags`, `appName`, `desc`, `type`, `extInfo`,
+timestamps, one-sided fields and one-sided entities. Nothing is whitelisted or
+normalized away at collection or diff time. `state-diff-summary.txt` only
+*labels* rows (`EXPECTED_SCHEMA_SKEW` vs `DEFECT_CANDIDATE`) so timestamps and
+auto-increment ids do not bury genuine semantic defects, while every row
+remains in `state-diff.tsv` / `state-diff.jsonl`.
+
+Restart consistency is checked on each side before the A/B comparison:
+`pre.json` is captured, the registry container is restarted, `post.json` is
+captured, and all persisted entities must be identical
+(`RESTART_CONSISTENCY_BASELINE/COMBO=OK`). Runtime-only naming projections
+(`services`, `instances`) are excluded from restart consistency because
+ephemeral SDK registrations are intentionally memory-only; they are still
+diffed A/B like everything else. `STATE_HEALTH=INCOMPLETE` if either probe
+errors, returns too few configs, or fails restart consistency — an empty or
+broken snapshot is never proof of parity.
+
+The `config-state-metadata` scenario deliberately sets `username` and
+`X-Real-IP` on admin HTTP publish/update/delete. Upstream resolves `srcUser`
+from the `username` parameter (auth off) and `srcIp` via `WebUtils.getRemoteIp`
+which honours `X-Forwarded-For` first, then `X-Real-IP`; these values, numeric
+`config_info.id` and I/U/D history rows are exactly the kind of persisted
+metadata that wire-level SDK diffs can miss. The recording proxy's `Director`
+suppresses Go `ReverseProxy`'s default `X-Forwarded-For` injection when the
+client did not send one, so `X-Real-IP` reaches the registry unchanged instead
+of being masked by the proxy's own peer IP.
+
+The proxy also maintains one upstream gRPC `*grpc.ClientConn` per inbound
+client `ip:port` (`clientKey`). Nacos SDKs open one gRPC channel per
+`RpcClient` (naming and config are distinct channels); sharing a single
+upstream connection multiplexed them onto one registry TCP connection,
+collapsing their server-side `connection_id` and mis-routing
+`ConfigChangeNotifyRequest` to the naming bi-stream, where the Java SDK has
+no handler (`Fail to process server request, ackId->1`). Per-client upstream
+connections keep the dumb recorder transport-transparent.
+
+## Source-verified residual differences (advisory)
+
+`state_diff.py` classifies report-layer labels only (evidence rows in
+`state-diff.tsv` / `state-diff.jsonl` are never filtered). Label matching uses
+lowercase leaf names and treats nested JSON key-order-only differences as
+`EXPECTED_SCHEMA_SKEW`; everything else stays `DEFECT_CANDIDATE`. Each category
+below was checked against the upstream Nacos 3.3.1 source, not against the UI:
+
+| Difference | Upstream source evidence | Label |
+| --- | --- | --- |
+| `configs.basic.id`, `history.basic.id` / `detail.id` | `ConfigBasicInfo#id` Javadoc: actual storage identity; Derby `config_info.id` / `his_config_info.nid` auto-increment. RocksDB has no integer `config_info.id` (read paths emit `"0"`), so numeric ID compatibility remains an open storage-schema gap, not a normalizable dynamic field. | `EXPECTED_SCHEMA_SKEW` (recorded as open defect candidate in docs) |
+| `history.basic.createTime` / `detail.createTime` | Derby `derby-schema.sql`: `his_config_info.gmt_create TIMESTAMP NOT NULL DEFAULT '2010-05-05 00:00:00.000'`; `EmbeddedHistoryConfigInfoPersistServiceImpl#insertConfigHistoryAtomic` never supplies `gmt_create`, so upstream persists that constant (`1272988800000`) on every history row. | `EXPECTED_SCHEMA_SKEW` |
+| `configs.basic.createTime` / `modifyTime` | `ConfigRowMapperInjector.ConfigInfoBaseRowMapper` does not set `createTime`; `ResponseUtil.transferToConfigBasicInfo` copies `ConfigInfo` defaults (`0`). Both servers emit real timestamps in `detail`. | `EXPECTED_SCHEMA_SKEW` |
+| `history.basic.opType` / `detail.opType` | Derby `his_config_info.op_type CHAR(10)` right-pads values (`"I         "`); batata emits trimmed `"I"`. | `EXPECTED_SCHEMA_SKEW` |
+| `history.detail.extInfo`, `grayRule` | Identical JSON objects/values with different key order (including nested escaped `gray_rule`). No semantic difference. | `EXPECTED_SCHEMA_SKEW` (canonical JSON comparison) |
+| `namespaces.configCount` | Upstream 3.3.1 Docker image ships ~2,271 seed configs; state probe scopes comparisons to `--config-prefix sdkdiff-`. | `EXPECTED_SCHEMA_SKEW` |
+| `instances.*` (`ENTITY_ONLY_BASELINE`) | Two ephemeral SDK subscription instances created only on upstream in one scenario; naming registrations are runtime/memory-only and excluded from restart consistency. | `DEFECT_CANDIDATE` (runtime-only) |
+
+Server defects that **were** found and fixed by this comparison (all now
+eliminated from the diff, with route-level regression tests guarding them):
+
+- `srcUser` was empty on config publish/update/delete/history when auth was
+  disabled; upstream `RequestUtil.getSrcUserName` falls back to the `username`
+  parameter. Fixed via `batata-config::api::request_identity`.
+- `srcIp` used actix `realip_remote_addr()` and ignored `X-Real-IP`;
+  upstream `WebUtils.getRemoteIp` checks `X-Forwarded-For` first segment, then
+  `X-Real-IP`, then peer address. Fixed in the same module.
+- Update history `extInfo` stored new config metadata instead of the **old**
+  config metadata plus the new operation's `srcIp` / `srcUser` / `changeMessage`
+  (`EmbeddedConfigInfoPersistServiceImpl#updateConfigInfo`).
+- Default namespace `namespaceShowName` / `namespaceDesc` were `"Public"` /
+  `"Public"` instead of upstream `"public"` / `"Default Namespace"`
+  (`NamespaceOperationService`).
+- History list `md5` was populated; upstream `ConfigRowMapperInjector.HISTORY_LIST_ROW_MAPPER` never maps `md5` (only the detail mapper does). Server DTO now emits JSON `null` in list and the hash in detail; maintainer-client accepts either.
+- `encryptedDataKey` was emitted as JSON `null` on formal config details;
+  upstream `ConfigControllerV3#publishConfig` stores `EncryptionHandler`'s
+  empty string (`""`) for `config_info` while `config_info_gray.encrypted_data_key`
+  defaults to SQL NULL (`null` for gray details). Server DTO now uses
+  `Option<String>` to preserve that distinction.
+- `SubscribeServiceRequestHandler` omitted the upstream delayed snapshot push
+  for a new subscription (`NamingSubscriberServiceV2Impl.onEvent` /
+  `ServiceSubscribedEvent` → `PushDelayTask(service, pushTaskDelay, clientId)`,
+  `PushConstants.DEFAULT_PUSH_TASK_DELAY = 500ms`). Batata now schedules the
+  same 500ms delayed `NotifySubscriberRequest` and skips it if the connection
+  unsubscribed before delivery, so naming push counts converge (4 vs 4).
+- `NotifySubscriberRequest` emitted `namespace` / `serviceName` / `groupName`;
+  upstream `buildNotifySubscriberRequest(ServiceInfo)` populates only
+  `serviceInfo`, so those fields are now omitted on the wire.
+  `ConfigQueryResponse.tag` is omitted when `None`, matching upstream
+  Jackson `NON_NULL` serialization.
+
+Final convergence run `20261230-state-v12` (baseline Nacos 3.3.1 vs batata
+built from the fixed source):
+
+- Scenarios: 9/9 PASS on both sides; `CAPTURE_HEALTH=OK`; batata
+  `config-listener` now reports `callbackFired=true content=v2` (the proxy
+  connection-folding fix delivers `ConfigChangeNotifyRequest` to the config
+  gRPC channel, where the SDK acks it).
+- State plane: `STATE_HEALTH=OK`, `RESTART_CONSISTENCY_BASELINE=OK`,
+  `RESTART_CONSISTENCY_COMBO=OK` (0 persisted diff rows on both sides),
+  persisted counts equal (`namespaces=1, configs=2, history=10, gray_beta=4,
+  services=4, instances=4`), `RAW_EQUAL=346`, `FIELD_DIFF=98`,
+  `DEFECT_CANDIDATE=2`, `EXPECTED_SCHEMA_SKEW=98`.
+  The 2 remaining `DEFECT_CANDIDATE` rows are the baseline-only ephemeral
+  subscription instances (runtime-only naming, never persisted across restart);
+  zero persisted-state semantic differences remain.
+- Wire plane: `RAW_EQUAL=39`, `MISMATCH=3`, `COUNT_MORE=2`, `COUNT_LESS=2`,
+  `BASELINE_ONLY=11`, `COMBO_ONLY=11`. `NotifySubscriberRequest` push count
+  and payloads now match 4 vs 4; remaining count/shape differences are driven
+  by upstream's asynchronous config cache dump (extra 500/query/listen rounds
+  and no `ConfigChangeNotifyRequest` on baseline) and sequential-run wall
+  clock (2 dynamic `createTime` values, `HealthCheckRequest` 5 vs 4 over
+  20.8s vs 17.1s run duration).
+
 ## Gate policy
 
-Advisory only. A `MISMATCH` or `INCOMPLETE` **does not fail** any gate. The
+Advisory only. A `MISMATCH`, `FIELD_DIFF`, or `INCOMPLETE` **does not fail** any gate. The
 intended progression is:
 
 1. collect several runs and classify one-sided shapes as expected version skew

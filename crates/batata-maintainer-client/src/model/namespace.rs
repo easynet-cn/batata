@@ -25,8 +25,8 @@ impl Default for Namespace {
     fn default() -> Self {
         Self {
             namespace: "public".to_string(),
-            namespace_show_name: "Public".to_string(),
-            namespace_desc: "Public Namespace".to_string(),
+            namespace_show_name: "public".to_string(),
+            namespace_desc: "Default Namespace".to_string(),
             quota: 200,
             config_count: 0,
             type_: 0,
@@ -43,7 +43,8 @@ mod tests {
         let ns = Namespace::default();
         let json = serde_json::to_string(&ns).unwrap();
         assert!(json.contains("\"namespace\":\"public\""));
-        assert!(json.contains("\"namespaceShowName\":\"Public\""));
+        assert!(json.contains("\"namespaceShowName\":\"public\""));
+        assert!(json.contains("\"namespaceDesc\":\"Default Namespace\""));
         assert!(json.contains("\"type\":0"));
 
         let deserialized: Namespace = serde_json::from_str(&json).unwrap();

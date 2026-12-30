@@ -93,7 +93,9 @@ fn gray_detail_from_storage(gray: batata_persistence::ConfigGrayStorageData) -> 
                 config_tags: String::new(),
             },
             content: gray.content,
-            encrypted_data_key: gray.encrypted_data_key,
+            // Upstream `config_info_gray.encrypted_data_key` defaults to NULL.
+            encrypted_data_key: (!gray.encrypted_data_key.is_empty())
+                .then_some(gray.encrypted_data_key),
             create_user: gray.src_user,
             create_ip: String::new(),
             schema: String::new(),
@@ -1423,6 +1425,12 @@ mod tests {
         assert!(empty_json.get("desc").is_some_and(|v| v.is_null()));
         assert!(empty_json.get("configTags").is_some_and(|v| v.is_null()));
         assert!(empty_json.get("schema").is_some_and(|v| v.is_null()));
+        assert!(
+            empty_json
+                .get("encryptedDataKey")
+                .is_some_and(|v| v.is_null()),
+            "upstream config_info_gray.encrypted_data_key defaults to NULL"
+        );
         assert_eq!(empty_json.get("appName"), Some(&serde_json::json!("")));
 
         // When inherited metadata is populated it must be flattened once, not

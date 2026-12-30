@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use actix_multipart::Multipart;
 use actix_web::{
-    HttpMessage, HttpRequest, HttpResponse, Responder, delete, get, http::StatusCode, post, put,
-    web,
+    HttpRequest, HttpResponse, Responder, delete, get, http::StatusCode, post, put, web,
 };
 use batata_api::config::ConfigCloneInfo;
 use batata_common::datetime::{DateTimeExt, Utc};
@@ -16,7 +15,6 @@ use futures::StreamExt;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use batata_common::IdentityContext;
 use batata_common::{DEFAULT_NAMESPACE_ID, default_page_no, default_page_size_small, is_valid};
 use batata_plugin::spi::{ConfigChangeRequest, ConfigPointcut, ExecuteType};
 use batata_server_common::{
@@ -25,6 +23,7 @@ use batata_server_common::{
 
 use crate::{
     api::config_model::{ConfigBasicInfo, ConfigDetailInfo, ConfigGrayInfo},
+    api::request_identity::{request_src_ip, request_src_user, resolve_src_user},
     model::{
         config::{ConfigForm, ConfigType, normalize_change_message},
         export::{ExportRequest, ImportRequest, ImportResult},
@@ -156,7 +155,11 @@ async fn get_config(req: HttpRequest, data: web::Data<AppState>) -> impl Respond
     let enc_svc = crate::service::encryption::get_encryption_provider(&data);
     let mut detail = ConfigDetailInfo::from(config);
     detail.content = enc_svc
-        .decrypt_if_needed(&data_id, &detail.content, &detail.encrypted_data_key)
+        .decrypt_if_needed(
+            &data_id,
+            &detail.content,
+            detail.encrypted_data_key.as_deref().unwrap_or(""),
+        )
         .await;
     model::common::Result::<ConfigDetailInfo>::http_success(detail)
 }
@@ -327,7 +330,7 @@ async fn create_config(
         .unwrap_or_default()
         .to_string();
 
-    let src_user = resolve_src_user(&req, config_form.src_user.take());
+    let src_user = resolve_src_user(&req, &body, config_form.src_user.take().as_deref());
     let src_ip = request_src_ip(&req);
 
     if let Err(resp) = validate_config_advance_info(
@@ -602,12 +605,8 @@ async fn update_config(
         .unwrap_or_default()
         .to_string();
 
-    let src_user = resolve_src_user(&req, config_form.src_user.take());
-    let src_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned();
+    let src_user = resolve_src_user(&req, &[], config_form.src_user.take().as_deref());
+    let src_ip = request_src_ip(&req);
 
     let desc = resolve_publish_desc(
         data.persistence(),
@@ -680,7 +679,7 @@ async fn delete_config(
     };
 
     let client_ip = request_src_ip(&req);
-    let src_user = request_src_user_from_identity(&req);
+    let src_user = request_src_user(&req, &body);
 
     // Upstream passes `tag` as the grayName argument to deleteConfig: a blank
     // tag removes the formal config, a non-blank tag removes the gray row
@@ -797,12 +796,8 @@ async fn import_config(
 
     let policy = params.get_policy();
 
-    let src_user = resolve_src_user(&req, params.src_user.clone());
-    let src_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned();
+    let src_user = resolve_src_user(&req, &[], params.src_user.as_deref());
+    let src_ip = request_src_ip(&req);
 
     let file_data = match read_import_upload(payload).await {
         Ok(data) => data,
@@ -956,16 +951,8 @@ async fn export_config(
     });
 
     // Execute ConfigChangePluginV2 Before hook for Export
-    let src_user_export = req
-        .extensions()
-        .get::<IdentityContext>()
-        .map(|ctx| ctx.username.clone())
-        .unwrap_or_default();
-    let src_ip_export = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned();
+    let src_user_export = request_src_user(&req, &[]);
+    let src_ip_export = request_src_ip(&req);
     let operator_export = if src_user_export.is_empty() {
         "anonymous"
     } else {
@@ -1484,30 +1471,6 @@ fn cas_md5_header(req: &HttpRequest) -> Option<String> {
         .map(str::to_string)
 }
 
-fn request_src_user_from_identity(req: &HttpRequest) -> String {
-    req.extensions()
-        .get::<IdentityContext>()
-        .map(|ctx| ctx.username.clone())
-        .unwrap_or_default()
-}
-
-/// Resolve `srcUser` with upstream `StringUtils.isBlank` semantics: a blank
-/// explicit value falls back to the authenticated identity (Nacos
-/// `ConfigControllerV3#publishConfig` / `#publishGray`).
-fn resolve_src_user(req: &HttpRequest, supplied: Option<String>) -> String {
-    match supplied {
-        Some(value) if !is_blank(&value) => value,
-        _ => request_src_user_from_identity(req),
-    }
-}
-
-fn request_src_ip(req: &HttpRequest) -> String {
-    req.connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned()
-}
-
 async fn decrypt_gray_for_response(
     data: &AppState,
     mut gray: ConfigGrayStorageData,
@@ -1644,7 +1607,9 @@ fn to_config_gray_info(gray: &ConfigGrayStorageData) -> ConfigGrayInfo {
                 config_tags: String::new(),
             },
             content: gray.content.clone(),
-            encrypted_data_key: gray.encrypted_data_key.clone(),
+            // Upstream `config_info_gray.encrypted_data_key` defaults to NULL.
+            encrypted_data_key: (!gray.encrypted_data_key.is_empty())
+                .then_some(gray.encrypted_data_key.clone()),
             create_user: gray.src_user.clone(),
             create_ip: String::new(),
             // config_info_gray has no schema column; upstream leaves it null
@@ -1957,7 +1922,7 @@ async fn publish_beta_config(
         form.group_name.clone()
     };
 
-    let src_user = resolve_src_user(&req, Some(form.src_user.clone()));
+    let src_user = resolve_src_user(&req, &[], Some(form.src_user.as_str()));
     let src_ip = request_src_ip(&req);
 
     let max_gray_count = data.configuration.config_gray_max_version_count();
@@ -2054,7 +2019,7 @@ async fn stop_beta_config(
     };
 
     let client_ip = request_src_ip(&req);
-    let src_user = request_src_user_from_identity(&req);
+    let src_user = request_src_user(&req, &body);
 
     if let Err(e) = data
         .persistence()
@@ -2237,7 +2202,7 @@ async fn publish_gray_config(
         Err(resp) => return resp,
     }
 
-    let src_user = resolve_src_user(&req, Some(form.src_user.clone()));
+    let src_user = resolve_src_user(&req, &[], Some(form.src_user.as_str()));
     let src_ip = request_src_ip(&req);
     let enc_svc = crate::service::encryption::get_encryption_provider(&data);
     let (enc_content, enc_key) = if form.encrypted_data_key.trim().is_empty() {
@@ -2297,7 +2262,7 @@ async fn publish_gray_config_extension(
     } else {
         form.group_name.clone()
     };
-    let src_user = resolve_src_user(&req, Some(form.src_user.clone()));
+    let src_user = resolve_src_user(&req, &[], Some(form.src_user.as_str()));
     let src_ip = request_src_ip(&req);
 
     let (gray_name, gray_type, rule_exp, priority) = if !form.beta_ips.is_empty() {
@@ -2447,7 +2412,7 @@ async fn stop_gray_config(
     // Upstream validates `grayName.trim()` but deletes the raw value.
 
     let client_ip = request_src_ip(&req);
-    let src_user = request_src_user_from_identity(&req);
+    let src_user = request_src_user(&req, &body);
 
     if let Err(e) = data
         .persistence()
@@ -2488,10 +2453,11 @@ fn parse_batch_delete_ids(values: &[String]) -> Vec<i64> {
     // three forms so SDK clients keep working on the upstream-aligned route.
     if values.len() == 1 {
         let raw = values[0].trim();
-        if raw.starts_with('[') && raw.ends_with(']') {
-            if let Ok(parsed) = serde_json::from_str::<Vec<i64>>(raw) {
-                return parsed;
-            }
+        if raw.starts_with('[')
+            && raw.ends_with(']')
+            && let Ok(parsed) = serde_json::from_str::<Vec<i64>>(raw)
+        {
+            return parsed;
         }
     }
     values
@@ -2532,16 +2498,8 @@ async fn batch_delete_config(
             .as_deref()
             .unwrap_or(""),
     );
-    let client_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned();
-    let src_user = req
-        .extensions()
-        .get::<IdentityContext>()
-        .map(|ctx| ctx.username.clone())
-        .unwrap_or_default();
+    let client_ip = request_src_ip(&req);
+    let src_user = request_src_user(&req, &[]);
 
     let persistence = data.persistence();
     // Upstream `ConfigControllerV3#deleteConfigs`: for each id, look up the
@@ -2755,12 +2713,8 @@ async fn clone_config(
         }
     }
 
-    let src_user = resolve_src_user(&req, params.src_user.clone());
-    let src_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or_default()
-        .to_owned();
+    let src_user = resolve_src_user(&req, &[], params.src_user.as_deref());
+    let src_ip = request_src_ip(&req);
 
     // Collect source config IDs
     let ids: Vec<i64> = clone_infos.iter().map(|c| c.config_id).collect();
@@ -3409,6 +3363,10 @@ mod tests {
         // Upstream `ConfigGrayInfo` schema is absent when not provided; Jackson
         // serializes null/absent and upstream IT asserts `!hasNonNull("schema")`.
         assert!(value.get("schema").is_none_or(|v| v.is_null()));
+        assert!(
+            value["encryptedDataKey"].is_null(),
+            "upstream config_info_gray.encrypted_data_key defaults to NULL: {value}"
+        );
     }
 
     #[test]

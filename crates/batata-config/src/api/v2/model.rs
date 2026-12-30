@@ -105,6 +105,10 @@ pub struct ConfigPublishParam {
     /// Source user (optional)
     #[serde(default)]
     pub src_user: Option<String>,
+    /// `username` fallback parameter used by upstream `RequestUtil.getSrcUserName`
+    /// when auth is disabled.
+    #[serde(default)]
+    pub username: Option<String>,
     /// Config tags (comma-separated, optional)
     #[serde(default)]
     pub config_tags: Option<String>,

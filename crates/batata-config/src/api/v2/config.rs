@@ -22,6 +22,7 @@ use batata_server_common::{
 // again with `RUST_LOG=batata_config=debug`.
 use tracing::{debug, warn};
 
+use crate::api::request_identity::{request_src_ip, resolve_src_user};
 use crate::model::config::{ConfigBasicInfo, normalize_change_message};
 use crate::service::notifier::ConfigChangeNotifier;
 
@@ -325,13 +326,16 @@ pub async fn publish_config(
     );
 
     // Extract client IP from request
-    let src_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or("unknown")
-        .to_string();
+    let src_ip = request_src_ip(&req);
 
-    let src_user = form.src_user.clone().unwrap_or_default();
+    let src_user = resolve_src_user(
+        &req,
+        &[],
+        form.src_user
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .or(form.username.as_deref()),
+    );
 
     // Read betaIps from request header instead of form body
     let beta_ips = req
@@ -628,11 +632,7 @@ pub async fn delete_config(
     );
 
     // Extract client IP from request
-    let src_ip = req
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or("unknown")
-        .to_string();
+    let src_ip = request_src_ip(&req);
 
     // Delete config using persistence service
     let persistence = data.persistence();

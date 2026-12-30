@@ -22,7 +22,8 @@ pub struct ConfigBasicInfo {
     pub group_name: String,
     /// The `data_id` field.
     pub data_id: String,
-    /// The `md5` field.
+    /// The `md5` field (null on upstream history list rows).
+    #[serde(default, with = "batata_api::serde_ext::nullable_string")]
     pub md5: String,
     /// The `type` field (null when unset upstream).
     #[serde(default, with = "batata_api::serde_ext::nullable_string")]
@@ -335,5 +336,16 @@ mod upstream_null_field_contract_tests {
         );
         assert_eq!(decoded.data.page_items[0].src_user, "nacos");
         assert_eq!(decoded.data.page_items[0].config_basic_info.r#type, "");
+    }
+
+    #[test]
+    fn history_list_page_accepts_upstream_null_md5() {
+        // Upstream ConfigRowMapperInjector.HISTORY_LIST_ROW_MAPPER does not
+        // set md5, so Jackson emits `"md5": null` on history list rows.
+        let upstream = r#"{"code":0,"message":"success","data":{"totalCount":1,"pageNumber":1,"pagesAvailable":1,"pageItems":[{"id":"196","namespaceId":"public","groupName":"DEFAULT_GROUP","dataId":"sdkdiff-curated-metadata","md5":null,"type":null,"appName":"","createTime":1272988800000,"modifyTime":1798585112411,"desc":null,"configTags":null,"srcIp":"203.0.113.9","srcUser":"sdkdiff-state-probe","opType":"I         ","publishType":"formal"}]}}"#;
+        let decoded: ApiResponse<Page<ConfigHistoryBasicInfo>> = serde_json::from_str(upstream)
+            .expect("upstream null-md5 history list must deserialize");
+        assert_eq!(decoded.data.page_items[0].config_basic_info.md5, "");
+        assert_eq!(decoded.data.page_items[0].op_type, "I         ");
     }
 }

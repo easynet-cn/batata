@@ -6,10 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use batata_common::DEFAULT_NAMESPACE_ID;
 use batata_persistence::entity::tenant_info;
-/// Default namespace display name
-pub const DEFAULT_NAMESPACE_SHOW_NAME: &str = "Public";
-/// Default namespace description
-pub const DEFAULT_NAMESPACE_DESCRIPTION: &str = "Public Namespace";
+/// Default namespace display name (upstream `NamespaceOperationService`)
+pub const DEFAULT_NAMESPACE_SHOW_NAME: &str = "public";
+/// Default namespace description (upstream `NamespaceOperationService`)
+pub const DEFAULT_NAMESPACE_DESCRIPTION: &str = "Default Namespace";
 /// Default namespace quota
 pub const DEFAULT_NAMESPACE_QUOTA: i32 = 200;
 
@@ -96,7 +96,8 @@ mod tests {
     fn test_namespace_default() {
         let ns = Namespace::default();
         assert_eq!(ns.namespace, "public");
-        assert_eq!(ns.namespace_show_name, "Public");
+        assert_eq!(ns.namespace_show_name, "public");
+        assert_eq!(ns.namespace_desc, "Default Namespace");
         assert_eq!(ns.quota, 200);
         assert_eq!(ns.config_count, 0);
     }

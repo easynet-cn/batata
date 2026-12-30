@@ -650,35 +650,50 @@ impl ConfigPersistence for EmbeddedPersistService {
             modified_time: now,
         };
 
-        // Build ext_info JSON with upstream keys (consistent with DB mode).
-        let mut ext_info: serde_json::Value =
-            serde_json::from_str(&crate::model::build_formal_ext_info(
-                r#type,
-                config_tags,
-                effect,
-                src_user,
-                desc,
-                r#use,
-                schema,
-            ))
-            .unwrap_or_default();
+        // Upstream inserts a "U" history row from the OLD ConfigAllInfo
+        // (content, md5, appName, encryptedDataKey, ext_info) plus the new
+        // operation's srcIp/srcUser/changeMessage. See upstream
+        // `EmbeddedConfigInfoPersistServiceImpl#updateConfigInfo`.
+        let (history_content, history_md5, history_app, history_enc_key, mut ext_info) =
+            if is_update && let Some(ref ex) = existing {
+                let old_ext = crate::model::build_formal_ext_info(
+                    ex["config_type"].as_str().unwrap_or(""),
+                    ex["config_tags"].as_str().unwrap_or(""),
+                    ex["effect"].as_str().unwrap_or(""),
+                    ex["src_user"].as_str().unwrap_or(""),
+                    ex["desc"].as_str().unwrap_or(""),
+                    ex["use"].as_str().unwrap_or(""),
+                    ex["schema"].as_str().unwrap_or(""),
+                );
+                (
+                    ex["content"].as_str().unwrap_or("").to_string(),
+                    ex["md5"].as_str().unwrap_or("").to_string(),
+                    ex["app_name"].as_str().unwrap_or("").to_string(),
+                    ex["encrypted_data_key"].as_str().unwrap_or("").to_string(),
+                    serde_json::from_str::<serde_json::Value>(&old_ext).unwrap_or_default(),
+                )
+            } else {
+                (
+                    content.to_string(),
+                    md5_val.clone(),
+                    app_name.to_string(),
+                    encrypted_data_key.to_string(),
+                    serde_json::from_str(&crate::model::build_formal_ext_info(
+                        r#type,
+                        config_tags,
+                        effect,
+                        src_user,
+                        desc,
+                        r#use,
+                        schema,
+                    ))
+                    .unwrap_or_default(),
+                )
+            };
         if let Some(message) = change_message {
             ext_info["change_message"] = serde_json::Value::String(message.to_string());
         }
         let ext_info = ext_info.to_string();
-
-        // For update, record the OLD content in history (before change)
-        let (history_content, history_md5) = if is_update {
-            if let Some(ref ex) = existing {
-                let old_content = ex["content"].as_str().unwrap_or("");
-                let old_md5 = ex["md5"].as_str().unwrap_or("");
-                (old_content.to_string(), old_md5.to_string())
-            } else {
-                (content.to_string(), md5_val.clone())
-            }
-        } else {
-            (content.to_string(), md5_val.clone())
-        };
 
         let history_id = Self::generate_history_id();
         let op_type = if is_update { "U" } else { "I" };
@@ -691,14 +706,14 @@ impl ConfigPersistence for EmbeddedPersistService {
             tenant: tenant_id.to_string(),
             content: history_content,
             md5: history_md5,
-            app_name: app_name.to_string(),
+            app_name: history_app,
             src_user: Some(src_user.to_string()),
             src_ip: Some(src_ip.to_string()),
             op_type: op_type.to_string(),
             publish_type: "formal".to_string(),
             gray_name: String::new(),
             ext_info,
-            encrypted_data_key: encrypted_data_key.to_string(),
+            encrypted_data_key: history_enc_key,
             created_time: now,
             modified_time: now,
         };
@@ -2336,6 +2351,73 @@ mod tests {
             ext["change_message"],
             serde_json::json!("rollback after incident")
         );
+    }
+
+    /// Upstream `updateConfigInfo` inserts the "U" history row from the OLD
+    /// `ConfigAllInfo` metadata, adding only the new operation's srcIp/srcUser
+    /// and `change_message`.
+    #[tokio::test]
+    async fn test_update_history_ext_info_uses_old_metadata() {
+        let (svc, _tmp) = create_test_service().await;
+        svc.config_create_or_update_with_change_message(
+            "hist-ext-test",
+            "G",
+            "T",
+            "v1",
+            "old-app",
+            "alice",
+            "198.51.100.1",
+            "tag-alpha,tag-beta",
+            "old desc",
+            "",
+            "",
+            "text",
+            "",
+            "",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        svc.config_create_or_update_with_change_message(
+            "hist-ext-test",
+            "G",
+            "T",
+            "v2",
+            "new-app",
+            "bob",
+            "203.0.113.9",
+            "tag-alpha",
+            "new desc",
+            "",
+            "",
+            "json",
+            "",
+            "",
+            None,
+            Some("update msg"),
+        )
+        .await
+        .unwrap();
+
+        let page = svc
+            .config_history_search_page("hist-ext-test", "G", "T", 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.total_count, 2);
+        let update = &page.page_items[0];
+        assert_eq!(update.op_type, "U");
+        assert_eq!(update.content, "v1");
+        assert_eq!(update.md5, crate::content_md5("v1"));
+        assert_eq!(update.app_name, "old-app");
+        assert_eq!(update.src_user, "bob");
+        assert_eq!(update.src_ip, "203.0.113.9");
+        let ext: serde_json::Value = serde_json::from_str(&update.ext_info).expect("ext_info JSON");
+        assert_eq!(ext["c_desc"], "old desc");
+        assert_eq!(ext["config_tags"], "tag-alpha,tag-beta");
+        assert_eq!(ext["src_user"], "alice");
+        assert_eq!(ext["type"], "text");
+        assert_eq!(ext["change_message"], "update msg");
     }
 
     // ==================== Config Gray Tests ====================
