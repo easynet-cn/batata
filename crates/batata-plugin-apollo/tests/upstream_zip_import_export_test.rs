@@ -15,6 +15,7 @@ use batata_plugin_apollo::service::config_zip_service::{
 fn item(key: &str, value: &str) -> ItemDTO {
     ItemDTO {
         id: None,
+        namespace_id: None,
         key: key.to_string(),
         value: value.to_string(),
         r#type: Some(0),

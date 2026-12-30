@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
 use crate::api::dto::{ConfigChangeContent, ItemChangeSets, ItemDTO, ItemPair};
-use crate::persistence::shared::{StoredCommit, StoredItem};
-use crate::persistence::traits::{
-    ApolloPersistenceService, CommitPersistence, ItemPersistence, NamespacePersistence,
-};
+use crate::persistence::shared::StoredItem;
+use crate::persistence::traits::{ApolloPersistenceService, ItemPersistence, NamespacePersistence};
+use crate::service::commit_service::CommitService;
 use batata_common::datetime::{DateTimeExt, Utc};
 
 /// Represents the `ItemSetService` entity.
@@ -136,26 +135,15 @@ impl ItemSetService {
             }
         }
 
-        if content.has_content() {
-            let change_sets_json = serde_json::to_string(&content)?;
-
-            let commit_stored = StoredCommit {
-                id: 0,
-                change_sets: change_sets_json,
-                app_id: app_id.to_string(),
-                cluster_name: cluster_name.to_string(),
-                namespace_name: namespace_name.to_string(),
-                comment: None,
-                is_deleted: false,
-                deleted_at: 0,
-                data_change_created_by: operator,
-                data_change_created_time: now,
-                data_change_last_modified_by: None,
-                data_change_last_time: None,
-            };
-
-            <dyn CommitPersistence>::create(&self.persistence, commit_stored).await?;
-        }
+        CommitService::record_change_sets(
+            &self.persistence,
+            app_id,
+            cluster_name,
+            namespace_name,
+            &content,
+            &operator,
+        )
+        .await?;
 
         Ok(())
     }

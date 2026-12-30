@@ -127,6 +127,9 @@ def baseline(sql_dir: str) -> str:
       hostname: config
     depends_on:
       mysql: {{ condition: service_healthy }}
+    # Direct host port for the persisted-state probe (bypasses the proxy).
+    ports:
+      - "127.0.0.1:${{APOLLO_CONFIG_DIRECT_PORT:-19240}}:8080"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/health"]
       interval: 5s
@@ -146,6 +149,9 @@ def baseline(sql_dir: str) -> str:
       hostname: admin
     depends_on:
       mysql: {{ condition: service_healthy }}
+    # Direct host port for the persisted-state probe (bypasses the proxy).
+    ports:
+      - "127.0.0.1:${{APOLLO_ADMIN_DIRECT_PORT:-19241}}:8090"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8090/health"]
       interval: 5s
@@ -203,6 +209,11 @@ def batata() -> str:
       - --batata.core.auth.admin.enabled=false
       - --batata.core.auth.console.enabled=false
       - --batata.tls.enabled=false
+    # Direct host ports for the persisted-state probe (bypasses the proxy).
+    # Batata serves config/admin/portal on one port, so both map to 8080.
+    ports:
+      - "127.0.0.1:${{APOLLO_CONFIG_DIRECT_PORT:-19240}}:8080"
+      - "127.0.0.1:${{APOLLO_ADMIN_DIRECT_PORT:-19241}}:8080"
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8080/services/config"]
       interval: 5s

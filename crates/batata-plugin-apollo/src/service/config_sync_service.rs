@@ -385,6 +385,7 @@ impl ConfigSyncService {
                 .filter(|i| !i.is_deleted)
                 .map(|i| ItemDTO {
                     id: Some(i.id),
+                    namespace_id: Some(i.namespace_id),
                     key: i.key,
                     value: i.value,
                     r#type: Some(i.r#type),

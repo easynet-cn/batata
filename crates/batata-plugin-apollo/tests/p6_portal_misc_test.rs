@@ -11,6 +11,7 @@ use batata_plugin_apollo::service::{AppService, ConfigSyncService, ItemService, 
 fn item(k: &str, v: &str) -> ItemDTO {
     ItemDTO {
         id: None,
+        namespace_id: None,
         key: k.into(),
         value: v.into(),
         r#type: None,

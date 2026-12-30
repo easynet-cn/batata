@@ -15,6 +15,7 @@ use batata_plugin_apollo::service::{
 fn item(k: &str, v: &str) -> ItemDTO {
     ItemDTO {
         id: None,
+        namespace_id: None,
         key: k.into(),
         value: v.into(),
         r#type: None,
@@ -128,11 +129,31 @@ async fn item006_deleted_items_are_scoped_to_latest_release() {
     assert_eq!(deleted.len(), 1, "k1 was deleted after the publish");
     assert_eq!(deleted[0]["key"], "k1");
 
-    // Publishing again moves the boundary forward, so nothing is "deleted since".
+    // Publishing again in the same second keeps the deletion in scope: upstream
+    // compares second-precision MySQL DATETIME columns inclusively
+    // (`data_change_created_time >= releaseTime`).
     ReleaseService::new(p.clone())
         .publish(&app_id, "default", ns, "r2", None, "t", false)
         .await
         .unwrap();
+    let resp = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    let deleted = body.as_array().expect("items/deleted returns an array");
+    assert_eq!(
+        deleted.len(),
+        1,
+        "same-second publish does not exclude the deletion (upstream DATETIME granularity)"
+    );
+
+    // Once the latest release is strictly in a later second, the delete is
+    // before the boundary and nothing is "deleted since".
+    use batata_plugin_apollo::persistence::traits::ReleasePersistence;
+    let releases = ReleasePersistence::list_active(&p, &app_id, "default", ns)
+        .await
+        .unwrap();
+    let mut latest = releases.into_iter().next().unwrap();
+    latest.data_change_created_time += 2_000;
+    ReleasePersistence::update(&p, latest).await.unwrap();
     let resp = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
     let body: serde_json::Value = test::read_body_json(resp).await;
     let deleted = body.as_array().expect("items/deleted returns an array");

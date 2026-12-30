@@ -79,6 +79,7 @@ async fn p5_batch2_end_to_end_in_process() {
         .unwrap();
     let item = |k: &str, v: &str| ItemDTO {
         id: None,
+        namespace_id: None,
         key: k.into(),
         value: v.into(),
         r#type: None,

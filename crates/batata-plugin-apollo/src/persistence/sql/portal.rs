@@ -71,9 +71,9 @@ impl AppNamespacePersistence for SqlApolloPersistence {
             comment: Set(dto.comment),
             is_deleted: Set(false),
             deleted_at: Set(0),
-            data_change_created_by: Set(created_by),
+            data_change_created_by: Set(created_by.clone()),
             data_change_created_time: Set(now),
-            data_change_last_modified_by: Set(None),
+            data_change_last_modified_by: Set(Some(created_by)),
             data_change_last_time: Set(Some(now)),
             ..Default::default()
         };
@@ -1223,7 +1223,7 @@ impl ReleaseHistoryPersistence for SqlApolloPersistence {
             deleted_at: Set(0),
             data_change_created_by: Set(operator.to_string()),
             data_change_created_time: Set(now),
-            data_change_last_modified_by: Set(None),
+            data_change_last_modified_by: Set(Some(operator.to_string())),
             data_change_last_time: Set(Some(now)),
             ..Default::default()
         };

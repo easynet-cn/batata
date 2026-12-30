@@ -55,7 +55,9 @@ async fn seed_namespaces(p: Arc<dyn ApolloPersistenceService>, app_id: &str) {
                 is_public: false,
                 comment: String::new(),
                 data_change_created_by: Some("tester".into()),
+                data_change_last_modified_by: None,
                 data_change_created_time: None,
+                data_change_last_time: None,
             },
         )
         .await

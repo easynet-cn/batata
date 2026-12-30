@@ -78,13 +78,18 @@ pub struct NamespaceDTO {
     pub cluster_name: String,
     /// The `namespace_name` field.
     pub namespace_name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // Upstream `NamespaceDTO` (apollo-common) has only id/appId/clusterName/
+    // namespaceName plus BaseDTO fields; `format`, `isPublic` and `comment`
+    // belong to `AppNamespaceDTO`. Keep them deserializable for internal
+    // callers that pass namespace traits into NamespaceService::create, but
+    // never emit them on the wire.
+    #[serde(skip_serializing)]
     /// The `format` field.
     pub format: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     /// The `is_public` field.
     pub is_public: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing)]
     /// The `comment` field.
     pub comment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -114,6 +119,9 @@ pub struct ItemDTO {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// The `id` field.
     pub id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Upstream `ItemDTO.namespaceId`: namespace pk this item belongs to.
+    pub namespace_id: Option<i64>,
     /// The `key` field.
     pub key: String,
     /// The `value` field.
@@ -171,17 +179,24 @@ pub struct ReleaseDTO {
     /// The `configurations` field.
     pub configurations: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    /// The `release_id` field.
-    pub release_id: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `is_abandoned` field.
     pub is_abandoned: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// The `data_change_created_by` field.
     pub data_change_created_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// The `data_change_last_modified_by` field.
+    pub data_change_last_modified_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `data_change_created_time` field.
     pub data_change_created_time: Option<String>,
+    #[serde(
+        rename = "dataChangeLastModifiedTime",
+        alias = "dataChangeLastTime",
+        skip_serializing_if = "Option::is_none"
+    )]
+    /// The `data_change_last_time` field.
+    pub data_change_last_time: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -315,8 +330,18 @@ pub struct CommitDTO {
     /// The `data_change_created_by` field.
     pub data_change_created_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// The `data_change_last_modified_by` field.
+    pub data_change_last_modified_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `data_change_created_time` field.
     pub data_change_created_time: Option<String>,
+    #[serde(
+        rename = "dataChangeLastModifiedTime",
+        alias = "dataChangeLastTime",
+        skip_serializing_if = "Option::is_none"
+    )]
+    /// The `data_change_last_time` field.
+    pub data_change_last_time: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,8 +488,18 @@ pub struct ReleaseHistoryDTO {
     /// The `data_change_created_by` field.
     pub data_change_created_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// The `data_change_last_modified_by` field.
+    pub data_change_last_modified_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `data_change_created_time` field.
     pub data_change_created_time: Option<String>,
+    #[serde(
+        rename = "dataChangeLastModifiedTime",
+        alias = "dataChangeLastTime",
+        skip_serializing_if = "Option::is_none"
+    )]
+    /// The `data_change_last_time` field.
+    pub data_change_last_time: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -488,8 +523,18 @@ pub struct AppNamespaceDTO {
     /// The `data_change_created_by` field.
     pub data_change_created_by: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    /// The `data_change_last_modified_by` field.
+    pub data_change_last_modified_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `data_change_created_time` field.
     pub data_change_created_time: Option<String>,
+    #[serde(
+        rename = "dataChangeLastModifiedTime",
+        alias = "dataChangeLastTime",
+        skip_serializing_if = "Option::is_none"
+    )]
+    /// The `data_change_last_time` field.
+    pub data_change_last_time: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1240,8 +1285,48 @@ mod serde_naming_contract {
             object.get("namespaceName").and_then(|v| v.as_str()),
             Some("application")
         );
-        assert_eq!(object.get("isPublic").and_then(|v| v.as_bool()), Some(true));
+        // Upstream `NamespaceDTO` has no `format`/`isPublic`/`comment`: those
+        // belong to `AppNamespaceDTO` and must never leak on the wire.
+        assert!(!object.contains_key("isPublic"));
+        assert!(!object.contains_key("format"));
+        assert!(!object.contains_key("comment"));
         assert!(!object.contains_key("public"));
+    }
+
+    #[test]
+    fn upstream_dto_field_shapes_are_preserved() {
+        let release = ReleaseDTO {
+            id: Some(7),
+            release_key: "rk".into(),
+            name: "r".into(),
+            comment: None,
+            app_id: "a".into(),
+            cluster_name: "default".into(),
+            namespace_name: "application".into(),
+            configurations: Some("{}".into()),
+            is_abandoned: Some(false),
+            data_change_created_by: Some("alice".into()),
+            data_change_last_modified_by: Some("alice".into()),
+            data_change_created_time: Some("t1".into()),
+            data_change_last_time: Some("t2".into()),
+        };
+        let value = serde_json::to_value(&release).unwrap();
+        assert!(
+            !value.as_object().unwrap().contains_key("releaseId"),
+            "upstream ReleaseDTO has no releaseId"
+        );
+        assert_eq!(value["dataChangeLastModifiedBy"], json!("alice"));
+        assert_eq!(value["dataChangeLastModifiedTime"], json!("t2"));
+
+        let item: ItemDTO = serde_json::from_value(json!({
+            "id": 3, "namespaceId": 66, "key": "k", "value": "v"
+        }))
+        .unwrap();
+        assert_eq!(item.namespace_id, Some(66));
+        assert_eq!(
+            serde_json::to_value(&item).unwrap()["namespaceId"],
+            json!(66)
+        );
     }
 
     #[test]
@@ -1284,14 +1369,14 @@ mod serde_naming_contract {
                 "ReleaseDTO",
                 json!({"releaseKey":"rk","name":"n","appId":"a","clusterName":"c","namespaceName":"ns"}),
                 true,
-                false,
+                true,
             ),
             ("ClusterDTO", json!({"name":"c","appId":"a"}), true, true),
             (
                 "CommitDTO",
                 json!({"changeSets":"{}","appId":"a","clusterName":"c","namespaceName":"ns"}),
                 true,
-                false,
+                true,
             ),
             (
                 "GrayReleaseRuleDTO",
@@ -1321,13 +1406,13 @@ mod serde_naming_contract {
                 "ReleaseHistoryDTO",
                 json!({"appId":"a","clusterName":"c","namespaceName":"ns","branchName":"b","releaseId":2,"previousReleaseId":1,"operation":1,"operationContext":{}}),
                 true,
-                false,
+                true,
             ),
             (
                 "AppNamespaceDTO",
                 json!({"name":"n","appId":"a","format":"properties","isPublic":true,"comment":""}),
                 true,
-                false,
+                true,
             ),
             (
                 "InstanceConfigDTO",
@@ -1529,19 +1614,31 @@ mod serde_naming_contract {
     }
 
     #[test]
-    fn all_seven_data_change_last_time_aliases_are_accepted() {
+    fn all_eleven_data_change_last_time_aliases_are_accepted() {
         let aliased: Vec<_> = base_field_dtos()
             .into_iter()
             .filter(|(_, _, _, has_last)| *has_last)
             .collect();
-        assert_eq!(aliased.len(), 7, "upstream audit identified seven aliases");
+        assert_eq!(
+            aliased.len(),
+            11,
+            "upstream audit identified eleven aliases"
+        );
         for (name, mut fixture, _, _) in aliased {
             fixture["dataChangeLastTime"] = json!("legacy-time");
             let out = match name {
                 "AppDTO" => assert_base_fields::<AppDTO>(name, fixture, false, false),
                 "NamespaceDTO" => assert_base_fields::<NamespaceDTO>(name, fixture, false, false),
                 "ItemDTO" => assert_base_fields::<ItemDTO>(name, fixture, false, false),
+                "ReleaseDTO" => assert_base_fields::<ReleaseDTO>(name, fixture, false, false),
                 "ClusterDTO" => assert_base_fields::<ClusterDTO>(name, fixture, false, false),
+                "CommitDTO" => assert_base_fields::<CommitDTO>(name, fixture, false, false),
+                "ReleaseHistoryDTO" => {
+                    assert_base_fields::<ReleaseHistoryDTO>(name, fixture, false, false)
+                }
+                "AppNamespaceDTO" => {
+                    assert_base_fields::<AppNamespaceDTO>(name, fixture, false, false)
+                }
                 "InstanceDTO" => assert_base_fields::<InstanceDTO>(name, fixture, false, false),
                 "InstanceConfigDTO" => {
                     assert_base_fields::<InstanceConfigDTO>(name, fixture, false, false)
@@ -1633,7 +1730,7 @@ mod serde_naming_contract {
     fn source_guard_keeps_alias_and_rename_attributes_intact() {
         let source = include_str!("dto.rs");
         let alias_count = source.matches("alias = \"dataChangeLastTime\"").count();
-        assert_eq!(alias_count, 7, "seven DTOs must keep the legacy alias");
+        assert_eq!(alias_count, 11, "eleven DTOs must keep the legacy alias");
         assert_eq!(
             source
                 .matches("#[serde(rename = \"enabled\", alias = \"isEnabled\")]")

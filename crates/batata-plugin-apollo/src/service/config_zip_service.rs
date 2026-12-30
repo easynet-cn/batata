@@ -126,6 +126,7 @@ pub fn parse_config_items(content: &str) -> anyhow::Result<Vec<ItemDTO>> {
             }
             Some(ItemDTO {
                 id: None,
+                namespace_id: None,
                 key: key.to_string(),
                 value: line[sep + 1..].trim().to_string(),
                 r#type: Some(0),
@@ -508,6 +509,7 @@ mod tests {
     fn item(key: &str, value: &str) -> ItemDTO {
         ItemDTO {
             id: None,
+            namespace_id: None,
             key: key.to_string(),
             value: value.to_string(),
             r#type: Some(0),

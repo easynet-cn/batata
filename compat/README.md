@@ -13,7 +13,7 @@ compat/
 ├── README.md          # This file: harness index and conventions
 ├── apollo/
 │   ├── sdk-ab/        # Apollo Java SDK behaviour A/B vs upstream (advisory)
-│   └── sdk-diff/      # Apollo HTTP wire A/B via recording proxy (advisory)
+│   └── sdk-diff/      # Apollo HTTP wire + persisted-state A/B (advisory)
 ├── consul/
 │   ├── sdk-ab/        # Consul Go SDK behaviour A/B vs upstream (advisory)
 │   └── sdk-diff/      # Consul HTTP wire + persisted-state A/B (advisory)
@@ -69,7 +69,9 @@ compat/
   (configservice + adminservice + portal + MySQL) and batata under an
   auth-off-equivalent profile, producing per-case behaviour A/B. Advisory/
   report-only (not a CI gate). See its [README](apollo/sdk-ab/README.md).
-- [`compat/apollo/sdk-diff/`](apollo/sdk-diff/) — runs the same suite through a
-  dumb HTTP recording proxy on both sides and diffs the captured wire with an
-  Apollo-specific normalization profile. Advisory/report-only. See its
+- [`compat/apollo/sdk-diff/`](apollo/sdk-diff/) — runs the same suite plus
+  curated deterministic state scenarios through a dumb HTTP recording proxy,
+  diffs the captured wire with an Apollo-specific normalization profile, and
+  compares persisted terminal state directly (zero-filter field diff +
+  pre/post-restart consistency). Advisory/report-only. See its
   [README](apollo/sdk-diff/README.md).

@@ -50,9 +50,9 @@ impl NamespaceService {
             comment: dto.comment,
             is_deleted: false,
             deleted_at: 0,
-            data_change_created_by: created_by,
+            data_change_created_by: created_by.clone(),
             data_change_created_time: now,
-            data_change_last_modified_by: dto.data_change_last_modified_by,
+            data_change_last_modified_by: dto.data_change_last_modified_by.or(Some(created_by)),
             data_change_last_time: Some(now),
         };
 

@@ -345,7 +345,9 @@ async fn create_app_namespace(
         is_public: req.is_public,
         comment: req.comment.clone(),
         data_change_created_by: Some(req.data_change_created_by.clone()),
+        data_change_last_modified_by: None,
         data_change_created_time: None,
+        data_change_last_time: None,
     };
 
     match app_ns_service.create(app_ns_dto).await {
@@ -535,6 +537,7 @@ async fn create_item(
     let req = body.into_inner();
     let item_dto = ItemDTO {
         id: None,
+        namespace_id: None,
         key: req.key,
         value: req.value,
         r#type: Some(req.r#type),
@@ -578,6 +581,7 @@ async fn update_item(
             let item_id = item.id.unwrap_or(0);
             let item_dto = ItemDTO {
                 id: Some(item_id),
+                namespace_id: None,
                 key: req.key,
                 value: req.value,
                 r#type: Some(req.r#type),
@@ -687,6 +691,7 @@ async fn openapi_batch_create_items(
         }
         let dto = ItemDTO {
             id: None,
+            namespace_id: None,
             key: req.key,
             value: req.value,
             r#type: Some(req.r#type),
@@ -762,6 +767,7 @@ async fn openapi_batch_update_items(
         };
         let dto = ItemDTO {
             id: existing.id,
+            namespace_id: None,
             key: req.key,
             value: req.value,
             r#type: Some(req.r#type),
@@ -1525,6 +1531,7 @@ async fn merge_branch(
             .into_iter()
             .map(|item| ItemDTO {
                 id: None,
+                namespace_id: None,
                 key: item.key,
                 value: item.value,
                 r#type: Some(item.r#type),
@@ -4906,6 +4913,7 @@ async fn openapi_put_encoded_item(
         .unwrap_or_else(|| "apollo".into());
     let create_dto = crate::api::dto::ItemDTO {
         id: None,
+        namespace_id: None,
         key: key.clone(),
         value: dto.value.clone(),
         r#type: None,
@@ -5055,6 +5063,7 @@ async fn openapi_bulk_update_items_by_text(
     for (it, new_value) in &updates {
         let mut dto = crate::api::dto::ItemDTO {
             id: it.id,
+            namespace_id: it.namespace_id,
             key: it.key.clone(),
             value: new_value.clone(),
             r#type: it.r#type,
@@ -5084,6 +5093,7 @@ async fn openapi_bulk_update_items_by_text(
                 &ns_name,
                 crate::api::dto::ItemDTO {
                     id: None,
+                    namespace_id: None,
                     key: k.clone(),
                     value: v.clone(),
                     r#type: None,
@@ -5163,6 +5173,7 @@ async fn openapi_revert_items(
             Some(v) if v != &it.value => {
                 let mut dto = crate::api::dto::ItemDTO {
                     id: it.id,
+                    namespace_id: it.namespace_id,
                     key: it.key.clone(),
                     value: v.clone(),
                     r#type: it.r#type,
@@ -5194,6 +5205,7 @@ async fn openapi_revert_items(
                     &ns_name,
                     crate::api::dto::ItemDTO {
                         id: None,
+                        namespace_id: None,
                         key: k.clone(),
                         value: v.clone(),
                         r#type: None,

@@ -1,11 +1,12 @@
 use std::sync::Arc;
 
-use crate::api::dto::{ConfigChangeContent, ItemDTO};
+use crate::api::dto::{ConfigChangeContent, ItemDTO, ItemPair};
 use crate::persistence::shared::StoredItem;
 use crate::persistence::traits::{
     ApolloPersistenceService, CommitPersistence, ItemPersistence, NamespacePersistence,
     ReleasePersistence,
 };
+use crate::service::commit_service::{CommitService, parse_upstream_change_sets};
 use batata_common::datetime::{DateTimeExt, Utc};
 
 /// Represents the `ItemService` entity.
@@ -77,12 +78,26 @@ impl ItemService {
             deleted_at: 0,
             data_change_created_by: created_by,
             data_change_created_time: now,
-            data_change_last_modified_by: Some(modified_by),
+            data_change_last_modified_by: Some(modified_by.clone()),
             data_change_last_time: Some(now),
         };
 
         let created = ItemPersistence::create(&self.persistence, stored).await?;
-        Ok(created.into())
+        let dto: ItemDTO = created.into();
+        let content = ConfigChangeContent {
+            create_items: vec![dto.clone()],
+            ..Default::default()
+        };
+        CommitService::record_change_sets(
+            &self.persistence,
+            app_id,
+            cluster_name,
+            namespace_name,
+            &content,
+            &modified_by,
+        )
+        .await?;
+        Ok(dto)
     }
 
     /// Returns the requested value.
@@ -170,6 +185,7 @@ impl ItemService {
             .or_else(|| dto.data_change_created_by.clone().filter(|s| !s.is_empty()))
             .unwrap_or_else(|| stored.data_change_created_by.clone());
 
+        let old_item: ItemDTO = stored.clone().into();
         let updated_stored = StoredItem {
             id: stored.id,
             namespace_id: stored.namespace_id,
@@ -186,12 +202,31 @@ impl ItemService {
             deleted_at: stored.deleted_at,
             data_change_created_by: stored.data_change_created_by,
             data_change_created_time: stored.data_change_created_time,
-            data_change_last_modified_by: Some(modified_by),
+            data_change_last_modified_by: Some(modified_by.clone()),
             data_change_last_time: Some(now),
         };
 
         let updated = ItemPersistence::update(&self.persistence, updated_stored).await?;
-        Ok(updated.into())
+        let dto: ItemDTO = updated.into();
+        // Upstream `ConfigChangeContentBuilder.updateItem` records a pair only
+        // when the value actually changed.
+        let mut content = ConfigChangeContent::default();
+        if old_item.value != dto.value {
+            content.update_items.push(ItemPair {
+                old_item,
+                new_item: dto.clone(),
+            });
+        }
+        CommitService::record_change_sets(
+            &self.persistence,
+            app_id,
+            cluster_name,
+            namespace_name,
+            &content,
+            &modified_by,
+        )
+        .await?;
+        Ok(dto)
     }
 
     /// Updates an existing resource.
@@ -229,6 +264,7 @@ impl ItemService {
             .or_else(|| dto.data_change_created_by.clone().filter(|s| !s.is_empty()))
             .unwrap_or_else(|| stored.data_change_created_by.clone());
 
+        let old_item: ItemDTO = stored.clone().into();
         let updated_stored = StoredItem {
             id: stored.id,
             namespace_id: stored.namespace_id,
@@ -245,17 +281,56 @@ impl ItemService {
             deleted_at: stored.deleted_at,
             data_change_created_by: stored.data_change_created_by,
             data_change_created_time: stored.data_change_created_time,
-            data_change_last_modified_by: Some(modified_by),
+            data_change_last_modified_by: Some(modified_by.clone()),
             data_change_last_time: Some(now),
         };
 
         let updated = ItemPersistence::update(&self.persistence, updated_stored).await?;
-        Ok(updated.into())
+        let dto: ItemDTO = updated.into();
+        // Upstream `ConfigChangeContentBuilder.updateItem` records a pair only
+        // when the value actually changed.
+        let mut content = ConfigChangeContent::default();
+        if old_item.value != dto.value {
+            content.update_items.push(ItemPair {
+                old_item,
+                new_item: dto.clone(),
+            });
+        }
+        CommitService::record_change_sets(
+            &self.persistence,
+            app_id,
+            cluster_name,
+            namespace_name,
+            &content,
+            &modified_by,
+        )
+        .await?;
+        Ok(dto)
     }
 
     /// Performs the `delete` operation.
-    pub async fn delete(&self, item_id: i64, _operator: &str) -> Result<(), anyhow::Error> {
+    pub async fn delete(&self, item_id: i64, operator: &str) -> Result<(), anyhow::Error> {
+        let stored = <dyn ItemPersistence>::get_by_id(&self.persistence, item_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Item not found: {}", item_id))?;
+        let deleted: ItemDTO = stored.clone().into();
+        let namespace = <dyn NamespacePersistence>::get(&self.persistence, stored.namespace_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Namespace not found: {}", stored.namespace_id))?;
         ItemPersistence::delete(&self.persistence, item_id).await?;
+        let content = ConfigChangeContent {
+            delete_items: vec![deleted],
+            ..Default::default()
+        };
+        CommitService::record_change_sets(
+            &self.persistence,
+            &namespace.app_id,
+            &namespace.cluster_name,
+            &namespace.namespace_name,
+            &content,
+            operator,
+        )
+        .await?;
         Ok(())
     }
 
@@ -266,7 +341,7 @@ impl ItemService {
         cluster_name: &str,
         namespace_name: &str,
         key: &str,
-        _operator: &str,
+        operator: &str,
     ) -> Result<(), anyhow::Error> {
         let namespace = self
             .persistence
@@ -287,7 +362,21 @@ impl ItemService {
             .await?
             .ok_or_else(|| anyhow::anyhow!("Item not found: {}", key))?;
 
+        let deleted: ItemDTO = stored.clone().into();
         ItemPersistence::delete(&self.persistence, stored.id).await?;
+        let content = ConfigChangeContent {
+            delete_items: vec![deleted],
+            ..Default::default()
+        };
+        CommitService::record_change_sets(
+            &self.persistence,
+            app_id,
+            cluster_name,
+            namespace_name,
+            &content,
+            operator,
+        )
+        .await?;
         Ok(())
     }
 
@@ -362,18 +451,23 @@ impl ItemService {
 
         let mut deleted = Vec::new();
 
+        // Upstream MySQL `apollo_commit.data_change_created_time` and
+        // `apollo_release.data_change_last_modified_time` are second-precision
+        // DATETIME columns, so a delete and a publish in the same second
+        // compare as equal in `commitService.find(..., releaseTime, null)`.
+        // Truncate batata's millisecond timestamps to that same granularity.
+        let since_secs = since.map(|ts| ts / 1000);
+
         for commit in commits {
-            // Upstream narrows the commits to those created at or after the
-            // latest release (`commitService.find(..., releaseTime, null)`).
-            if let Some(since) = since
-                && commit.data_change_created_time < since
+            if let Some(since_secs) = since_secs
+                && commit.data_change_created_time / 1000 < since_secs
             {
                 continue;
             }
 
             // A commit persisted in an older (or empty) format contributes no
             // deleted items rather than failing the whole request.
-            let content: ConfigChangeContent = match serde_json::from_str(&commit.change_sets) {
+            let content = match parse_upstream_change_sets(&commit.change_sets) {
                 Ok(content) => content,
                 Err(_) => continue,
             };
@@ -389,6 +483,7 @@ impl From<StoredItem> for ItemDTO {
     fn from(stored: StoredItem) -> Self {
         Self {
             id: Some(stored.id),
+            namespace_id: Some(stored.namespace_id),
             key: stored.key,
             value: stored.value,
             r#type: Some(stored.r#type),

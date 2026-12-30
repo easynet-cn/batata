@@ -145,7 +145,9 @@ async fn tier2_app_namespace_crud_via_http() {
         is_public: false,
         comment: "c".into(),
         data_change_created_by: Some("tester".into()),
+        data_change_last_modified_by: None,
         data_change_created_time: None,
+        data_change_last_time: None,
     };
     let create = test::TestRequest::post()
         .uri("/apps/app1/appnamespaces")
@@ -186,6 +188,7 @@ async fn a2_public_namespace_merges_private_over_public() {
     };
     let item_dto = |k: &str, v: &str| ItemDTO {
         id: None,
+        namespace_id: None,
         key: k.into(),
         value: v.into(),
         r#type: None,
@@ -207,7 +210,9 @@ async fn a2_public_namespace_merges_private_over_public() {
             is_public: true,
             comment: "c".into(),
             data_change_created_by: Some("t".into()),
+            data_change_last_modified_by: None,
             data_change_created_time: None,
+            data_change_last_time: None,
         })
         .await
         .unwrap();
@@ -381,6 +386,7 @@ async fn instance_audit_and_queries() {
             "audit-ns",
             ItemDTO {
                 id: None,
+                namespace_id: None,
                 key: "k".into(),
                 value: "v".into(),
                 r#type: None,

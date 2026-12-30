@@ -435,6 +435,46 @@ async fn list_commits(
     }
 }
 
+/// GET .../commit — upstream `CommitController.find` (singular path).
+///
+/// Supports the optional `key` filter (`changeSets LIKE '%"key":"<key>"%'`) and
+/// Spring's default `Pageable` (page=0, size=10), returning a plain JSON list.
+async fn list_commits_upstream(
+    data: web::Data<Arc<dyn ApolloPersistenceService>>,
+    path: web::Path<(String, String, String)>,
+    query: web::Query<Value>,
+) -> impl Responder {
+    let (app_id, cluster_name, namespace_name) = path.into_inner();
+    let key = query
+        .get("key")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let page = query_usize(&query, "page", 0);
+    let size = query_usize(&query, "size", 10).max(1);
+    let service = CommitService::new(data.get_ref().clone());
+    match service.list(&app_id, &cluster_name, &namespace_name).await {
+        Ok(list) => {
+            let filtered: Vec<_> = match key {
+                Some(key) => list
+                    .into_iter()
+                    .filter(|c| c.change_sets.contains(&format!("\"key\":\"{key}\"")))
+                    .collect(),
+                None => list,
+            };
+            let paged: Vec<_> = filtered
+                .into_iter()
+                .skip(page.saturating_mul(size))
+                .take(size)
+                .collect();
+            HttpResponse::Ok().json(paged)
+        }
+        Err(e) => HttpResponse::InternalServerError().json(ErrorResponse {
+            status: 500,
+            message: e.to_string(),
+        }),
+    }
+}
+
 async fn create_commit(
     data: web::Data<Arc<dyn ApolloPersistenceService>>,
     body: web::Json<CommitDTO>,
@@ -702,7 +742,8 @@ async fn get_release_by_id(
     }
 }
 
-/// GET .../releases/all — all releases (incl. abandoned) for a namespace.
+/// GET .../releases/all — upstream `ReleaseController.findAllReleases` returns
+/// a plain `List<ReleaseDTO>` (Spring `Pageable`, default size 10), not a Page.
 async fn get_all_releases(
     data: web::Data<Arc<dyn ApolloPersistenceService>>,
     path: web::Path<(String, String, String)>,
@@ -710,21 +751,19 @@ async fn get_all_releases(
 ) -> impl Responder {
     let (app_id, cluster_name, namespace_name) = path.into_inner();
     let page = query_usize(&query, "page", 0);
-    let size = query_usize(&query, "size", 50);
+    let size = query_usize(&query, "size", 10).max(1);
     let service = ReleaseService::new(data.get_ref().clone());
     match service
         .find_all_releases(&app_id, &cluster_name, &namespace_name)
         .await
     {
         Ok(all) => {
-            let total = all.len();
-            let content: Vec<_> = all.into_iter().skip(page * size).take(size).collect();
-            HttpResponse::Ok().json(serde_json::json!({
-                "content": content,
-                "total": total,
-                "page": page,
-                "size": size,
-            }))
+            let content: Vec<_> = all
+                .into_iter()
+                .skip(page.saturating_mul(size))
+                .take(size)
+                .collect();
+            HttpResponse::Ok().json(content)
         }
         Err(e) => HttpResponse::InternalServerError().json(ErrorResponse {
             status: 500,
@@ -733,19 +772,28 @@ async fn get_all_releases(
     }
 }
 
-/// GET .../releases/active — the current effective (non-abandoned) release.
+/// GET .../releases/active — upstream `ReleaseController.findActiveReleases`
+/// returns a plain `List<ReleaseDTO>` of every non-abandoned release.
 async fn get_active_release(
     data: web::Data<Arc<dyn ApolloPersistenceService>>,
     path: web::Path<(String, String, String)>,
+    query: web::Query<Value>,
 ) -> impl Responder {
     let (app_id, cluster_name, namespace_name) = path.into_inner();
+    let page = query_usize(&query, "page", 0);
+    let size = query_usize(&query, "size", 10).max(1);
     let service = ReleaseService::new(data.get_ref().clone());
     match service
-        .get_latest_active(&app_id, &cluster_name, &namespace_name)
+        .find_active_releases(
+            &app_id,
+            &cluster_name,
+            &namespace_name,
+            page as u64,
+            size as u64,
+        )
         .await
     {
-        Ok(Some(release)) => HttpResponse::Ok().json(release),
-        Ok(None) => HttpResponse::Ok().json(serde_json::Value::Null),
+        Ok((releases, _)) => HttpResponse::Ok().json(releases),
         Err(e) => HttpResponse::InternalServerError().json(ErrorResponse {
             status: 500,
             message: e.to_string(),
@@ -813,18 +861,26 @@ async fn get_release_histories(
 ) -> impl Responder {
     let (app_id, cluster_name, namespace_name) = path.into_inner();
     let page = query_u64_or(&query, "page", 0);
-    let size = query_u64_or(&query, "size", 20);
+    let size = query_u64_or(&query, "size", 10);
     let service = ReleaseService::new(data.get_ref().clone());
     match service
         .find_release_history(&app_id, &cluster_name, &namespace_name, page, size)
         .await
     {
-        Ok((histories, total)) => HttpResponse::Ok().json(serde_json::json!({
-            "content": histories,
-            "total": total,
-            "page": page,
-            "size": size,
-        })),
+        Ok((histories, total)) => {
+            // Upstream `ReleaseController.getReleaseHistories` returns a null
+            // `@ResponseBody` (HTTP 200 with empty body) when a namespace has
+            // no release history, rather than a serialized empty Page.
+            if histories.is_empty() && total == 0 {
+                return HttpResponse::Ok().finish();
+            }
+            HttpResponse::Ok().json(serde_json::json!({
+                "content": histories,
+                "total": total,
+                "page": page,
+                "size": size,
+            }))
+        }
         Err(e) => HttpResponse::InternalServerError().json(ErrorResponse {
             status: 500,
             message: e.to_string(),
@@ -1874,7 +1930,7 @@ async fn list_audit(
     query: web::Query<Value>,
 ) -> impl Responder {
     let page = query_u64_or(&query, "page", 0);
-    let size = query_u64_or(&query, "size", 20);
+    let size = query_u64_or(&query, "size", 10);
     let service = AuditService::new(data.get_ref().clone());
     match service.list(page, size).await {
         Ok((audits, total)) => HttpResponse::Ok().json(serde_json::json!({
@@ -2813,6 +2869,10 @@ pub fn configure_admin_routes(cfg: &mut actix_web::web::ServiceConfig) {
             .route(web::get().to(get_item))
             .route(web::put().to(update_item))
             .route(web::delete().to(delete_item))
+    )
+    .service(
+        web::resource("/apps/{app_id}/clusters/{cluster_name}/namespaces/{namespace_name}/commit").wrap(crate::middleware::auth::AdminAuthMiddleware::new())
+            .route(web::get().to(list_commits_upstream))
     )
     .service(
         web::resource("/apps/{app_id}/clusters/{cluster_name}/namespaces/{namespace_name}/commits").wrap(crate::middleware::auth::AdminAuthMiddleware::new())

@@ -55,6 +55,7 @@ async fn setup(p: &Arc<dyn ApolloPersistenceService>) {
     let item_svc = ItemService::new(p.clone());
     let mk = |k: &str, v: &str| ItemDTO {
         id: None,
+        namespace_id: None,
         key: k.into(),
         value: v.into(),
         r#type: None,
@@ -78,6 +79,7 @@ async fn setup(p: &Arc<dyn ApolloPersistenceService>) {
 fn item(k: &str, v: &str) -> ItemDTO {
     ItemDTO {
         id: None,
+        namespace_id: None,
         key: k.into(),
         value: v.into(),
         r#type: None,

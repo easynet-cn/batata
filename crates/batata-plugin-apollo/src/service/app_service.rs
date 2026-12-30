@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use crate::api::dto::AppDTO;
+use crate::api::dto::{AppDTO, AppNamespaceDTO};
 use crate::persistence::shared::{StoredApp, StoredCluster, StoredNamespace};
 use crate::persistence::traits::{
-    ApolloPersistenceService, AppPersistence, ClusterPersistence, NamespacePersistence,
+    ApolloPersistenceService, AppNamespacePersistence, AppPersistence, ClusterPersistence,
+    NamespacePersistence,
 };
 use batata_common::datetime::{DateTimeExt, Utc};
 
@@ -18,14 +19,38 @@ impl AppService {
         Self { persistence }
     }
 
-    /// Upstream adminservice createApp bootstraps the default Cluster row and
-    /// the `application` Namespace so clients can consume immediately.
+    /// Upstream `AdminService.createNewApp` bootstraps the default
+    /// `application` AppNamespace, the `default` Cluster and its `application`
+    /// Namespace so clients can consume immediately.
     pub async fn bootstrap_default_namespace(
         &self,
         app_id: &str,
         operator: &str,
     ) -> Result<(), anyhow::Error> {
         let now = Utc::now().timestamp_millis();
+        if self
+            .persistence
+            .get_app_namespace(app_id, "application")
+            .await?
+            .is_none()
+        {
+            AppNamespacePersistence::create_app_namespace(
+                &self.persistence,
+                AppNamespaceDTO {
+                    id: None,
+                    name: "application".into(),
+                    app_id: app_id.to_string(),
+                    format: "properties".into(),
+                    is_public: false,
+                    comment: "default app namespace".into(),
+                    data_change_created_by: Some(operator.to_string()),
+                    data_change_last_modified_by: None,
+                    data_change_created_time: None,
+                    data_change_last_time: None,
+                },
+            )
+            .await?;
+        }
         if ClusterPersistence::get(&self.persistence, app_id, "default")
             .await?
             .is_none()
@@ -41,7 +66,7 @@ impl AppService {
                     deleted_at: 0,
                     data_change_created_by: operator.to_string(),
                     data_change_created_time: now,
-                    data_change_last_modified_by: None,
+                    data_change_last_modified_by: Some(operator.to_string()),
                     data_change_last_time: Some(now),
                 },
             )
@@ -67,7 +92,7 @@ impl AppService {
                     deleted_at: 0,
                     data_change_created_by: operator.to_string(),
                     data_change_created_time: now,
-                    data_change_last_modified_by: None,
+                    data_change_last_modified_by: Some(operator.to_string()),
                     data_change_last_time: Some(now),
                 },
             )
@@ -96,9 +121,9 @@ impl AppService {
             owner_email: dto.owner_email.clone(),
             is_deleted: false,
             deleted_at: 0,
-            data_change_created_by: created_by,
+            data_change_created_by: created_by.clone(),
             data_change_created_time: now,
-            data_change_last_modified_by: dto.data_change_last_modified_by,
+            data_change_last_modified_by: dto.data_change_last_modified_by.or(Some(created_by)),
             data_change_last_time: Some(now),
         };
 

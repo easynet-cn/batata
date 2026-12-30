@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -50,7 +50,7 @@ impl ReleaseService {
         release_name: &str,
         release_comment: Option<String>,
         operator: &str,
-        _is_emergency_publish: bool,
+        is_emergency_publish: bool,
     ) -> Result<ReleaseDTO, anyhow::Error> {
         let namespace = self
             .persistence
@@ -72,7 +72,9 @@ impl ReleaseService {
         let items =
             <dyn ItemPersistence>::list_by_namespace(&self.persistence, namespace.id).await?;
 
-        let mut configurations: HashMap<String, String> = HashMap::new();
+        // Upstream Apollo builds `configurations` as a key-ordered map and
+        // persists deterministic JSON; a HashMap would emit random key order.
+        let mut configurations: BTreeMap<String, String> = BTreeMap::new();
         for item in items {
             configurations.insert(item.key, item.value);
         }
@@ -81,6 +83,11 @@ impl ReleaseService {
 
         let now = Utc::now().timestamp_millis();
         let release_id = now;
+        let previous_release_id = old_master.as_ref().map(|r| r.id).unwrap_or(0);
+        let operation_context = serde_json::json!({
+            "isEmergencyPublish": is_emergency_publish,
+        })
+        .to_string();
         // Upstream `ReleaseKeyGenerator.generateReleaseKey`: a fixed-width
         // `{yyyyMMddHHmmss}-{16 hex}` key. A composite of app/cluster/namespace
         // would overflow `InstanceConfig.ReleaseKey` (varchar(64)).
@@ -105,8 +112,8 @@ impl ReleaseService {
             deleted_at: 0,
             data_change_created_by: operator.to_string(),
             data_change_created_time: now,
-            data_change_last_modified_by: None,
-            data_change_last_time: None,
+            data_change_last_modified_by: Some(operator.to_string()),
+            data_change_last_time: Some(now),
         };
 
         let created = <dyn ReleasePersistence>::create(&self.persistence, stored).await?;
@@ -115,12 +122,12 @@ impl ReleaseService {
             app_id,
             cluster_name,
             namespace_name,
-            namespace_name,
+            cluster_name,
             created.id,
-            0,
+            previous_release_id,
             0,
             operator,
-            "",
+            &operation_context,
         )
         .await;
 
@@ -150,7 +157,10 @@ impl ReleaseService {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
 
-            let mut expected = configurations.clone();
+            let mut expected: HashMap<String, String> = configurations
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             for (k, v) in own_changes {
                 expected.insert(k, v);
             }
@@ -160,7 +170,7 @@ impl ReleaseService {
                     cluster_name,
                     &branch_cluster,
                     namespace_name,
-                    expected,
+                    expected.into_iter().collect(),
                     format!(
                         "{}-master-normal-release-merge-to-gray",
                         Utc::now().format_compact()
@@ -218,8 +228,8 @@ impl ReleaseService {
         app_id: &str,
         cluster_name: &str,
         namespace_name: &str,
-        _page: u64,
-        _size: u64,
+        page: u64,
+        size: u64,
     ) -> Result<(Vec<ReleaseDTO>, u64), anyhow::Error> {
         let stored_list = <dyn ReleasePersistence>::list_by_namespace(
             &self.persistence,
@@ -235,7 +245,13 @@ impl ReleaseService {
             .collect();
 
         let count = active_releases.len() as u64;
-        Ok((active_releases, count))
+        let size = size.max(1);
+        let content: Vec<_> = active_releases
+            .into_iter()
+            .skip(page.saturating_mul(size) as usize)
+            .take(size as usize)
+            .collect();
+        Ok((content, count))
     }
 
     /// All releases (including abandoned) for a namespace, newest first.
@@ -291,7 +307,7 @@ impl ReleaseService {
         parent_cluster_name: &str,
         branch_cluster_name: &str,
         namespace_name: &str,
-        configurations: HashMap<String, String>,
+        configurations: BTreeMap<String, String>,
         release_name: String,
         operator: &str,
         operation: i32,
@@ -316,8 +332,8 @@ impl ReleaseService {
             deleted_at: 0,
             data_change_created_by: operator.to_string(),
             data_change_created_time: now,
-            data_change_last_modified_by: None,
-            data_change_last_time: None,
+            data_change_last_modified_by: Some(operator.to_string()),
+            data_change_last_time: Some(now),
         };
         let created = <dyn ReleasePersistence>::create(&self.persistence, stored).await?;
 
@@ -559,7 +575,7 @@ impl ReleaseService {
             return Ok(());
         };
         // Republish the branch from master base + existing branch item edits.
-        let mut configurations: HashMap<String, String> =
+        let mut configurations: BTreeMap<String, String> =
             serde_json::from_str(&master_cfgs.configurations).unwrap_or_default();
         if let Some(branch_ns) = self
             .persistence
@@ -647,7 +663,7 @@ impl ReleaseService {
         let items =
             <dyn ItemPersistence>::list_by_namespace(&self.persistence, namespace.id).await?;
 
-        let mut configurations: HashMap<String, String> = HashMap::new();
+        let mut configurations: BTreeMap<String, String> = BTreeMap::new();
         for item in items {
             configurations.insert(item.key, item.value);
         }
@@ -676,8 +692,8 @@ impl ReleaseService {
             deleted_at: 0,
             data_change_created_by: operator.to_string(),
             data_change_created_time: now,
-            data_change_last_modified_by: None,
-            data_change_last_time: None,
+            data_change_last_modified_by: Some(operator.to_string()),
+            data_change_last_time: Some(now),
         };
 
         let created = <dyn ReleasePersistence>::create(&self.persistence, stored).await?;
@@ -763,7 +779,9 @@ impl ReleaseService {
                 // Persistence stores a JSON string; upstream exposes a map.
                 operation_context: serde_json::from_str(&m.operation_context).unwrap_or_default(),
                 data_change_created_by: Some(m.data_change_created_by),
+                data_change_last_modified_by: m.data_change_last_modified_by,
                 data_change_created_time: Some(m.data_change_created_time.format_apollo()),
+                data_change_last_time: m.data_change_last_time.map(|t| t.format_apollo()),
             })
             .collect();
         Ok((dtos, total))
@@ -810,10 +828,11 @@ impl From<StoredRelease> for ReleaseDTO {
             cluster_name: stored.cluster_name,
             namespace_name: stored.namespace_name,
             configurations: Some(stored.configurations),
-            release_id: stored.release_id,
             is_abandoned: Some(stored.is_abandoned),
             data_change_created_by: Some(stored.data_change_created_by),
+            data_change_last_modified_by: stored.data_change_last_modified_by,
             data_change_created_time: Some(format_timestamp(stored.data_change_created_time)),
+            data_change_last_time: stored.data_change_last_time.map(format_timestamp),
         }
     }
 }

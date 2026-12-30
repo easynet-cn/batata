@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use crate::api::dto::ClusterDTO;
-use crate::persistence::shared::StoredCluster;
-use crate::persistence::traits::{ApolloPersistenceService, ClusterPersistence};
+use crate::persistence::shared::{StoredCluster, StoredNamespace};
+use crate::persistence::traits::{
+    ApolloPersistenceService, AppNamespacePersistence, ClusterPersistence,
+};
 use batata_common::datetime::{DateTimeExt, Utc};
 
 /// Represents the `ClusterService` entity.
@@ -34,13 +36,54 @@ impl ClusterService {
             parent_cluster_id: dto.parent_cluster_id.unwrap_or(0),
             is_deleted: false,
             deleted_at: 0,
-            data_change_created_by: created_by,
+            data_change_created_by: created_by.clone(),
             data_change_created_time: now,
-            data_change_last_modified_by: dto.data_change_last_modified_by,
+            data_change_last_modified_by: dto
+                .data_change_last_modified_by
+                .or_else(|| Some(created_by.clone())),
             data_change_last_time: Some(now),
         };
 
         let created = self.persistence.create(stored).await?;
+        // Upstream `ClusterController.create` (`autoCreatePrivateNamespace=true`)
+        // calls `ClusterService.saveWithInstanceOfAppNamespaces`, which creates
+        // one Namespace row per AppNamespace of the app in the new cluster.
+        let app_namespaces = self
+            .persistence
+            .list_app_namespace_by_app(&created.app_id)
+            .await?;
+        for app_ns in app_namespaces {
+            if crate::persistence::traits::NamespacePersistence::get_by_app_cluster(
+                &self.persistence,
+                &created.app_id,
+                &created.name,
+                &app_ns.name,
+            )
+            .await?
+            .is_some()
+            {
+                continue;
+            }
+            crate::persistence::traits::NamespacePersistence::create(
+                &self.persistence,
+                StoredNamespace {
+                    id: 0,
+                    app_id: created.app_id.clone(),
+                    cluster_name: created.name.clone(),
+                    namespace_name: app_ns.name.clone(),
+                    format: app_ns.format.clone(),
+                    is_public: app_ns.is_public,
+                    comment: Some(app_ns.comment.clone()),
+                    is_deleted: false,
+                    deleted_at: 0,
+                    data_change_created_by: created_by.clone(),
+                    data_change_created_time: now,
+                    data_change_last_modified_by: Some(created_by.clone()),
+                    data_change_last_time: Some(now),
+                },
+            )
+            .await?;
+        }
         Ok(self.stored_to_dto(&created))
     }
 

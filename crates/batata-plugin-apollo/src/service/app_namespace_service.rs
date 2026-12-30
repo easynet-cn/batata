@@ -60,7 +60,7 @@ impl AppNamespaceService {
                     deleted_at: 0,
                     data_change_created_by: operator.clone(),
                     data_change_created_time: now,
-                    data_change_last_modified_by: None,
+                    data_change_last_modified_by: Some(operator.clone()),
                     data_change_last_time: Some(now),
                 },
             )
@@ -114,7 +114,12 @@ impl AppNamespaceService {
             is_public: model.is_public,
             comment: model.comment.clone(),
             data_change_created_by: Some(model.data_change_created_by.clone()),
+            data_change_last_modified_by: model
+                .data_change_last_modified_by
+                .clone()
+                .or_else(|| Some(model.data_change_created_by.clone())),
             data_change_created_time: Some(model.data_change_created_time.format_apollo()),
+            data_change_last_time: model.data_change_last_time.map(|t| t.format_apollo()),
         }
     }
 }
