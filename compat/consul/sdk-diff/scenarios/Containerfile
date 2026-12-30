@@ -1,0 +1,17 @@
+# Consul sdk-diff curated state scenario driver (official Consul Go SDK).
+# Build context is compat/consul/sdk-diff/scenarios plus a pre-populated
+# gomodcache/ directory (host module cache, for offline builds).
+FROM golang:1.27-bookworm
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY gomodcache/ /go/pkg/mod/
+RUN go mod download
+COPY . .
+RUN rm -rf /src/gomodcache
+RUN CGO_ENABLED=0 go build -o /usr/local/bin/consul-state-scenarios .
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=0 /usr/local/bin/consul-state-scenarios /usr/local/bin/consul-state-scenarios
+ENV CONSUL_HTTP_ADDR=http://compat-proxy:8500
+ENTRYPOINT ["/usr/local/bin/consul-state-scenarios"]

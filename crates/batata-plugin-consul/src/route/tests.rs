@@ -4834,6 +4834,85 @@ async fn test_http_acl_token_secret_redaction() {
     assert_eq!(token["SecretID"].as_str(), Some(reader_secret.as_str()));
 }
 
+/// Upstream `CreateTokenRequest.Name` must survive on the stored token, and
+/// ACL list endpoints must emit `ACLTokenListStub` / `ACLPolicyListStub`
+/// shapes (see upstream `agent/structs/acl.go`).
+#[actix_web::test]
+async fn test_http_acl_token_name_and_list_stub_shapes() {
+    let service = AclService::new().await;
+    let mgmt = bootstrap_secret(&service).await;
+    let policy = service
+        .create_policy(
+            "sdkdiff-list-stub",
+            "",
+            r#"key "sdkdiff/" { policy = "read" }"#,
+            None,
+        )
+        .await
+        .expect("create policy");
+    let app = create_test_app_with_acl(service).await;
+
+    let req = test::TestRequest::put()
+        .uri("/v1/acl/token")
+        .insert_header(("X-Consul-Token", mgmt.clone()))
+        .set_json(serde_json::json!({
+            "Name": "sdkdiff-token",
+            "Description": "sdkdiff-token",
+            "Policies": [{"Name": policy.name}]
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200);
+    let created: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(created["Name"].as_str(), Some("sdkdiff-token"));
+
+    let req = test::TestRequest::get()
+        .uri("/v1/acl/tokens")
+        .insert_header(("X-Consul-Token", mgmt.clone()))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    let token = body
+        .as_array()
+        .expect("token list")
+        .iter()
+        .find(|item| item["Name"].as_str() == Some("sdkdiff-token"))
+        .expect("named token in list");
+    assert!(
+        token.get("CreateTime").is_some(),
+        "list stub keeps CreateTime"
+    );
+    assert!(
+        token.get("ModifyTime").is_none(),
+        "list stub omits ModifyTime"
+    );
+    assert!(token.get("Roles").is_none(), "list stub omits empty Roles");
+
+    let req = test::TestRequest::get()
+        .uri("/v1/acl/policies")
+        .insert_header(("X-Consul-Token", mgmt))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    let stub = body
+        .as_array()
+        .expect("policy list")
+        .iter()
+        .find(|item| item["Name"].as_str() == Some("sdkdiff-list-stub"))
+        .expect("policy in list");
+    assert!(stub.get("Rules").is_none(), "policy stub omits Rules");
+    assert!(
+        stub.get("CreateTime").is_none(),
+        "policy stub omits CreateTime"
+    );
+    assert!(
+        stub.get("ModifyTime").is_none(),
+        "policy stub omits ModifyTime"
+    );
+}
+
 /// OIDC client secrets are redacted on auth-method reads without `acl:write`.
 #[actix_web::test]
 async fn test_http_acl_auth_method_secret_redaction() {

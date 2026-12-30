@@ -16,7 +16,7 @@ compat/
 │   └── sdk-diff/      # Apollo HTTP wire A/B via recording proxy (advisory)
 ├── consul/
 │   ├── sdk-ab/        # Consul Go SDK behaviour A/B vs upstream (advisory)
-│   └── sdk-diff/      # Consul HTTP wire A/B via recording proxy (advisory)
+│   └── sdk-diff/      # Consul HTTP wire + persisted-state A/B (advisory)
 └── nacos/
     ├── yudao/         # Nacos compatibility via the yudao-cloud client stack
     ├── sdk-diff/      # Nacos SDK A/B wire diff vs upstream (advisory)
@@ -58,9 +58,11 @@ compat/
   `consul-go-tests` suite against upstream Consul 2.1.1 and batata under both
   ACL-off and ACL-on profiles, producing per-case behaviour A/B. Advisory/
   report-only (not a CI gate). See its [README](consul/sdk-ab/README.md).
-- [`compat/consul/sdk-diff/`](consul/sdk-diff/) — runs the same suite through a
-  dumb HTTP 8500 recording proxy and diffs the captured wire with a
-  Consul-specific normalization profile. Advisory/report-only. See its
+- [`compat/consul/sdk-diff/`](consul/sdk-diff/) — runs the same suite plus
+  curated deterministic state scenarios through a dumb HTTP 8500 recording
+  proxy, diffs the captured wire with a Consul-specific normalization profile,
+  and compares persisted terminal state directly (zero-filter field diff +
+  pre/post-restart consistency). Advisory/report-only. See its
   [README](consul/sdk-diff/README.md).
 - [`compat/apollo/sdk-ab/`](apollo/sdk-ab/) — runs the **unmodified**
   `apollo-java-tests` suite against an upstream Apollo 3.1.0 stack

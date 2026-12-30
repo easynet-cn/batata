@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Build the Consul wire-A/B recording proxy image. The batata and runner images
-# are shared with compat/consul/sdk-ab and must already exist.
+# Build the Consul wire/persisted-state recording proxy and curated scenario
+# runner images. The batata and suite runner images are shared with
+# compat/consul/sdk-ab and must already exist.
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/../../../../" && pwd)
 PROXY_SRC="$REPO/compat/consul/sdk-diff/proxy"
+SCENARIO_SRC="$REPO/compat/consul/sdk-diff/scenarios"
 BUILD_ROOT="$REPO/data/compat-consul-sdk-diff-build"
 PROXY_IMAGE="${PROXY_IMAGE:-batata-consul-diff-proxy:local}"
+STATE_RUNNER_IMAGE="${STATE_RUNNER_IMAGE:-batata-sdk-diff-consul-state:local}"
 BATATA_IMAGE="${BATATA_IMAGE:-batata-compat:local}"
 GO_IMAGE="${GO_IMAGE:-batata-sdk-ab-consul-go:local}"
 
@@ -40,8 +43,17 @@ ENTRYPOINT ["/usr/local/bin/consul-proxy"]
 EOF
 podman build -f "$CTX/Containerfile" -t "$PROXY_IMAGE" "$CTX"
 
+echo "=== building ${STATE_RUNNER_IMAGE} ==="
+SCTX="$(mktemp -d "$BUILD_ROOT/scenarios.XXXXXX")"
+cp "$SCENARIO_SRC/go.mod" "$SCENARIO_SRC/go.sum" "$SCENARIO_SRC/main.go" "$SCENARIO_SRC/Containerfile" "$SCTX/"
+mkdir -p "$SCTX/gomodcache"
+if [ -d "$GOMODCACHE" ]; then
+  cp -R "$GOMODCACHE/." "$SCTX/gomodcache/"
+fi
+podman build -f "$SCTX/Containerfile" -t "$STATE_RUNNER_IMAGE" "$SCTX"
+
 echo "=== checking shared images ==="
 for image in "$BATATA_IMAGE" "$GO_IMAGE"; do
   podman image exists "$image" || { echo "missing image: $image" >&2; exit 1; }
 done
-echo "=== images ready: ${PROXY_IMAGE} ==="
+echo "=== images ready: ${PROXY_IMAGE}, ${STATE_RUNNER_IMAGE} ==="

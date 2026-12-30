@@ -298,13 +298,43 @@ impl ConsulConfigEntryService {
             .map(|r| r.value().create_index)
             .unwrap_or(new_index);
 
+        // Upstream clients (e.g. consul/api Go `ServiceConfigEntry`) marshal
+        // the embedded `RaftIndex` as `CreateIndex: 0` / `ModifyIndex: 0` on
+        // PUT. `ConfigEntryRequest.extra` captures them, so leaving them in
+        // `extra` would emit duplicate `CreateIndex`/`ModifyIndex` keys when
+        // `ConfigEntry` serializes both its typed fields and its flattened map.
+        // On restart serde rejects duplicate fields and the entry is lost.
+        // Drop every top-level key owned by `ConfigEntry` before persisting.
+        let mut extra = req.extra;
+        for reserved in [
+            "Kind",
+            "Name",
+            "Namespace",
+            "Partition",
+            "Meta",
+            "CreateIndex",
+            "ModifyIndex",
+        ] {
+            extra.remove(reserved);
+        }
+
+        // Upstream `structs.ServiceConfigEntry` always emits these embedded
+        // zero-valued structs on `service-defaults`; clients may omit them.
+        if req.kind == "service-defaults" {
+            for embedded in ["TransparentProxy", "Expose", "MeshGateway"] {
+                extra
+                    .entry(embedded.to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+            }
+        }
+
         let entry = ConfigEntry {
             kind: req.kind,
             name: req.name,
             namespace: req.namespace,
             partition: req.partition,
             meta: req.meta,
-            extra: req.extra,
+            extra,
             create_index: existing_create_index,
             modify_index: new_index,
         };
@@ -1054,6 +1084,91 @@ pub async fn delete_config_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_config_entry_rocks_round_trip_across_restart() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        let cfs: Vec<rocksdb::ColumnFamilyDescriptor> = crate::constants::CONSUL_COLUMN_FAMILIES
+            .iter()
+            .map(|name| rocksdb::ColumnFamilyDescriptor::new(*name, rocksdb::Options::default()))
+            .collect();
+        let db = Arc::new(
+            rocksdb::DB::open_cf_descriptors(&opts, dir.path(), cfs).expect("open consul db"),
+        );
+
+        let first = ConsulConfigEntryService::with_rocks(db.clone());
+        // Go SDK `ConfigEntries().Set` marshals zero-valued `CreateIndex` /
+        // `ModifyIndex` from `structs.RaftIndex` into the PUT body. Those keys
+        // must not survive in `extra` or the persisted entry has duplicate
+        // JSON keys and cannot be deserialized after restart.
+        let req: ConfigEntryRequest = serde_json::from_value(serde_json::json!({
+            "Kind": "service-defaults",
+            "Name": "sdkdiff-service",
+            "Meta": {"owner": "sdkdiff"},
+            "Protocol": "http",
+            "Expose": {},
+            "CreateIndex": 0,
+            "ModifyIndex": 0
+        }))
+        .expect("parse Go SDK config entry body");
+        first
+            .apply_entry(req, None)
+            .await
+            .expect("apply service-defaults");
+        let stored = first
+            .get_entry("service-defaults", "sdkdiff-service")
+            .expect("in-memory service-defaults");
+        let serialized = serde_json::to_string(&stored).expect("serialize config entry");
+        assert_eq!(
+            serialized.matches("\"CreateIndex\"").count(),
+            1,
+            "persisted entry must not contain duplicate CreateIndex keys"
+        );
+        assert_eq!(
+            serialized.matches("\"ModifyIndex\"").count(),
+            1,
+            "persisted entry must not contain duplicate ModifyIndex keys"
+        );
+        let wire = serde_json::to_value(&stored).unwrap();
+        for embedded in ["TransparentProxy", "Expose", "MeshGateway"] {
+            assert_eq!(
+                wire[embedded],
+                serde_json::json!({}),
+                "upstream service-defaults always emits empty {embedded}"
+            );
+        }
+        first
+            .apply_entry(
+                ConfigEntryRequest {
+                    kind: "service-intentions".to_string(),
+                    name: "sdkdiff-service".to_string(),
+                    namespace: None,
+                    partition: None,
+                    meta: None,
+                    extra: HashMap::from([("Sources".to_string(), serde_json::json!([]))]),
+                },
+                None,
+            )
+            .await
+            .expect("apply service-intentions");
+
+        let reloaded = ConsulConfigEntryService::with_rocks(db.clone());
+        assert!(
+            reloaded
+                .get_entry("service-defaults", "sdkdiff-service")
+                .is_some(),
+            "service-defaults must survive restart"
+        );
+        assert!(
+            reloaded
+                .get_entry("service-intentions", "sdkdiff-service")
+                .is_some(),
+            "service-intentions must survive restart"
+        );
+    }
 
     #[tokio::test]
     async fn test_apply_and_get_entry() {

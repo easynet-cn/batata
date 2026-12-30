@@ -178,6 +178,7 @@ mod tests {
             docker_container_id: None,
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
+            wire_timeout: None,
             ttl: None,
             success_before_passing: 0,
             failures_before_critical: 0,

@@ -9,9 +9,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::acl::{AclService, ListAclFilter, ResourceType};
 use crate::config_entry::ConsulConfigEntryService;
+use crate::constants::CF_CONSUL_CATALOG;
 use crate::consul_meta::{ConsulResponseMeta, consul_ok};
 use crate::index_provider::{ConsulIndexProvider, ConsulTable};
+use crate::plugin::{standalone_delete, standalone_put};
 use crate::raft::{ConsulRaftRequest, ConsulRaftResponse, ConsulRaftWriter};
+use rocksdb::DB;
 
 /// Handle blocking query wait if `index` query parameter is set.
 async fn maybe_block(index_provider: &ConsulIndexProvider, index: Option<u64>, wait: Option<&str>) {
@@ -698,6 +701,8 @@ pub struct ConsulCatalogService {
     /// Optional Raft writer for cluster-mode replication. When present,
     /// catalog writes are authoritative only after the FSM applies them.
     raft_node: Option<Arc<dyn CatalogRaftSink>>,
+    /// Persistent RocksDB for embedded standalone catalog writes.
+    standalone_db: Option<Arc<DB>>,
 }
 
 impl ConsulCatalogService {
@@ -713,6 +718,7 @@ impl ConsulCatalogService {
             datacenter: "dc1".to_string(),
             index_provider: ConsulIndexProvider::default(),
             raft_node: None,
+            standalone_db: None,
         }
     }
 
@@ -729,6 +735,7 @@ impl ConsulCatalogService {
             datacenter: dc_config.datacenter.clone(),
             index_provider: ConsulIndexProvider::default(),
             raft_node: None,
+            standalone_db: None,
         }
     }
 
@@ -746,7 +753,28 @@ impl ConsulCatalogService {
             datacenter: dc_config.datacenter.clone(),
             index_provider: ConsulIndexProvider::default(),
             raft_node: Some(raft_node),
+            standalone_db: None,
         }
+    }
+
+    /// Attach persistent embedded RocksDB for standalone catalog writes.
+    pub fn with_standalone_rocks(mut self, db: Arc<DB>) -> Self {
+        self.standalone_db = Some(db);
+        self
+    }
+
+    /// Remove one service in standalone mode from both memory and RocksDB.
+    fn remove_standalone_service(&self, namespace: &str, service_id: &str) -> bool {
+        let key = self
+            .naming_store
+            .find_key_by_service_id(namespace, service_id);
+        let removed = self
+            .naming_store
+            .remove_by_service_id(namespace, service_id);
+        if removed && let (Some(db), Some(key)) = (self.standalone_db.as_deref(), key) {
+            standalone_delete(db, CF_CONSUL_CATALOG, &key);
+        }
+        removed
     }
 
     /// The `with_index_provider` method.
@@ -788,12 +816,18 @@ impl ConsulCatalogService {
             return Ok(true);
         };
         let Some(ref raft) = self.raft_node else {
-            self.naming_store.upsert_by_service_id(
+            let stale = self.naming_store.upsert_by_service_id(
                 namespace,
                 &prepared.key,
                 &prepared.service_id,
-                prepared.data,
+                prepared.data.clone(),
             );
+            if let Some(db) = self.standalone_db.as_deref() {
+                if let Some(stale) = stale {
+                    standalone_delete(db, CF_CONSUL_CATALOG, &stale);
+                }
+                standalone_put(db, CF_CONSUL_CATALOG, &prepared.key, &prepared.data);
+            }
             return Ok(true);
         };
 
@@ -836,9 +870,7 @@ impl ConsulCatalogService {
             Self::write_raft_request(raft, ConsulRaftRequest::CatalogDeregister { key }).await?;
             Ok(true)
         } else {
-            Ok(self
-                .naming_store
-                .remove_by_service_id(namespace, service_id))
+            Ok(self.remove_standalone_service(namespace, service_id))
         }
     }
 
@@ -880,9 +912,12 @@ impl ConsulCatalogService {
                     .await?;
             }
         } else {
-            for service_id in &service_ids {
+            for (idx, service_id) in service_ids.iter().enumerate() {
                 self.naming_store
                     .remove_by_service_id(namespace, service_id);
+                if let Some(db) = self.standalone_db.as_deref() {
+                    standalone_delete(db, CF_CONSUL_CATALOG, &keys[idx]);
+                }
             }
         }
         Ok(service_ids)
@@ -1227,12 +1262,18 @@ impl ConsulCatalogService {
             // batata derives them from services and has nothing to store.
             return true;
         };
-        self.naming_store.upsert_by_service_id(
+        let stale = self.naming_store.upsert_by_service_id(
             namespace,
             &prepared.key,
             &prepared.service_id,
-            prepared.data,
+            prepared.data.clone(),
         );
+        if let Some(db) = self.standalone_db.as_deref() {
+            if let Some(stale) = stale {
+                standalone_delete(db, CF_CONSUL_CATALOG, &stale);
+            }
+            standalone_put(db, CF_CONSUL_CATALOG, &prepared.key, &prepared.data);
+        }
         true
     }
 
@@ -1244,8 +1285,7 @@ impl ConsulCatalogService {
     /// therefore never fall through to the node branch when only a check was
     /// named — deleting the whole node would take every service down with it.
     pub fn deregister_service(&self, namespace: &str, service_id: &str) -> bool {
-        self.naming_store
-            .remove_by_service_id(namespace, service_id)
+        self.remove_standalone_service(namespace, service_id)
     }
 
     /// Remove every service registered on `node`, returning their service IDs.
@@ -1267,10 +1307,7 @@ impl ConsulCatalogService {
                 };
                 if node_matches(&reg, node) {
                     let service_id = reg.service_id();
-                    if self
-                        .naming_store
-                        .remove_by_service_id(namespace, &service_id)
-                    {
+                    if self.remove_standalone_service(namespace, &service_id) {
                         removed.push(service_id);
                     }
                 }

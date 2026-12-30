@@ -13,6 +13,7 @@ use batata_naming::healthcheck::registry::InstanceCheckRegistry;
 
 use crate::acl::{AclService, ListAclFilter, ResourceType, canonical_agent_token_target};
 use crate::check_index::ConsulCheckIndex;
+use crate::constants::CF_CONSUL_CATALOG;
 use crate::consul_meta::{ConsulResponseMeta, consul_ok};
 use crate::health::ConsulHealthService;
 use crate::index_provider::{ConsulIndexProvider, ConsulTable};
@@ -26,8 +27,10 @@ use crate::model::{
     ServiceQueryParams,
 };
 use crate::naming_store::ConsulNamingStore;
+use crate::plugin::{standalone_delete, standalone_put};
 use crate::raft::{ConsulRaftRequest, ConsulRaftResponse, ConsulRaftWriter};
 use batata_plugin::PluginNamingStore;
+use rocksdb::DB;
 
 /// Minimal Raft seam for agent service writes. Production uses
 /// `ConsulRaftWriter`; tests can record the emitted requests without booting
@@ -59,6 +62,10 @@ pub struct ConsulAgentService {
     /// Optional Raft sink for cluster-mode replication. When present, service
     /// registration is authoritative only after the FSM applies it.
     raft_node: Option<Arc<dyn AgentRaftSink>>,
+    /// Persistent RocksDB for embedded standalone mode. Writes the same
+    /// `CF_CONSUL_CATALOG` entries the cluster FSM stores, so a restart can
+    /// replay them via `replay_catalog_from_db`.
+    standalone_db: Option<Arc<DB>>,
 }
 
 impl ConsulAgentService {
@@ -73,7 +80,14 @@ impl ConsulAgentService {
             registry,
             check_index,
             raft_node: None,
+            standalone_db: None,
         }
+    }
+
+    /// Attach persistent embedded RocksDB for standalone catalog writes.
+    pub fn with_standalone_rocks(mut self, db: Arc<DB>) -> Self {
+        self.standalone_db = Some(db);
+        self
     }
 
     /// Create an agent service with Raft-replicated storage (cluster mode).
@@ -88,6 +102,7 @@ impl ConsulAgentService {
             registry,
             check_index,
             raft_node: Some(raft_node),
+            standalone_db: None,
         }
     }
 
@@ -126,12 +141,18 @@ impl ConsulAgentService {
         data: &[u8],
     ) -> Result<(), String> {
         if self.raft_node.is_none() {
-            self.naming_store.upsert_by_service_id(
+            let stale = self.naming_store.upsert_by_service_id(
                 namespace,
                 key,
                 service_id,
                 bytes::Bytes::copy_from_slice(data),
             );
+            if let Some(db) = self.standalone_db.as_deref() {
+                if let Some(stale) = stale {
+                    standalone_delete(db, CF_CONSUL_CATALOG, &stale);
+                }
+                standalone_put(db, CF_CONSUL_CATALOG, key, data);
+            }
             return Ok(());
         }
         let stale = self
@@ -161,6 +182,9 @@ impl ConsulAgentService {
         if self.raft_node.is_none() {
             self.naming_store
                 .remove_by_service_id(namespace, service_id);
+            if let Some(db) = self.standalone_db.as_deref() {
+                standalone_delete(db, CF_CONSUL_CATALOG, key);
+            }
             return Ok(());
         }
         self.write_raft(ConsulRaftRequest::CatalogDeregister {
@@ -301,6 +325,7 @@ impl ConsulAgentService {
                 docker_container_id: None,
                 interval: std::time::Duration::ZERO,
                 timeout: std::time::Duration::ZERO,
+                wire_timeout: None,
                 ttl: None,
                 success_before_passing: 0,
                 failures_before_critical: 0,
@@ -2288,6 +2313,7 @@ mod tests {
             docker_container_id: None,
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(1),
+            wire_timeout: None,
             ttl: None,
             success_before_passing: 0,
             failures_before_critical: 0,

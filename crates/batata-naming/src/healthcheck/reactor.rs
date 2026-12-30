@@ -874,6 +874,7 @@ mod tests {
             docker_container_id: None,
             interval: Duration::from_millis(100),
             timeout: Duration::from_millis(200),
+            wire_timeout: None,
             ttl: None,
             success_before_passing: 0,
             failures_before_critical: 0,
@@ -964,6 +965,7 @@ mod tests {
             docker_container_id: None,
             interval: Duration::from_millis(100), // Fast interval for test
             timeout: Duration::from_millis(200),
+            wire_timeout: None,
             ttl: None,
             success_before_passing: 0,
             failures_before_critical: 0,
@@ -1054,6 +1056,7 @@ mod tests {
             docker_container_id: None,
             interval: Duration::from_millis(50),
             timeout: Duration::from_millis(100),
+            wire_timeout: None,
             ttl: None,
             success_before_passing: 0,
             failures_before_critical: 0,

@@ -1497,33 +1497,45 @@ pub struct HealthCheckDefinition {
     #[serde(
         rename = "Interval",
         serialize_with = "nanos_to_duration_string",
-        deserialize_with = "duration_string_or_nanos"
+        deserialize_with = "duration_string_or_nanos",
+        skip_serializing_if = "is_zero"
     )]
     pub interval_duration: u64,
     #[serde(
         rename = "Timeout",
         serialize_with = "nanos_to_duration_string",
-        deserialize_with = "duration_string_or_nanos"
+        deserialize_with = "duration_string_or_nanos",
+        skip_serializing_if = "is_zero"
     )]
     /// The `timeout_duration` field.
     pub timeout_duration: u64,
     #[serde(
         rename = "DeregisterCriticalServiceAfter",
         serialize_with = "nanos_to_duration_string",
-        deserialize_with = "duration_string_or_nanos"
+        deserialize_with = "duration_string_or_nanos",
+        skip_serializing_if = "is_zero"
     )]
     /// The `deregister_critical_service_after_duration` field.
     pub deregister_critical_service_after_duration: u64,
 }
 
+fn is_zero(nanos: &u64) -> bool {
+    *nanos == 0
+}
+
 /// Serialize nanoseconds as a human-readable duration string (e.g. "10s", "5m0s").
 /// Matches Go's time.Duration.String() output format used by Consul.
 fn nanos_to_duration_string<S: serde::Serializer>(nanos: &u64, s: S) -> Result<S::Ok, S::Error> {
-    let total_secs = *nanos / 1_000_000_000;
-    let remaining_nanos = *nanos % 1_000_000_000;
+    s.serialize_str(&go_duration_string(*nanos))
+}
 
-    if *nanos == 0 {
-        return s.serialize_str("0s");
+/// Go `time.Duration.String()` formatting used by Consul wire duration fields.
+pub(crate) fn go_duration_string(nanos: u64) -> String {
+    let total_secs = nanos / 1_000_000_000;
+    let remaining_nanos = nanos % 1_000_000_000;
+
+    if nanos == 0 {
+        return "0s".to_string();
     }
 
     let mut result = String::new();
@@ -1552,7 +1564,7 @@ fn nanos_to_duration_string<S: serde::Serializer>(nanos: &u64, s: S) -> Result<S
         result.push_str("0s");
     }
 
-    s.serialize_str(&result)
+    result
 }
 
 /// Deserialize duration from either a human-readable string ("10s") or nanosecond number.
@@ -1871,7 +1883,9 @@ impl From<&AgentServiceRegistration> for AgentService {
             connect: reg.connect.clone(),
             tagged_addresses: reg.tagged_addresses.clone(),
             namespace: reg.namespace.clone(),
-            peer_name: Some(String::new()),
+            // Upstream `structs.AgentService` omits `PeerName` when empty;
+            // emitting `""` diverges from the 2.1.1 agent/checks wire shape.
+            peer_name: None,
             create_index: Some(1),
             modify_index: Some(1),
             socket_path: reg.socket_path.clone(),
@@ -2179,14 +2193,15 @@ pub struct Session {
     #[serde(rename = "TTL")]
     /// The `ttl` field.
     pub ttl: String,
-    /// Deprecated: use NodeChecks/ServiceChecks. Kept for backward compatibility.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Deprecated upstream v1.7.0 field: upstream no longer emits `Checks`
+    /// on session reads (only `NodeChecks`/`ServiceChecks`). Kept for
+    /// deserialization compatibility with existing persisted sessions.
+    #[serde(skip_serializing, default)]
     pub checks: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// The `node_checks` field.
     pub node_checks: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    /// The `service_checks` field.
+    /// The `service_checks` field; upstream emits `null` rather than omitting.
     pub service_checks: Option<Vec<SessionServiceCheck>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// The `namespace` field.
@@ -3096,5 +3111,57 @@ mod serde_naming_contract {
 
         let parsed: Weights = serde_json::from_str(r#"{"Passing":5,"Warning":2}"#).unwrap();
         assert_eq!((parsed.passing, parsed.warning), (5, 2));
+    }
+
+    #[test]
+    fn session_serialization_matches_upstream_2_1_1_fields() {
+        let session = Session {
+            id: "s1".to_string(),
+            name: "sdkdiff-session".to_string(),
+            node: "c1".to_string(),
+            lock_delay: 15_000_000_000,
+            behavior: "delete".to_string(),
+            ttl: "30s".to_string(),
+            checks: Some(vec!["serfHealth".to_string()]),
+            node_checks: Some(vec!["serfHealth".to_string()]),
+            service_checks: None,
+            namespace: None,
+            create_index: 1,
+            modify_index: 1,
+        };
+        let value = serde_json::to_value(&session).unwrap();
+        let obj = value.as_object().unwrap();
+        assert!(
+            !obj.contains_key("Checks"),
+            "upstream omits deprecated Checks"
+        );
+        assert!(obj.contains_key("ServiceChecks"));
+        assert!(obj["ServiceChecks"].is_null());
+        assert_eq!(obj["NodeChecks"], serde_json::json!(["serfHealth"]));
+    }
+
+    #[test]
+    fn agent_check_definition_and_service_peer_name_match_upstream_2_1_1() {
+        // Upstream `HealthCheckDefinition.MarshalJSON` omits zero durations,
+        // so a zero definition serializes as `{}` (agent/checks).
+        assert_eq!(
+            serde_json::to_value(HealthCheckDefinition::default()).unwrap(),
+            serde_json::json!({})
+        );
+        assert_eq!(go_duration_string(0), "0s");
+        assert_eq!(go_duration_string(5_000_000_000), "5s");
+        assert_eq!(go_duration_string(1_500_000_000), "1.500s");
+
+        // Upstream `structs.AgentService` omits empty `PeerName`.
+        let reg = AgentServiceRegistration {
+            name: "sdkdiff-service".to_string(),
+            ..Default::default()
+        };
+        let svc = AgentService::from(&reg);
+        let value = serde_json::to_value(&svc).unwrap();
+        assert!(
+            !value.as_object().unwrap().contains_key("PeerName"),
+            "empty PeerName must be omitted"
+        );
     }
 }

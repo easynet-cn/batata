@@ -496,6 +496,7 @@ pub fn check(
         docker_container_id: None,
         interval: std::time::Duration::from_secs(10),
         timeout: std::time::Duration::from_secs(1),
+        wire_timeout: None,
         ttl: None,
         success_before_passing: 0,
         failures_before_critical: 0,

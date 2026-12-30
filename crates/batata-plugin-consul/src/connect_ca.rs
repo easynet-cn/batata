@@ -245,6 +245,51 @@ pub struct Intention {
     pub modify_index: u64,
 }
 
+/// Upstream `GET /v1/connect/intentions` legacy projection produced from
+/// `service-intentions` config entries (`agent/consul/intention_endpoint.go`).
+/// It intentionally omits `ID`, `Description`, `Meta`, `CreatedAt` and
+/// `UpdatedAt`, and always carries `SourceType`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct IntentionListStub {
+    /// Allow or deny action.
+    pub action: IntentionAction,
+    /// Creation Raft/index high-water mark.
+    pub create_index: u64,
+    /// Destination namespace.
+    #[serde(rename = "DestinationNS")]
+    pub destination_ns: String,
+    /// Destination service name.
+    pub destination_name: String,
+    /// Last modification index.
+    pub modify_index: u64,
+    /// Upstream-computed precedence.
+    pub precedence: i32,
+    /// Source namespace.
+    #[serde(rename = "SourceNS")]
+    pub source_ns: String,
+    /// Source service name.
+    pub source_name: String,
+    /// Source type (always "consul" in OSS).
+    pub source_type: String,
+}
+
+impl From<Intention> for IntentionListStub {
+    fn from(intention: Intention) -> Self {
+        Self {
+            action: intention.action,
+            create_index: intention.create_index,
+            destination_ns: intention.destination_ns,
+            destination_name: intention.destination_name,
+            modify_index: intention.modify_index,
+            precedence: intention.precedence,
+            source_ns: intention.source_ns,
+            source_name: intention.source_name,
+            source_type: "consul".to_string(),
+        }
+    }
+}
+
 /// Request to create/update an intention
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -474,6 +519,10 @@ pub struct ConsulConnectCAService {
     rocks_db: Option<Arc<DB>>,
     /// Optional Raft writer for cluster-mode replication
     raft_node: Option<Arc<ConsulRaftWriter>>,
+    /// Optional config entry service kept in sync when legacy intention
+    /// writes create/upsert `service-intentions` entries (upstream 2.1.1
+    /// `IntentionMutation` behavior).
+    config_entry: Option<Arc<crate::config_entry::ConsulConfigEntryService>>,
 }
 
 impl ConsulConnectCAService {
@@ -516,6 +565,7 @@ impl ConsulConnectCAService {
             ca_key_pem: Arc::new(std::sync::RwLock::new(ca_key_pem)),
             rocks_db: None,
             raft_node: None,
+            config_entry: None,
         }
     }
 
@@ -704,6 +754,7 @@ impl ConsulConnectCAService {
             ca_key_pem: Arc::new(std::sync::RwLock::new(ca_key_pem)),
             rocks_db: Some(db),
             raft_node: None,
+            config_entry: None,
         };
 
         if let Some((root_id, root, key_pem, config)) = generated_material {
@@ -738,6 +789,16 @@ impl ConsulConnectCAService {
     /// The `with_datacenter` method.
     pub fn with_datacenter(mut self, datacenter: String) -> Self {
         self.datacenter = datacenter;
+        self
+    }
+
+    /// Attach the config entry service so legacy intention mutations also
+    /// maintain the authoritative `service-intentions` config entry.
+    pub fn with_config_entry_service(
+        mut self,
+        config_entry: Arc<crate::config_entry::ConsulConfigEntryService>,
+    ) -> Self {
+        self.config_entry = Some(config_entry);
         self
     }
 
@@ -1154,7 +1215,12 @@ impl ConsulConnectCAService {
         let now = Utc::now().to_rfc3339();
         let index = self.index.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
-        let precedence = Self::compute_precedence(&req.source_name, &req.destination_name);
+        let precedence = Self::compute_precedence(
+            &req.source_ns,
+            &req.source_name,
+            &req.destination_ns,
+            &req.destination_name,
+        );
 
         let intention = Intention {
             id: id.clone(),
@@ -1202,7 +1268,72 @@ impl ConsulConnectCAService {
         } else {
             self.persist_intention_to_rocks(&id, &intention);
         }
+        self.sync_config_entry(&intention).await;
         intention
+    }
+
+    /// Mirror a legacy intention mutation into its `service-intentions`
+    /// config entry, matching upstream `IntentionMutation` in
+    /// `agent/consul/intention_endpoint.go`. Direct `ConfigEntryService`
+    /// calls avoid re-entering the config-entry → intention sync path.
+    async fn sync_config_entry(&self, intention: &Intention) {
+        use crate::config_entry::ConfigEntryRequest;
+
+        let Some(ref entries) = self.config_entry else {
+            return;
+        };
+        let name = intention.destination_name.clone();
+        let source_name = intention.source_name.clone();
+        let source_ns = intention.source_ns.clone();
+
+        let mut source = serde_json::Map::new();
+        source.insert("Name".to_string(), serde_json::json!(source_name));
+        if source_ns != "default" {
+            source.insert("Namespace".to_string(), serde_json::json!(source_ns));
+        }
+        source.insert("Action".to_string(), serde_json::json!(intention.action));
+        source.insert(
+            "Precedence".to_string(),
+            serde_json::json!(intention.precedence),
+        );
+        source.insert("Type".to_string(), serde_json::json!("consul"));
+
+        let mut sources: Vec<serde_json::Value> = entries
+            .get_entry("service-intentions", &name)
+            .and_then(|entry| {
+                entry
+                    .extra
+                    .get("Sources")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+            })
+            .unwrap_or_default();
+        let source_is_same = |s: &serde_json::Value| {
+            s.get("Name").and_then(|v| v.as_str()) == Some(source_name.as_str())
+                && s.get("Namespace")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("default")
+                    == source_ns
+        };
+        if let Some(pos) = sources.iter().position(source_is_same) {
+            sources[pos] = serde_json::Value::Object(source);
+        } else {
+            sources.push(serde_json::Value::Object(source));
+        }
+        let mut extra = std::collections::HashMap::new();
+        extra.insert("Sources".to_string(), serde_json::Value::Array(sources));
+        let req = ConfigEntryRequest {
+            kind: "service-intentions".to_string(),
+            name,
+            namespace: (intention.destination_ns != "default")
+                .then(|| intention.destination_ns.clone()),
+            partition: None,
+            meta: None,
+            extra,
+        };
+        if let Err(e) = entries.apply_entry(req, None).await {
+            error!("Failed to sync service-intentions config entry: {}", e);
+        }
     }
 
     /// The `get_intention` method.
@@ -1239,7 +1370,12 @@ impl ConsulConnectCAService {
         entry.action = req.action;
         entry.permissions = req.permissions;
         entry.meta = req.meta;
-        entry.precedence = Self::compute_precedence(&req.source_name, &req.destination_name);
+        entry.precedence = Self::compute_precedence(
+            &entry.source_ns,
+            &entry.source_name,
+            &entry.destination_ns,
+            &entry.destination_name,
+        );
         entry.updated_at = Utc::now().to_rfc3339();
         entry.modify_index = index;
         Some(entry.clone())
@@ -1271,6 +1407,7 @@ impl ConsulConnectCAService {
         } else {
             self.persist_intention_to_rocks(&id, &updated);
         }
+        self.sync_config_entry(&updated).await;
         Some(updated)
     }
 
@@ -1376,13 +1513,26 @@ impl ConsulConnectCAService {
         matched
     }
 
-    fn compute_precedence(source: &str, destination: &str) -> i32 {
-        match (source, destination) {
-            ("*", "*") => 1,
-            (_, "*") => 2,
+    /// Upstream `structs.Intention.UpdatePrecedence` (`agent/structs/intention.go`):
+    /// destination specificity sets the ceiling (3/6/9) and source specificity
+    /// subtracts (2 - count_exact).
+    fn compute_precedence(
+        source_ns: &str,
+        source: &str,
+        destination_ns: &str,
+        destination: &str,
+    ) -> i32 {
+        let max = match (destination_ns, destination) {
             ("*", _) => 3,
-            (_, _) => 4,
-        }
+            (_, "*") => 6,
+            _ => 9,
+        };
+        let count_src = match (source_ns, source) {
+            ("*", _) => 0,
+            (_, "*") => 1,
+            _ => 2,
+        };
+        max - (2 - count_src)
     }
 
     /// Find an intention by exact source and destination name match
@@ -2085,8 +2235,13 @@ pub async fn list_intentions(
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
 
+    let stubs: Vec<IntentionListStub> = ca_service
+        .list_intentions()
+        .into_iter()
+        .map(IntentionListStub::from)
+        .collect();
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ConnectCA));
-    consul_ok(&meta).json(ca_service.list_intentions())
+    consul_ok(&meta).json(stubs)
 }
 
 /// POST /v1/connect/intentions - Create intention
@@ -2583,8 +2738,13 @@ pub async fn list_intentions_persistent(
         return HttpResponse::Forbidden().consul_error(ConsulError::new(authz.reason));
     }
 
+    let stubs: Vec<IntentionListStub> = ca_service
+        .list_intentions()
+        .into_iter()
+        .map(IntentionListStub::from)
+        .collect();
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ConnectCA));
-    consul_ok(&meta).json(ca_service.list_intentions())
+    consul_ok(&meta).json(stubs)
 }
 
 /// POST /v1/connect/intentions (persistent)
@@ -2970,7 +3130,8 @@ mod tests {
         assert_eq!(intention.source_name, "web");
         assert_eq!(intention.destination_name, "api");
         assert_eq!(intention.action, IntentionAction::Allow);
-        assert_eq!(intention.precedence, 4); // specific to specific
+        // Upstream structs.Intention.UpdatePrecedence: exact/exact => 9.
+        assert_eq!(intention.precedence, 9);
     }
 
     #[tokio::test]
@@ -3041,11 +3202,82 @@ mod tests {
         assert_eq!(intentions.len(), 2);
         // Higher precedence first
         assert!(intentions[0].precedence >= intentions[1].precedence);
-        // Verify specific intention is first (precedence 4 > 1)
+        // Verify specific intention is first (upstream precedence 9 > 5)
         assert_eq!(intentions[0].source_name, "a");
         assert_eq!(intentions[0].destination_name, "b");
+        assert_eq!(intentions[0].precedence, 9);
         assert_eq!(intentions[1].source_name, "*");
         assert_eq!(intentions[1].destination_name, "*");
+        assert_eq!(intentions[1].precedence, 5);
+    }
+
+    #[tokio::test]
+    async fn test_intention_list_stub_matches_upstream_fields() {
+        let service = ConsulConnectCAService::new();
+        let intention = service
+            .create_intention(IntentionRequest {
+                description: "keep internal".to_string(),
+                source_ns: String::new(),
+                source_name: "web".to_string(),
+                destination_ns: String::new(),
+                destination_name: "api".to_string(),
+                action: IntentionAction::Allow,
+                permissions: vec![],
+                meta: Default::default(),
+            })
+            .await;
+        let stub = IntentionListStub::from(intention);
+        let value = serde_json::to_value(&stub).unwrap();
+        let obj = value.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "Action",
+                "CreateIndex",
+                "DestinationNS",
+                "DestinationName",
+                "ModifyIndex",
+                "Precedence",
+                "SourceNS",
+                "SourceName",
+                "SourceType",
+            ]
+        );
+        assert_eq!(obj["Precedence"].as_i64(), Some(9));
+        assert_eq!(obj["SourceType"].as_str(), Some("consul"));
+    }
+
+    #[tokio::test]
+    async fn test_create_intention_syncs_service_intentions_config_entry() {
+        let entries = Arc::new(crate::config_entry::ConsulConfigEntryService::new());
+        let service = ConsulConnectCAService::new().with_config_entry_service(entries.clone());
+        service
+            .create_intention(IntentionRequest {
+                description: String::new(),
+                source_ns: String::new(),
+                source_name: "web".to_string(),
+                destination_ns: String::new(),
+                destination_name: "api".to_string(),
+                action: IntentionAction::Allow,
+                permissions: vec![],
+                meta: Default::default(),
+            })
+            .await;
+        let entry = entries
+            .get_entry("service-intentions", "api")
+            .expect("service-intentions config entry");
+        let sources = entry
+            .extra
+            .get("Sources")
+            .and_then(|v| v.as_array())
+            .expect("Sources array");
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["Name"].as_str(), Some("web"));
+        assert_eq!(sources[0]["Action"].as_str(), Some("allow"));
+        assert_eq!(sources[0]["Precedence"].as_i64(), Some(9));
+        assert_eq!(sources[0]["Type"].as_str(), Some("consul"));
     }
 
     #[tokio::test]

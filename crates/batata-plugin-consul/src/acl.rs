@@ -2,7 +2,6 @@
 // Provides token-based authentication and authorization for Consul API endpoints
 // Supports both in-memory storage and persistent storage via ConfigService
 
-use batata_common::datetime::DateTimeExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -37,6 +36,14 @@ pub const ANONYMOUS_SECRET: &str = "anonymous";
 /// Placeholder returned instead of secrets when the caller lacks `acl:write`.
 /// Matches upstream `aclfilter.RedactedToken`.
 pub const ACL_REDACTED_SECRET: &str = "<hidden>";
+
+/// Upstream Consul marshals Go `time.Time` as RFC3339Nano in UTC (`Z` suffix).
+fn go_rfc3339_nano() -> String {
+    batata_common::datetime::rfc3339_z(
+        batata_common::datetime::Utc::now(),
+        batata_common::datetime::Precision::Auto,
+    )
+}
 
 /// Canonical agent ACL token targets for `PUT /v1/agent/token/{target}`.
 ///
@@ -127,6 +134,9 @@ pub struct AclTokenExpanded {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct AclToken {
+    /// Optional human-readable token name; upstream omits it when empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// The `accessor_id` field.
     #[serde(rename = "AccessorID")]
     pub accessor_id: String,
@@ -206,6 +216,81 @@ pub struct AclPolicy {
     pub create_time: String,
     /// The `modify_time` field.
     pub modify_time: String,
+}
+
+/// Upstream `structs.ACLPolicyListStub` (`agent/structs/acl.go`): the list
+/// endpoint returns policy stubs without `Rules` or timestamp fields.
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AclPolicyListStub {
+    /// Policy ID.
+    #[serde(rename = "ID")]
+    pub id: String,
+    /// Policy name.
+    pub name: String,
+    /// Policy description.
+    pub description: String,
+    /// Optional datacenter scope.
+    pub datacenters: Option<Vec<String>>,
+}
+
+impl From<AclPolicy> for AclPolicyListStub {
+    fn from(policy: AclPolicy) -> Self {
+        Self {
+            id: policy.id,
+            name: policy.name,
+            description: policy.description,
+            datacenters: policy.datacenters,
+        }
+    }
+}
+
+/// Upstream `structs.ACLTokenListStub` (`agent/structs/acl.go`): the list
+/// endpoint keeps `Name` and `CreateTime` while omitting `ModifyTime` and
+/// empty `Roles`/`Policies`.
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct AclTokenListStub {
+    /// Optional token name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Accessor ID.
+    #[serde(rename = "AccessorID")]
+    pub accessor_id: String,
+    /// Secret ID, or upstream redaction marker.
+    #[serde(rename = "SecretID")]
+    pub secret_id: String,
+    /// Token description.
+    pub description: String,
+    /// Attached policy links.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub policies: Vec<PolicyLink>,
+    /// Attached role links.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<RoleLink>,
+    /// Whether the token is local to this datacenter.
+    pub local: bool,
+    /// Optional expiration timestamp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiration_time: Option<String>,
+    /// Creation timestamp.
+    pub create_time: String,
+}
+
+impl From<AclToken> for AclTokenListStub {
+    fn from(token: AclToken) -> Self {
+        Self {
+            name: token.name.filter(|s| !s.is_empty()),
+            accessor_id: token.accessor_id,
+            secret_id: token.secret_id.unwrap_or_default(),
+            description: token.description,
+            policies: token.policies,
+            roles: token.roles,
+            local: token.local,
+            expiration_time: token.expiration_time,
+            create_time: token.create_time,
+        }
+    }
 }
 
 /// ACL Role structure
@@ -887,8 +972,9 @@ impl AclService {
         {
             return;
         }
-        let now = batata_common::datetime::Utc::now().to_rfc3339();
+        let now = go_rfc3339_nano();
         let token = AclToken {
+            name: None,
             accessor_id: ANONYMOUS_ACCESSOR_ID.to_string(),
             secret_id: Some(ANONYMOUS_SECRET.to_string()),
             description: "Anonymous Token".to_string(),
@@ -984,8 +1070,8 @@ peering = "write"
 "#
             .to_string(),
             datacenters: None,
-            create_time: batata_common::datetime::Utc::now().to_rfc3339(),
-            modify_time: batata_common::datetime::Utc::now().to_rfc3339(),
+            create_time: go_rfc3339_nano(),
+            modify_time: go_rfc3339_nano(),
         };
         self.store.put_policy(&mgmt_policy).await;
 
@@ -999,6 +1085,7 @@ peering = "write"
             BOOTSTRAP_ACCESSOR_ID
         );
         let bootstrap_token = AclToken {
+            name: None,
             accessor_id: BOOTSTRAP_ACCESSOR_ID.to_string(),
             secret_id: Some(bootstrap_secret.clone()),
             description: "Bootstrap Token (Management)".to_string(),
@@ -1013,8 +1100,8 @@ peering = "write"
             local: false,
             expiration_time: None,
             expiration_ttl: None,
-            create_time: batata_common::datetime::Utc::now().to_rfc3339(),
-            modify_time: batata_common::datetime::Utc::now().to_rfc3339(),
+            create_time: go_rfc3339_nano(),
+            modify_time: go_rfc3339_nano(),
         };
         self.store
             .put_token(&bootstrap_secret, &bootstrap_token)
@@ -1105,7 +1192,24 @@ peering = "write"
         local: bool,
         expiration_ttl: Option<&str>,
     ) -> AclToken {
-        self.create_token_with_bindings(
+        self.create_token_named(None, description, policies, roles, local, expiration_ttl)
+            .await
+    }
+
+    /// Create a named token, preserving the upstream `Name` field on the
+    /// stored token and its list stub.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_token_named(
+        &self,
+        name: Option<&str>,
+        description: &str,
+        policies: Vec<String>,
+        roles: Vec<String>,
+        local: bool,
+        expiration_ttl: Option<&str>,
+    ) -> AclToken {
+        self.create_token_with_bindings_named(
+            name,
             description,
             policies,
             roles,
@@ -1132,8 +1236,35 @@ peering = "write"
         local: bool,
         expiration_ttl: Option<&str>,
     ) -> AclToken {
+        self.create_token_with_bindings_named(
+            None,
+            description,
+            policies,
+            roles,
+            service_identities,
+            node_identities,
+            templated_policies,
+            local,
+            expiration_ttl,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_token_with_bindings_named(
+        &self,
+        name: Option<&str>,
+        description: &str,
+        policies: Vec<String>,
+        roles: Vec<String>,
+        service_identities: Option<Vec<ServiceIdentity>>,
+        node_identities: Option<Vec<NodeIdentity>>,
+        templated_policies: Option<Vec<TemplatedPolicyLink>>,
+        local: bool,
+        expiration_ttl: Option<&str>,
+    ) -> AclToken {
         let now = batata_common::datetime::Utc::now();
-        let now_str = now.to_rfc3339();
+        let now_str = go_rfc3339_nano();
         let accessor_id = uuid::Uuid::new_v4().to_string();
         let secret_id = uuid::Uuid::new_v4().to_string();
 
@@ -1166,7 +1297,13 @@ peering = "write"
                         std_dur.subsec_nanos() as i32,
                     );
                     let exp = now + chrono_dur;
-                    (Some(exp.to_rfc3339()), Some(std_dur.as_nanos() as u64))
+                    (
+                        Some(batata_common::datetime::rfc3339_z(
+                            exp,
+                            batata_common::datetime::Precision::Auto,
+                        )),
+                        Some(std_dur.as_nanos() as u64),
+                    )
                 } else {
                     (None, None)
                 }
@@ -1175,6 +1312,7 @@ peering = "write"
             };
 
         let token = AclToken {
+            name: name.filter(|s| !s.is_empty()).map(str::to_owned),
             accessor_id,
             secret_id: Some(secret_id.clone()),
             description: description.to_string(),
@@ -1275,7 +1413,7 @@ peering = "write"
             ));
         }
 
-        let now = batata_common::datetime::Utc::now().to_rfc3339();
+        let now = go_rfc3339_nano();
         let policy_id = uuid::Uuid::new_v4().to_string();
 
         let policy = AclPolicy {
@@ -1369,7 +1507,7 @@ peering = "write"
         service_identities: Option<Vec<ServiceIdentity>>,
         node_identities: Option<Vec<NodeIdentity>>,
     ) -> AclRole {
-        let now = batata_common::datetime::Utc::now().to_rfc3339();
+        let now = go_rfc3339_nano();
         let role_id = uuid::Uuid::new_v4().to_string();
 
         let mut policy_links = Vec::new();
@@ -1431,7 +1569,7 @@ peering = "write"
         node_identities: Option<Vec<NodeIdentity>>,
     ) -> Option<AclRole> {
         let mut role = self.get_role(id).await?;
-        let now = batata_common::datetime::Utc::now().to_rfc3339();
+        let now = go_rfc3339_nano();
 
         // Remove old name mapping if name is changing
         if let Some(new_name) = name
@@ -2391,8 +2529,9 @@ pub async fn list_tokens(
     for token in &mut tokens {
         redact_token_secret(token, reveal);
     }
+    let stubs: Vec<AclTokenListStub> = tokens.into_iter().map(AclTokenListStub::from).collect();
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
-    consul_ok(&meta).json(tokens)
+    consul_ok(&meta).json(stubs)
 }
 
 /// GET /v1/acl/token/{accessor_id}
@@ -2463,6 +2602,8 @@ pub async fn get_token(
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct CreateTokenRequest {
+    /// Upstream `ACLToken.Name`, omitted when unset.
+    pub name: Option<String>,
     /// The `description` field.
     pub description: Option<String>,
     /// The `policies` field.
@@ -2530,7 +2671,8 @@ pub async fn create_token(
     });
 
     let token = acl_service
-        .create_token(
+        .create_token_named(
+            body.name.as_deref(),
             body.description.as_deref().unwrap_or(""),
             policies,
             roles,
@@ -2890,8 +3032,9 @@ pub async fn list_policies(
     index_provider: web::Data<ConsulIndexProvider>,
 ) -> HttpResponse {
     let policies = acl_service.list_policies().await;
+    let stubs: Vec<AclPolicyListStub> = policies.into_iter().map(AclPolicyListStub::from).collect();
     let meta = ConsulResponseMeta::new(index_provider.current_index(ConsulTable::ACL));
-    consul_ok(&meta).json(policies)
+    consul_ok(&meta).json(stubs)
 }
 
 /// GET /v1/acl/policy/{id}
@@ -3574,7 +3717,7 @@ impl AclService {
         accessor_id: &str,
         update: TokenUpdateRequest,
     ) -> Option<AclToken> {
-        let now = batata_common::datetime::Utc::now().to_rfc3339();
+        let now = go_rfc3339_nano();
         let (secret_key, mut token) = self.store.find_token_by_accessor(accessor_id).await?;
 
         if let Some(desc) = update.description {
@@ -3622,7 +3765,7 @@ impl AclService {
         update: PolicyUpdateRequest,
     ) -> Result<AclPolicy, String> {
         self.validate_rules(&update.rules)?;
-        let now = batata_common::datetime::Utc::now().to_rfc3339();
+        let now = go_rfc3339_nano();
         let mut policy = self
             .store
             .get_policy(id)
@@ -4590,6 +4733,20 @@ fn is_valid_identity_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_acl_timestamps_use_go_rfc3339_nano_utc() {
+        let stamped = go_rfc3339_nano();
+        assert!(
+            stamped.ends_with('Z'),
+            "upstream Go time.Time marshals UTC with Z suffix: {stamped}"
+        );
+        assert!(
+            !stamped.contains("+00:00"),
+            "upstream never emits +00:00: {stamped}"
+        );
+        assert!(batata_common::datetime::parse_rfc3339(&stamped).is_ok());
+    }
 
     #[tokio::test]
     async fn test_acl_service_creation() {

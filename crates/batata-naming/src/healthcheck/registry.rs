@@ -180,6 +180,13 @@ pub struct InstanceCheckConfig {
     pub interval: Duration,
     /// The `timeout` value.
     pub timeout: Duration,
+    /// Timeout declared by the client on the wire (Consul `CheckDefinition.Timeout`).
+    /// `timeout` above is the effective execution timeout with a fallback, while
+    /// Consul 2.1.1's `HealthCheck.Timeout` echoes the declared duration ("0s"
+    /// when omitted). `None` means this config was created by a facade without
+    /// a declared timeout or predates this field.
+    #[serde(default)]
+    pub wire_timeout: Option<Duration>,
     // TTL params
     /// The `ttl` value.
     pub ttl: Option<Duration>,
@@ -1448,6 +1455,7 @@ mod tests {
             docker_container_id: None,
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
+            wire_timeout: None,
             ttl: None,
             success_before_passing: 0,
             failures_before_critical: 0,
@@ -1731,6 +1739,7 @@ mod tests {
             docker_container_id: None,
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
+            wire_timeout: None,
             ttl: Some(Duration::from_secs(30)),
             success_before_passing: 0,
             failures_before_critical: 0,

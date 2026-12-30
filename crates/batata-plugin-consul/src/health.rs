@@ -29,6 +29,7 @@ fn check_type_from_consul(s: &str) -> RegistryCheckType {
 
 use crate::acl::{AclService, ListAclFilter, ResourceType};
 use crate::check_index::ConsulCheckIndex;
+use crate::constants::CF_CONSUL_HEALTH_CHECKS;
 use crate::consul_meta::{ConsulResponseMeta, consul_ok};
 use crate::index_provider::{ConsulIndexProvider, ConsulTable};
 use crate::model::{
@@ -39,6 +40,7 @@ use crate::model::{
 };
 use crate::naming_store::ConsulNamingStore;
 use crate::peering::ConsulPeeringService;
+use crate::plugin::{standalone_delete, standalone_put};
 use crate::raft::{ConsulRaftRequest, ConsulRaftResponse};
 
 /// Handle blocking query wait if `index` query parameter is set.
@@ -110,9 +112,13 @@ pub struct ConsulHealthService {
     /// Alias check mappings: alias_check_id → (aliased_service_id or aliased_node)
     alias_map: Arc<dashmap::DashMap<String, AliasTarget>>,
     /// Optional Raft sink for cluster-mode check-config writes. When present,
-    /// register/deregister are authoritative only after the FSM applies them;
-    /// standalone mode keeps the local in-memory writes only.
+    /// register/deregister are authoritative only after the FSM applies them.
     raft_sink: Option<Arc<dyn HealthCheckRaftSink>>,
+    /// Persistent RocksDB for embedded standalone check-config writes.
+    standalone_db: Option<Arc<rocksdb::DB>>,
+    /// Shared Consul naming store used to propagate a service's tags onto
+    /// its checks, matching upstream `structs.HealthCheck.ServiceTags`.
+    naming_store: Option<Arc<crate::naming_store::ConsulNamingStore>>,
 }
 
 /// Target of an alias check (either a service ID or a node name).
@@ -137,6 +143,8 @@ impl ConsulHealthService {
             check_scheduler: Arc::new(std::sync::RwLock::new(None)),
             alias_map: Arc::new(dashmap::DashMap::new()),
             raft_sink: None,
+            standalone_db: None,
+            naming_store: None,
         }
     }
 
@@ -153,21 +161,55 @@ impl ConsulHealthService {
         self
     }
 
-    /// Persist a check-config mutation through the FSM when running in cluster
-    /// mode. A rejected apply is surfaced as an error so the leader cannot
+    /// Attach persistent embedded RocksDB for standalone check-config writes.
+    pub fn with_standalone_rocks(mut self, db: Arc<rocksdb::DB>) -> Self {
+        self.standalone_db = Some(db);
+        self
+    }
+
+    /// Attach the shared naming store so service tags are propagated to
+    /// checks on `/v1/agent/checks` and `/v1/health/*` responses.
+    pub fn with_naming_store(
+        mut self,
+        naming_store: Arc<crate::naming_store::ConsulNamingStore>,
+    ) -> Self {
+        self.naming_store = Some(naming_store);
+        self
+    }
+
+    /// Persist a check-config mutation through the FSM in cluster mode, or
+    /// directly into the same RocksDB CF in embedded standalone mode. A
+    /// rejected Raft apply is surfaced as an error so the leader cannot
     /// acknowledge a config that was never committed.
     async fn write_check_config(&self, request: ConsulRaftRequest) -> Result<(), String> {
-        let Some(ref sink) = self.raft_sink else {
-            return Ok(());
-        };
-        let response = sink.write(request).await?;
-        if response.success {
-            Ok(())
-        } else {
-            Err(response
-                .message
-                .unwrap_or_else(|| "Raft apply rejected the check write".to_string()))
+        if let Some(ref sink) = self.raft_sink {
+            let response = sink.write(request).await?;
+            return if response.success {
+                Ok(())
+            } else {
+                Err(response
+                    .message
+                    .unwrap_or_else(|| "Raft apply rejected the check write".to_string()))
+            };
         }
+        if let Some(ref db) = self.standalone_db {
+            match request {
+                ConsulRaftRequest::HealthCheckRegister {
+                    check_id,
+                    config_json,
+                } => standalone_put(
+                    db,
+                    CF_CONSUL_HEALTH_CHECKS,
+                    &check_id,
+                    config_json.as_bytes(),
+                ),
+                ConsulRaftRequest::HealthCheckDeregister { check_id } => {
+                    standalone_delete(db, CF_CONSUL_HEALTH_CHECKS, &check_id);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Set a callback for scheduling active health checks.
@@ -269,12 +311,15 @@ impl ConsulHealthService {
             .and_then(|s| crate::consul_meta::parse_go_duration(s))
             .unwrap_or(Duration::from_secs(10));
 
-        // Parse timeout
-        let timeout = registration
+        // Parse timeout. Upstream `structs.CheckDefinition.HealthCheck` echoes
+        // the declared timeout (`"0s"` when omitted) while the active checker
+        // applies its own fallback; keep both so execution stays bounded and
+        // the wire projection matches Consul 2.1.1.
+        let declared_timeout = registration
             .timeout
             .as_ref()
-            .and_then(|s| crate::consul_meta::parse_go_duration(s))
-            .unwrap_or(Duration::from_secs(5));
+            .and_then(|s| crate::consul_meta::parse_go_duration(s));
+        let timeout = declared_timeout.unwrap_or(Duration::from_secs(5));
 
         // Parse deregister critical after
         let deregister_critical_after = registration
@@ -316,6 +361,7 @@ impl ConsulHealthService {
             docker_container_id: registration.docker_container_id.clone(),
             interval,
             timeout,
+            wire_timeout: declared_timeout,
             ttl,
             success_before_passing: 0,
             failures_before_critical: 0,
@@ -366,10 +412,10 @@ impl ConsulHealthService {
         let is_active = config.check_type.is_active();
         // The reactor keys tasks by the registry key, which is node-qualified.
         let check_key = config.registry_key();
-        // Persist the config through the FSM in cluster mode so every replica
-        // survives a restart with the same check definitions. Serialize only
-        // when a sink is attached so standalone behaviour is unchanged.
-        let persisted_json = if self.raft_sink.is_some() {
+        // Persist the config through the FSM in cluster mode, or into the
+        // shared RocksDB in persistent embedded standalone mode, so every
+        // path survives a restart with the same check definitions.
+        let persisted_json = if self.raft_sink.is_some() || self.standalone_db.is_some() {
             Some(
                 serde_json::to_string(&config)
                     .map_err(|e| format!("Failed to serialize health check config: {}", e))?,
@@ -702,6 +748,23 @@ impl ConsulHealthService {
         }
     }
 
+    /// Upstream `structs.HealthCheck.ServiceTags` carries the owning service's
+    /// tags even when the check registration did not repeat them
+    /// (`agent/agent_endpoint.go:AgentChecks`).
+    fn resolve_service_tags(&self, configured: &[String], service_id: &str) -> Vec<String> {
+        if !configured.is_empty() || service_id.is_empty() {
+            return configured.to_vec();
+        }
+        self.naming_store
+            .as_ref()
+            .and_then(|store| store.get_by_service_id_any_ns(service_id))
+            .and_then(|bytes| {
+                serde_json::from_slice::<crate::model::AgentServiceRegistration>(&bytes).ok()
+            })
+            .and_then(|reg| reg.tags)
+            .unwrap_or_default()
+    }
+
     /// Convert (InstanceCheckConfig, InstanceCheckStatus) to HealthCheck
     fn to_health_check(
         &self,
@@ -720,36 +783,21 @@ impl ConsulHealthService {
             None
         };
 
-        let timeout_str = if !is_node_check && config.timeout.as_secs() > 0 {
-            Some(format!("{}s", config.timeout.as_secs()))
+        // Upstream `structs.CheckDefinition.HealthCheck` echoes the declared
+        // timeout via `c.Timeout.String()` (`"0s"` when omitted), independent
+        // of the active checker's internal fallback in `timeout`.
+        let timeout_str = if !is_node_check {
+            Some(crate::model::go_duration_string(
+                config.wire_timeout.unwrap_or_default().as_nanos() as u64,
+            ))
         } else {
             None
         };
 
-        // Consul returns empty Definition {} for node checks, full definition for service checks
-        let definition = if is_node_check {
-            Some(crate::model::HealthCheckDefinition::default())
-        } else {
-            Some(crate::model::HealthCheckDefinition {
-                http: config.http_url.clone(),
-                tcp: config.tcp_addr.clone(),
-                grpc: config.grpc_addr.clone(),
-                udp: None,
-                method: None,
-                header: None,
-                body: None,
-                tls_server_name: None,
-                tls_skip_verify: config.tls_skip_verify.then_some(true),
-                tcp_use_tls: None,
-                grpc_use_tls: None,
-                interval_duration: config.interval.as_nanos() as u64,
-                timeout_duration: config.timeout.as_nanos() as u64,
-                deregister_critical_service_after_duration: config
-                    .deregister_critical_after
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0),
-            })
-        };
+        // Upstream `structs.HealthCheck.Definition` stays zero (`{}`) on
+        // `/v1/agent/checks` because `CheckDefinition.HealthCheck(node)` only
+        // builds the check fields; the probe definition lives in `CheckType`.
+        let definition = Some(crate::model::HealthCheckDefinition::default());
 
         HealthCheck {
             // Report the check's owning node, not always the local one: a check
@@ -768,7 +816,7 @@ impl ConsulHealthService {
             output: status.output.clone(),
             service_id: service_id.to_string(),
             service_name: config.service_name.clone(),
-            service_tags: config.service_tags.clone(),
+            service_tags: self.resolve_service_tags(&config.service_tags, service_id),
             check_type: config.check_type.as_str().to_string(),
             interval: interval_str,
             timeout: timeout_str,
@@ -2328,6 +2376,58 @@ mod tests {
     }
 
     #[test]
+    fn test_to_health_check_echoes_declared_timeout_and_empty_definition() {
+        // Upstream `CheckDefinition.HealthCheck(node)` echoes the declared
+        // timeout (`"0s"` when omitted) and leaves `Definition` zero (`{}`),
+        // regardless of the active checker's internal 5s fallback.
+        let service = create_test_service();
+        let config = InstanceCheckConfig {
+            check_id: "sdkdiff-check".to_string(),
+            name: "sdkdiff-check".to_string(),
+            check_type: batata_naming::healthcheck::registry::CheckType::Http,
+            namespace: crate::health::CONSUL_INTERNAL_NAMESPACE.to_string(),
+            group_name: crate::health::CONSUL_INTERNAL_GROUP.to_string(),
+            service_name: "sdkdiff-service".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port: 18080,
+            cluster_name: crate::health::CONSUL_INTERNAL_CLUSTER.to_string(),
+            http_url: Some("http://127.0.0.1:18080/health".to_string()),
+            tls_skip_verify: false,
+            tcp_addr: None,
+            grpc_addr: None,
+            db_url: None,
+            script: None,
+            args: None,
+            docker_container_id: None,
+            interval: Duration::from_secs(30),
+            timeout: Duration::from_secs(5),
+            wire_timeout: None,
+            ttl: None,
+            success_before_passing: 0,
+            failures_before_critical: 0,
+            deregister_critical_after: None,
+            initial_status: batata_naming::healthcheck::registry::CheckStatus::Critical,
+            notes: String::new(),
+            service_tags: vec![],
+            node: "c1".to_string(),
+        };
+        let status = batata_naming::healthcheck::registry::InstanceCheckStatus {
+            status: batata_naming::healthcheck::registry::CheckStatus::Passing,
+            output: String::new(),
+            last_updated: 0,
+            consecutive_successes: 0,
+            consecutive_failures: 0,
+            critical_since: None,
+            last_response_time_ms: 0,
+        };
+        let wire =
+            serde_json::to_value(service.to_health_check(&config, &status, "sdkdiff-service"))
+                .unwrap();
+        assert_eq!(wire["Timeout"], serde_json::json!("0s"));
+        assert_eq!(wire["Definition"], serde_json::json!({}));
+    }
+
+    #[test]
     fn test_parse_duration() {
         assert_eq!(parse_duration("30s"), Some(30));
         assert_eq!(parse_duration("5m"), Some(300));
@@ -3346,6 +3446,7 @@ mod tests {
             docker_container_id: None,
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
+            wire_timeout: None,
             ttl: Some(Duration::from_secs(30)),
             success_before_passing: 0,
             failures_before_critical: 0,
@@ -3401,6 +3502,7 @@ mod tests {
             docker_container_id: None,
             interval: Duration::from_secs(10),
             timeout: Duration::from_secs(5),
+            wire_timeout: None,
             ttl: Some(Duration::from_secs(30)),
             success_before_passing: 0,
             failures_before_critical: 0,

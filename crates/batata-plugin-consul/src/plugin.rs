@@ -311,20 +311,51 @@ impl ConsulPlugin {
             .with_index_provider(index_provider.clone());
         let check_index = Arc::new(crate::check_index::ConsulCheckIndex::new());
         let peering = Arc::new(ConsulPeeringService::new());
-        let config_entry = ConsulConfigEntryService::new();
+        // Only the persistent embedded standalone path (no external store and
+        // no temporary legacy DB) owns a durable RocksDB. Attach it to the
+        // in-memory services so restart replays the exact terminal state the
+        // cluster FSM would have persisted.
+        let persistent_standalone_db = if store.is_none() && db_dir.is_none() {
+            Some(shared_db.clone())
+        } else {
+            None
+        };
+        if let Some(ref db) = persistent_standalone_db {
+            replay_catalog_from_db(db, &naming_store);
+            restore_checks_from_db(db, &registry);
+        }
+        let config_entry = match persistent_standalone_db.as_ref() {
+            Some(db) => ConsulConfigEntryService::with_rocks(db.clone()),
+            None => ConsulConfigEntryService::new(),
+        };
+
+        let mut agent =
+            ConsulAgentService::new(naming_store.clone(), registry.clone(), check_index.clone());
+        let mut health = ConsulHealthService::new(registry.clone(), check_index)
+            .with_node_name(self.dc_config.node_name.clone())
+            .with_naming_store(naming_store.clone());
+        let mut catalog =
+            ConsulCatalogService::with_dc_config(naming_store.clone(), &self.dc_config)
+                .with_index_provider(index_provider.clone());
+        if let Some(ref db) = persistent_standalone_db {
+            agent = agent.with_standalone_rocks(db.clone());
+            health = health.with_standalone_rocks(db.clone());
+            catalog = catalog.with_standalone_rocks(db.clone());
+        }
+
+        let connect_ca = match persistent_standalone_db.as_ref() {
+            Some(db) => ConsulConnectCAService::with_rocks(db.clone()),
+            None => ConsulConnectCAService::new(),
+        }
+        .with_datacenter(self.dc_config.datacenter.clone())
+        .with_config_entry_service(Arc::new(config_entry.clone()));
 
         ConsulPluginInner {
             naming_store: naming_store.clone(),
-            agent: ConsulAgentService::new(
-                naming_store.clone(),
-                registry.clone(),
-                check_index.clone(),
-            ),
-            health: ConsulHealthService::new(registry.clone(), check_index)
-                .with_node_name(self.dc_config.node_name.clone()),
+            agent,
+            health,
             kv,
-            catalog: ConsulCatalogService::with_dc_config(naming_store.clone(), &self.dc_config)
-                .with_index_provider(index_provider.clone()),
+            catalog,
             namespace_service: crate::namespace::ConsulNamespaceService::new(
                 index_provider.clone(),
             ),
@@ -364,7 +395,7 @@ impl ConsulPlugin {
             connect: ConsulConnectService::new()
                 .with_peering_service(peering.clone())
                 .with_config_entry_service(Arc::new(config_entry.clone())),
-            connect_ca: ConsulConnectCAService::new(),
+            connect_ca,
             coordinate: ConsulCoordinateService::new()
                 .with_node_name(self.dc_config.node_name.clone()),
             snapshot: ConsulSnapshotService::new(),
@@ -422,6 +453,7 @@ impl ConsulPlugin {
             self.dc_config.consul_port,
         ));
         let config_entry = ConsulConfigEntryService::with_raft(db.clone(), consul_raft.clone());
+        let connect_ca = connect_ca.with_config_entry_service(Arc::new(config_entry.clone()));
 
         ConsulPluginInner {
             naming_store: naming_store.clone(),
@@ -433,6 +465,7 @@ impl ConsulPlugin {
             ),
             health: ConsulHealthService::new(registry.clone(), check_index)
                 .with_node_name(self.dc_config.node_name.clone())
+                .with_naming_store(naming_store.clone())
                 .with_raft_sink(consul_raft.clone()),
             kv,
             catalog: ConsulCatalogService::with_raft(
@@ -1464,6 +1497,28 @@ impl ConsulPlugin {
     }
 }
 
+/// Standalone persistent write mirroring the cluster FSM's CF/key layout.
+///
+/// Cluster mode writes these CFs through `ConsulRaftPluginHandler`; embedded
+/// standalone has no Raft log, so it writes the exact same bytes directly.
+/// The replay helpers below then restore the identical terminal state.
+pub(crate) fn standalone_put(db: &DB, cf: &str, key: &str, value: &[u8]) {
+    if let Some(handle) = db.cf_handle(cf)
+        && let Err(e) = db.put_cf(handle, key.as_bytes(), value)
+    {
+        tracing::error!("Failed to persist {}:{} to RocksDB: {}", cf, key, e);
+    }
+}
+
+/// Standalone persistent delete mirroring the cluster FSM's CF/key layout.
+pub(crate) fn standalone_delete(db: &DB, cf: &str, key: &str) {
+    if let Some(handle) = db.cf_handle(cf)
+        && let Err(e) = db.delete_cf(handle, key.as_bytes())
+    {
+        tracing::error!("Failed to delete {}:{} from RocksDB: {}", cf, key, e);
+    }
+}
+
 /// Rehydrate the in-memory `ConsulNamingStore` from committed catalog data.
 ///
 /// The apply-back hook keeps followers up to date while they are running, so
@@ -1980,6 +2035,276 @@ mod tests {
             legacy.inner().cluster_manager.is_some(),
             "the legacy key must be unwrapped into the single-Arc field"
         );
+    }
+
+    fn open_test_consul_db() -> (Arc<rocksdb::DB>, Arc<tempfile::TempDir>) {
+        let dir = Arc::new(tempfile::tempdir().expect("tempdir"));
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        opts.create_missing_column_families(true);
+        let cfs: Vec<_> = crate::constants::CONSUL_COLUMN_FAMILIES
+            .iter()
+            .map(|cf| rocksdb::ColumnFamilyDescriptor::new(*cf, rocksdb::Options::default()))
+            .collect();
+        let db = Arc::new(
+            rocksdb::DB::open_cf_descriptors(&opts, dir.path(), cfs).expect("open consul db"),
+        );
+        (db, dir)
+    }
+
+    /// Persistent embedded standalone must write the same CFs the cluster FSM
+    /// writes, so a cold restart replays catalog, checks, config entries and
+    /// intentions with zero terminal-state loss.
+    #[tokio::test]
+    async fn test_persistent_standalone_replays_all_consul_state() {
+        use crate::config_entry::{ConfigEntryRequest, ConsulConfigEntryService};
+        use crate::connect_ca::{ConsulConnectCAService, IntentionRequest};
+        use crate::naming_store::ConsulNamingStore;
+
+        let (db, _dir) = open_test_consul_db();
+        let naming_store = Arc::new(ConsulNamingStore::new());
+        let result_handler = Arc::new(crate::result_handler::ConsulResultHandler::new(
+            naming_store.clone(),
+            Arc::new(ConsulIndexProvider::new()),
+        ));
+        let registry = Arc::new(InstanceCheckRegistry::new(
+            result_handler as Arc<dyn batata_plugin::HealthCheckResultHandler>,
+        ));
+        let check_index = Arc::new(crate::check_index::ConsulCheckIndex::new());
+
+        let catalog =
+            ConsulCatalogService::new(naming_store.clone()).with_standalone_rocks(db.clone());
+        let reg: crate::catalog::CatalogRegistration = serde_json::from_value(serde_json::json!({
+            "Node": "c1",
+            "Address": "127.0.0.1",
+            "Service": {"ID": "sdkdiff-service", "Service": "sdkdiff-service", "Port": 18080}
+        }))
+        .expect("catalog registration");
+        assert!(catalog.register(&reg, "default"));
+
+        let health = ConsulHealthService::new(registry.clone(), check_index)
+            .with_node_name("c1".to_string())
+            .with_standalone_rocks(db.clone());
+        let check: crate::model::CheckRegistration = serde_json::from_value(serde_json::json!({
+            "Name": "sdkdiff-check",
+            "CheckID": "sdkdiff-check",
+            "ServiceID": "sdkdiff-service",
+            "TTL": "30s"
+        }))
+        .expect("check registration");
+        health.register_check(check).await.expect("register check");
+
+        let entries = ConsulConfigEntryService::with_rocks(db.clone());
+        let entry: ConfigEntryRequest = serde_json::from_value(serde_json::json!({
+            "Kind": "service-defaults",
+            "Name": "sdkdiff-service",
+            "Protocol": "http"
+        }))
+        .expect("config entry");
+        entries.apply_entry(entry, None).await.expect("apply entry");
+
+        let ca = ConsulConnectCAService::with_rocks(db.clone());
+        let intention: IntentionRequest = serde_json::from_value(serde_json::json!({
+            "SourceName": "sdkdiff-client",
+            "DestinationName": "sdkdiff-service",
+            "Action": "allow"
+        }))
+        .expect("intention");
+        ca.create_intention(intention).await;
+
+        // Cold restart: fresh in-memory services, same durable RocksDB.
+        let restarted_store = Arc::new(ConsulNamingStore::new());
+        assert_eq!(replay_catalog_from_db(&db, &restarted_store), 1);
+        assert!(
+            restarted_store
+                .service_names("default")
+                .contains(&"sdkdiff-service".to_string())
+        );
+
+        let restarted_handler = Arc::new(crate::result_handler::ConsulResultHandler::new(
+            restarted_store.clone(),
+            Arc::new(ConsulIndexProvider::new()),
+        ));
+        let restarted_registry = Arc::new(InstanceCheckRegistry::new(
+            restarted_handler as Arc<dyn batata_plugin::HealthCheckResultHandler>,
+        ));
+        assert_eq!(restore_checks_from_db(&db, &restarted_registry), 1);
+        assert!(
+            ConsulConfigEntryService::with_rocks(db.clone())
+                .get_entry("service-defaults", "sdkdiff-service")
+                .is_some()
+        );
+        assert_eq!(
+            ConsulConnectCAService::with_rocks(db.clone())
+                .list_intentions()
+                .len(),
+            1
+        );
+    }
+
+    /// Full `build_inner_standalone` wiring must persist every CF written by
+    /// its services (not just isolated service-level unit wiring), so a cold
+    /// restart replays the same terminal state as the cluster FSM.
+    #[tokio::test]
+    async fn test_build_inner_standalone_replays_terminal_state() {
+        use crate::config_entry::ConfigEntryRequest;
+        use crate::connect_ca::IntentionRequest;
+        use crate::naming_store::ConsulNamingStore;
+
+        let (db, _dir) = open_test_consul_db();
+        let plugin = ConsulPlugin::from_plugin_config(ConsulPluginConfig {
+            enabled: true,
+            dc_config: ConsulDatacenterConfig::new("dc1".to_string()),
+            ..ConsulPluginConfig::default()
+        });
+        let naming_store = Arc::new(ConsulNamingStore::new());
+        let index = ConsulIndexProvider::new();
+        let handler = Arc::new(crate::result_handler::ConsulResultHandler::new(
+            naming_store.clone(),
+            Arc::new(index.clone()),
+        ));
+        let registry = Arc::new(InstanceCheckRegistry::new(
+            handler as Arc<dyn batata_plugin::HealthCheckResultHandler>,
+        ));
+        let inner = plugin
+            .build_inner_standalone(naming_store, registry, index, db.clone(), None, None)
+            .await;
+
+        let reg: crate::catalog::CatalogRegistration = serde_json::from_value(serde_json::json!({
+            "Node": "c1",
+            "Address": "127.0.0.1",
+            "Service": {"ID": "sdkdiff-service", "Service": "sdkdiff-service", "Port": 18080}
+        }))
+        .expect("catalog registration");
+        assert!(inner.catalog.register(&reg, "default"));
+        let reg2: crate::catalog::CatalogRegistration = serde_json::from_value(serde_json::json!({
+            "Node": "c1",
+            "Address": "127.0.0.1",
+            "Service": {"ID": "sdkdiff-service-2", "Service": "sdkdiff-service-2", "Port": 18081}
+        }))
+        .expect("replicated catalog registration");
+        assert!(
+            inner
+                .catalog
+                .register_replicated(&reg2, "default")
+                .await
+                .unwrap()
+        );
+
+        let check: crate::model::CheckRegistration = serde_json::from_value(serde_json::json!({
+            "Name": "sdkdiff-check",
+            "CheckID": "sdkdiff-check",
+            "ServiceID": "sdkdiff-service",
+            "TTL": "30s"
+        }))
+        .expect("check registration");
+        inner
+            .health
+            .register_check(check)
+            .await
+            .expect("register check");
+
+        let entry: ConfigEntryRequest = serde_json::from_value(serde_json::json!({
+            "Kind": "service-defaults",
+            "Name": "sdkdiff-service",
+            "Protocol": "http",
+            "CreateIndex": 0,
+            "ModifyIndex": 0
+        }))
+        .expect("config entry");
+        inner
+            .config_entry
+            .apply_entry(entry, None)
+            .await
+            .expect("apply entry");
+
+        let intention: IntentionRequest = serde_json::from_value(serde_json::json!({
+            "SourceName": "sdkdiff-client",
+            "DestinationName": "sdkdiff-service",
+            "Action": "allow"
+        }))
+        .expect("intention");
+        inner.connect_ca.create_intention(intention).await;
+
+        // Cold restart through the exact startup replay path.
+        let restarted_store = Arc::new(ConsulNamingStore::new());
+        assert_eq!(replay_catalog_from_db(&db, &restarted_store), 2);
+        assert!(
+            restarted_store
+                .service_names("default")
+                .contains(&"sdkdiff-service".to_string())
+        );
+        assert!(
+            restarted_store
+                .service_names("default")
+                .contains(&"sdkdiff-service-2".to_string())
+        );
+
+        let restarted_handler = Arc::new(crate::result_handler::ConsulResultHandler::new(
+            restarted_store.clone(),
+            Arc::new(ConsulIndexProvider::new()),
+        ));
+        let restarted_registry = Arc::new(InstanceCheckRegistry::new(
+            restarted_handler as Arc<dyn batata_plugin::HealthCheckResultHandler>,
+        ));
+        assert_eq!(restore_checks_from_db(&db, &restarted_registry), 1);
+        assert!(
+            crate::config_entry::ConsulConfigEntryService::with_rocks(db.clone())
+                .get_entry("service-defaults", "sdkdiff-service")
+                .is_some()
+        );
+        assert_eq!(
+            crate::connect_ca::ConsulConnectCAService::with_rocks(db.clone())
+                .list_intentions()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_health_check_inherits_service_tags() {
+        use crate::naming_store::ConsulNamingStore;
+
+        let naming_store = Arc::new(ConsulNamingStore::new());
+        let catalog = ConsulCatalogService::new(naming_store.clone());
+        let reg: crate::catalog::CatalogRegistration = serde_json::from_value(serde_json::json!({
+            "Node": "c1",
+            "Address": "127.0.0.1",
+            "Service": {
+                "ID": "sdkdiff-service",
+                "Service": "sdkdiff-service",
+                "Tags": ["sdkdiff", "v1"],
+                "Port": 18080
+            }
+        }))
+        .expect("catalog registration");
+        assert!(catalog.register(&reg, "default"));
+
+        let result_handler = Arc::new(crate::result_handler::ConsulResultHandler::new(
+            naming_store.clone(),
+            Arc::new(ConsulIndexProvider::new()),
+        ));
+        let registry = Arc::new(InstanceCheckRegistry::new(
+            result_handler as Arc<dyn batata_plugin::HealthCheckResultHandler>,
+        ));
+        let health = ConsulHealthService::new(
+            registry,
+            Arc::new(crate::check_index::ConsulCheckIndex::new()),
+        )
+        .with_node_name("c1".to_string())
+        .with_naming_store(naming_store);
+        let check: crate::model::CheckRegistration = serde_json::from_value(serde_json::json!({
+            "Name": "sdkdiff-check",
+            "CheckID": "sdkdiff-check",
+            "ServiceID": "sdkdiff-service",
+            "TTL": "30s"
+        }))
+        .expect("check registration");
+        health.register_check(check).await.expect("register check");
+
+        let checks = health.get_all_checks().await;
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].service_tags, vec!["sdkdiff", "v1"]);
     }
 
     async fn create_test_plugin() -> ConsulPlugin {
