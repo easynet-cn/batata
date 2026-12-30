@@ -297,12 +297,22 @@ impl FileMemberLookup {
                 if current_modified == last_modified {
                     continue;
                 }
+                last_modified = current_modified;
+
+                // `batata.member.list` outranks `conf/cluster.conf` on initial
+                // load; a later file edit must not silently replace the list.
+                if config
+                    .config
+                    .get_string("batata.member.list")
+                    .is_ok_and(|list| !list.trim().is_empty())
+                {
+                    continue;
+                }
 
                 info!(
                     "Detected change in {}, reloading cluster members",
                     conf_path
                 );
-                last_modified = current_modified;
 
                 let path_for_read = conf_path.clone();
                 let parsed = tokio::task::spawn_blocking(move || {
@@ -782,6 +792,65 @@ mod tests {
             "hook must observe the reloaded members (lookup cache now holds {})",
             lookup.get_members().len()
         );
+    }
+
+    /// `batata.member.list` stays authoritative for the whole process lifetime:
+    /// editing cluster.conf at runtime must not replace the explicit member list.
+    #[tokio::test]
+    async fn test_file_lookup_ignores_conf_change_when_member_list_set() {
+        let dir = std::env::temp_dir().join(format!("batata-member-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cluster.conf");
+        std::fs::write(&path, "10.0.0.9:8848\n").unwrap();
+
+        let config = config::Config::builder()
+            .set_default("batata.standalone", false)
+            .unwrap()
+            .set_default("batata.server.main.port", 8848)
+            .unwrap()
+            .set_default("batata.version", "1.0.0")
+            .unwrap()
+            .set_default("batata.member.list", "10.0.0.1:8848,10.0.0.2:8848")
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let lookup =
+            FileMemberLookup::with_path(Configuration::from_config(config), path.to_str().unwrap())
+                .with_poll_interval(Duration::from_millis(50));
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let hook: MembersChangedHook = Arc::new(move |members| {
+            let tx = tx.clone();
+            Box::pin(async move {
+                let _ = tx.send(members.len()).await;
+            })
+        });
+        lookup.set_members_changed_hook(hook).await;
+
+        lookup.start().await.unwrap();
+        assert_eq!(lookup.get_members().len(), 2);
+
+        std::fs::write(&path, "10.0.0.9:8848\n10.0.0.10:8848\n").unwrap();
+        let observed = tokio::time::timeout(Duration::from_millis(300), rx.recv())
+            .await
+            .ok()
+            .flatten();
+
+        lookup.stop().await;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            observed, None,
+            "cluster.conf reload must not override batata.member.list"
+        );
+        let mut addrs: Vec<String> = lookup
+            .get_members()
+            .iter()
+            .map(|m| m.address.clone())
+            .collect();
+        addrs.sort();
+        assert_eq!(addrs, vec!["10.0.0.1:8848", "10.0.0.2:8848"]);
     }
 
     /// The address-server lookup must build its HTTP client with an explicit

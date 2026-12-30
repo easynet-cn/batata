@@ -750,7 +750,6 @@ cmd_sdk_matrix() {
                 ln -sfn "${COMBO_DIAG_DIR}/node-${i}/stdout.log" "${d}/stdout.log" || return 1
             fi
         done
-        rm -f "${ROOT}/conf/cluster.conf" || { fail "clean_dirs: 无法清理 conf/cluster.conf"; return 1; }
         return 0
     }
 
@@ -775,7 +774,6 @@ cmd_sdk_matrix() {
         } > "${out}/manifest.txt" 2>/dev/null || true
 
         [ -n "${COMBO_ARGS:-}" ] && printf '%s\n' "${COMBO_ARGS}" > "${out}/args.txt" 2>/dev/null || true
-        [ -f "${ROOT}/conf/cluster.conf" ] && cp "${ROOT}/conf/cluster.conf" "${out}/cluster.conf" 2>/dev/null || true
         ps -Ao pid,ppid,etime,command 2>/dev/null | grep -E 'batata-server|java|mvn' | grep -v grep > "${out}/processes.txt" 2>/dev/null || true
         lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -E ':(8848|8858|8868|8081|8082|8083|8500|8510|8520|18080|18081|17848|27848|18848|28848|18500|28500|7868)\b' > "${out}/ports.txt" 2>/dev/null || true
 
@@ -888,7 +886,6 @@ cmd_sdk_matrix() {
         # let a stale vote/log from a previous combo survive `rm -rf` failures
         # and prevented leader election (the cluster-mysql gate failure).
         local n_dirs=("${COMBO_DATA_ROOT}/rock-n1" "${COMBO_DATA_ROOT}/rock-n2" "${COMBO_DATA_ROOT}/rock-n3")
-        cluster_write_conf "$ROOT"
         local common=(-m cluster --batata.member.list="${CLUSTER_MEMBER_LIST}" --batata.plugin.consul.enabled=true --batata.plugin.apollo.enabled=true "${args[@]}")
         for i in 0 1 2; do
             local deploy=server
@@ -1352,7 +1349,6 @@ cmd_all() {
     SERVER_PIDS=()
     DOCKER_COMPOSE_STARTED=false
     SDK_DOCKER_STARTED=false
-    CLUSTER_CONF_BACKED_UP=false
     OVERALL_EXIT_CODE=0
     STAGE_RESULTS=()
 
@@ -1392,10 +1388,6 @@ cmd_all() {
             cd "$PROJECT_ROOT"
         fi
         rm -rf "${PROJECT_ROOT}/data/test-node"* "${PROJECT_ROOT}/logs/test-node"* 2>/dev/null || true
-        if [ "$CLUSTER_CONF_BACKED_UP" = true ] && [ -f "${PROJECT_ROOT}/conf/cluster.conf.bak" ]; then
-            mv "${PROJECT_ROOT}/conf/cluster.conf.bak" "${PROJECT_ROOT}/conf/cluster.conf"
-            log_info "Restored cluster.conf"
-        fi
     }
     trap cleanup EXIT
 
@@ -1543,19 +1535,17 @@ cmd_all() {
     run_cluster_embedded() {
         log_section "Stage: Full — Cluster Embedded E2E"
         cd "$PROJECT_ROOT"
-        if [ -f "${PROJECT_ROOT}/conf/cluster.conf" ]; then
-            cp "${PROJECT_ROOT}/conf/cluster.conf" "${PROJECT_ROOT}/conf/cluster.conf.bak"
-            CLUSTER_CONF_BACKED_UP=true
-        fi
-        cluster_write_conf "${PROJECT_ROOT}"
         local pid1 pid2 pid3
-        pid1=$(start_bg_server "cluster_node1" -m cluster --batata.sql.init.platform=embedded \
+        pid1=$(start_bg_server "cluster_node1" -m cluster --batata.member.list="${CLUSTER_MEMBER_LIST}" \
+            --batata.sql.init.platform=embedded \
             --batata.server.main.port=${CLUSTER_NODE_PORTS[0]} --batata.console.port=${CLUSTER_CONSOLE_PORTS[0]} \
             --batata.persistence.embedded.data_dir=data/test-node1 --batata.logs.path=logs/test-node1)
-        pid2=$(start_bg_server "cluster_node2" -m cluster --batata.sql.init.platform=embedded \
+        pid2=$(start_bg_server "cluster_node2" -m cluster --batata.member.list="${CLUSTER_MEMBER_LIST}" \
+            --batata.sql.init.platform=embedded \
             --batata.server.main.port=${CLUSTER_NODE_PORTS[1]} --batata.console.port=${CLUSTER_CONSOLE_PORTS[1]} \
             --batata.persistence.embedded.data_dir=data/test-node2 --batata.logs.path=logs/test-node2)
-        pid3=$(start_bg_server "cluster_node3" -m cluster --batata.sql.init.platform=embedded \
+        pid3=$(start_bg_server "cluster_node3" -m cluster --batata.member.list="${CLUSTER_MEMBER_LIST}" \
+            --batata.sql.init.platform=embedded \
             --batata.server.main.port=${CLUSTER_NODE_PORTS[2]} --batata.console.port=${CLUSTER_CONSOLE_PORTS[2]} \
             --batata.persistence.embedded.data_dir=data/test-node3 --batata.logs.path=logs/test-node3)
         local all_ready=true
@@ -1578,10 +1568,6 @@ cmd_all() {
         bash "${SCRIPT_DIR}/test_cluster_embedded.sh" || test_rc=$?
         stop_bg_server "$pid1"; stop_bg_server "$pid2"; stop_bg_server "$pid3"
         rm -rf "${PROJECT_ROOT}/data/test-node"* "${PROJECT_ROOT}/logs/test-node"* 2>/dev/null || true
-        if [ "$CLUSTER_CONF_BACKED_UP" = true ] && [ -f "${PROJECT_ROOT}/conf/cluster.conf.bak" ]; then
-            mv "${PROJECT_ROOT}/conf/cluster.conf.bak" "${PROJECT_ROOT}/conf/cluster.conf"
-            CLUSTER_CONF_BACKED_UP=false
-        fi
         if [ $test_rc -ne 0 ]; then
             log_fail "Cluster embedded E2E tests failed (exit code: ${test_rc})"
             return 1
@@ -1633,18 +1619,13 @@ cmd_all() {
                 return 1
             fi
         fi
-        if [ -f "${PROJECT_ROOT}/conf/cluster.conf" ] && [ ! -f "${PROJECT_ROOT}/conf/cluster.conf.bak" ]; then
-            cp "${PROJECT_ROOT}/conf/cluster.conf" "${PROJECT_ROOT}/conf/cluster.conf.bak"
-            CLUSTER_CONF_BACKED_UP=true
-        fi
-        cluster_write_conf "${PROJECT_ROOT}"
         local db_url="mysql://batata:batata@127.0.0.1:3307/batata_test"
         local pid1 pid2 pid3
-        pid1=$(start_bg_server "cluster_mysql_node1" -m cluster --db-url "$db_url" \
+        pid1=$(start_bg_server "cluster_mysql_node1" -m cluster --batata.member.list="${CLUSTER_MEMBER_LIST}" --db-url "$db_url" \
             --batata.server.main.port=${CLUSTER_NODE_PORTS[0]} --batata.console.port=${CLUSTER_CONSOLE_PORTS[0]} --batata.logs.path=logs/test-node1)
-        pid2=$(start_bg_server "cluster_mysql_node2" -m cluster --db-url "$db_url" \
+        pid2=$(start_bg_server "cluster_mysql_node2" -m cluster --batata.member.list="${CLUSTER_MEMBER_LIST}" --db-url "$db_url" \
             --batata.server.main.port=${CLUSTER_NODE_PORTS[1]} --batata.console.port=${CLUSTER_CONSOLE_PORTS[1]} --batata.logs.path=logs/test-node2)
-        pid3=$(start_bg_server "cluster_mysql_node3" -m cluster --db-url "$db_url" \
+        pid3=$(start_bg_server "cluster_mysql_node3" -m cluster --batata.member.list="${CLUSTER_MEMBER_LIST}" --db-url "$db_url" \
             --batata.server.main.port=${CLUSTER_NODE_PORTS[2]} --batata.console.port=${CLUSTER_CONSOLE_PORTS[2]} --batata.logs.path=logs/test-node3)
         local all_ready=true
         for port in "${CLUSTER_CONSOLE_PORTS[@]}"; do
@@ -1665,10 +1646,6 @@ cmd_all() {
         bash "${SCRIPT_DIR}/test_cluster_externaldb.sh" || test_rc=$?
         stop_bg_server "$pid1"; stop_bg_server "$pid2"; stop_bg_server "$pid3"
         rm -rf "${PROJECT_ROOT}/logs/test-node"* 2>/dev/null || true
-        if [ "$CLUSTER_CONF_BACKED_UP" = true ] && [ -f "${PROJECT_ROOT}/conf/cluster.conf.bak" ]; then
-            mv "${PROJECT_ROOT}/conf/cluster.conf.bak" "${PROJECT_ROOT}/conf/cluster.conf"
-            CLUSTER_CONF_BACKED_UP=false
-        fi
         log_info "Stopping test databases..."
         podman compose -f deploy/compose/podman-compose.test.yml down -v 2>/dev/null || true
         DOCKER_COMPOSE_STARTED=false

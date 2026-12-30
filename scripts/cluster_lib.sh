@@ -33,7 +33,9 @@ CLUSTER_CONSUL_NODE_NAMES=(c1 c2 c3)
 # Explicit node_id values are mandatory; they are the Raft identities.
 CLUSTER_MEMBER_LIST="127.0.0.1:8848?node_id=1,127.0.0.1:8858?node_id=2,127.0.0.1:8868?node_id=3"
 
-# Write the standard 3-node cluster.conf into <project_root>/conf/cluster.conf.
+# Optional helper to write the standard 3-node cluster.conf into
+# <project_root>/conf/cluster.conf. Test launchers pass
+# --batata.member.list=... instead and never modify this file.
 # Usage: cluster_write_conf <project_root>
 cluster_write_conf() {
     local root="$1"

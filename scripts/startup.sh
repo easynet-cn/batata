@@ -168,11 +168,6 @@ if [ "$SUBCMD" = "cluster" ]; then
         # Normalize to absolute path for robustness
         BINARY="$(cd "$(dirname "$BINARY")" && pwd)/$(basename "$BINARY")"
 
-        if [ ! -f "${BASE_DIR}/conf/cluster.conf" ]; then
-            log_info "Creating ${BASE_DIR}/conf/cluster.conf..."
-            cluster_write_conf "${BASE_DIR}"
-        fi
-
         log_info "Cleaning old data and logs..."
         rm -rf "${BASE_DIR}/data/node1" "${BASE_DIR}/data/node2" "${BASE_DIR}/data/node3" \
               "${BASE_DIR}/data/consul-rocksdb" "${BASE_DIR}/data/rocksdb" "${BASE_DIR}/data/batata_rocksdb" "${BASE_DIR}/data/cluster-pids"
