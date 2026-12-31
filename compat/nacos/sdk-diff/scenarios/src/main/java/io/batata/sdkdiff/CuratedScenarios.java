@@ -3,8 +3,11 @@ package io.batata.sdkdiff;
 import com.alibaba.nacos.api.NacosFactory;
 import com.alibaba.nacos.api.config.ConfigService;
 import com.alibaba.nacos.api.config.listener.Listener;
+import com.alibaba.nacos.api.config.model.ConfigCloneInfo;
 import com.alibaba.nacos.api.config.model.ConfigGrayInfo;
+import com.alibaba.nacos.api.config.model.SameConfigPolicy;
 import com.alibaba.nacos.api.exception.NacosException;
+import com.alibaba.nacos.api.model.v2.Result;
 import com.alibaba.nacos.api.naming.NamingService;
 import com.alibaba.nacos.api.naming.listener.EventListener;
 import com.alibaba.nacos.api.naming.pojo.Instance;
@@ -18,7 +21,9 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -254,8 +259,122 @@ public final class CuratedScenarios {
                             + " updatedBack=" + updatedBack + " delete=" + deleted);
         });
 
-        System.out.println("SUMMARY|total=9|pass=" + (9 - failures) + "|fail=" + failures);
+        // 3.3.2's casMd5 overload on publishConfig sends the `casMd5` HTTP
+        // header and surfaces a server-side CAS conflict as NacosException.
+        // Both the CAS success path and the stale-md5 rejection are asserted
+        // through the official maintainer SDK so the wire diff covers the
+        // header and the conflict response.
+        scenario("config-cas-publish", () -> {
+            if (admin == null) {
+                check(false, "maintainerServiceCreated=false");
+                return;
+            }
+            String dataId = "sdkdiff-curated-cas";
+            String v1 = "sdkdiff-cas-v1";
+            String v2 = "sdkdiff-cas-v2";
+            String v3 = "sdkdiff-cas-v3";
+            boolean created = false;
+            boolean casOk = false;
+            boolean conflictRejected = false;
+            String finalContent = null;
+            try {
+                created = admin.publishConfig(dataId, GROUP, "", v1,
+                        "sdkdiff-cas-app", "sdkdiff-cas-user", null, null, "text", "cas init", "");
+                String md5 = admin.getConfig(dataId, GROUP, "").getMd5();
+                casOk = md5 != null && !md5.isBlank()
+                        && admin.publishConfig(dataId, GROUP, "", v2,
+                                "sdkdiff-cas-app", "sdkdiff-cas-user", null, null, "text",
+                                "cas update", md5);
+                try {
+                    // md5 is stale after the CAS update; the server must reject.
+                    admin.publishConfig(dataId, GROUP, "", v3,
+                            "sdkdiff-cas-app", "sdkdiff-cas-user", null, null, "text",
+                            "cas stale", md5);
+                } catch (NacosException expected) {
+                    conflictRejected = true;
+                }
+                finalContent = admin.getConfig(dataId, GROUP, "").getContent();
+            } finally {
+                try {
+                    admin.deleteConfig(dataId, GROUP, "");
+                } catch (Exception ignored) {
+                    // cleanup best effort
+                }
+            }
+            check(created && casOk && conflictRejected && v2.equals(finalContent),
+                    "create=" + created + " casOk=" + casOk + " conflictRejected="
+                            + conflictRejected + " content=" + finalContent);
+        });
+
+        // 3.3.2 added cloneConfigWithResult, which preserves the Admin API
+        // business code/message/data on a failed clone instead of collapsing it
+        // into a generic NacosException. Assert the empty-selection business
+        // failure (100006) plus a real single-config clone success path.
+        scenario("config-clone-result", () -> {
+            if (admin == null) {
+                check(false, "maintainerServiceCreated=false");
+                return;
+            }
+            String ns = "public";
+            String srcId = "sdkdiff-curated-clone-src";
+            String dstId = "sdkdiff-curated-clone-dst";
+            String body = "sdkdiff-clone-v1";
+            boolean emptyFailure = false;
+            boolean cloned = false;
+            String clonedContent = null;
+            try {
+                Result<Map<String, Object>> empty = admin.cloneConfigWithResult(
+                        ns, ns, Collections.emptyList(),
+                        "sdkdiff-clone-probe", SameConfigPolicy.ABORT);
+                Integer emptyCount = intValue(empty.getData() == null
+                        ? null : empty.getData().get("succCount"));
+                emptyFailure = Integer.valueOf(100006).equals(empty.getCode())
+                        && Integer.valueOf(0).equals(emptyCount);
+
+                admin.publishConfig(srcId, GROUP, ns, body);
+                Long configId = admin.getConfig(srcId, GROUP, ns).getId();
+                ConfigCloneInfo info = new ConfigCloneInfo();
+                info.setConfigId(configId);
+                info.setTargetDataId(dstId);
+                info.setTargetGroupName(GROUP);
+                Result<Map<String, Object>> result = admin.cloneConfigWithResult(
+                        ns, ns, Collections.singletonList(info),
+                        "sdkdiff-clone-probe", SameConfigPolicy.OVERWRITE);
+                Integer succCount = intValue(result.getData() == null
+                        ? null : result.getData().get("succCount"));
+                cloned = Integer.valueOf(0).equals(result.getCode())
+                        && Integer.valueOf(1).equals(succCount);
+                clonedContent = admin.getConfig(dstId, GROUP, ns).getContent();
+            } finally {
+                for (String id : new String[] {dstId, srcId}) {
+                    try {
+                        admin.deleteConfig(id, GROUP, ns);
+                    } catch (Exception ignored) {
+                        // cleanup best effort
+                    }
+                }
+            }
+            check(emptyFailure && cloned && body.equals(clonedContent),
+                    "emptyFailure=" + emptyFailure + " cloned=" + cloned
+                            + " content=" + clonedContent);
+        });
+
+        System.out.println("SUMMARY|total=11|pass=" + (11 - failures) + "|fail=" + failures);
         System.exit(failures);
+    }
+
+    private static Integer intValue(Object value) {
+        if (value instanceof Number number) {
+            return number.intValue();
+        }
+        if (value instanceof String text) {
+            try {
+                return Integer.valueOf(text);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private static final HttpClient STATE_HTTP = HttpClient.newBuilder()

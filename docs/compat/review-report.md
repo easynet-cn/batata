@@ -20,19 +20,23 @@ more (section 8).
 
 ## 1. Baseline alignment
 
-**Decision (2026-12-04): align with Nacos 3.3.1 GA.** The upstream revision
-bump `a82b95acd` (`Bump revision to 3.3.1`, 2026-11-27) is on Maven Central as
-`nacos-client:3.3.1` / `nacos-maintainer-client:3.3.1`. The earlier decision to
-align with `3.3.0` GA is retained below as historical evidence; section 39
-records the 3.3.1 delta and what batata changed.
+**Decision (2026-12-31): align with Nacos 3.3.2 GA.** The upstream revision
+bump `0663cd1ea` (`Bump revision to 3.3.2`, 2026-12-30) is on Maven Central as
+`nacos-client:3.3.2` / `nacos-maintainer-client:3.3.2`, and
+`docker.io/nacos/nacos-server:v3.3.2` is published. The earlier decisions to
+align with `3.3.0` GA and `3.3.1` GA are retained below as historical evidence;
+section 39 records the 3.3.1 delta and what batata changed. The 3.3.2 delta
+(`a82b95acd..0663cd1ea`) changes no `.proto` files and no SQL DDL; only
+`distribution/conf/application.properties` changed among the nine pinned
+reference files (see `docs/compat/nacos/config-mapping.md`).
 
 | Where | Version | Meaning |
 |-------|---------|---------|
-| Alignment target | `3.3.1` GA | Declared in `docs/compat/{README.md,nacos/features.md,nacos/tests.md}` |
-| `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.1` | Java SDK pinned in batata's E2E matrix |
-| `sdk-tests/java-protocol-tests/pom.xml:19` | `3.3.1` | Java protocol-suite SDK, pinned together with the E2E matrix |
-| `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.1` | Version batata reports as its Nacos compatibility target |
-| `~/work/github/easynet-cn/nacos` | `3.3.1` @ `a82b95acd`; HEAD `d58e2bf4c` is post-release develop | Reference config pin remains at the release revision |
+| Alignment target | `3.3.2` GA | Declared in `docs/compat/{README.md,nacos/features.md,nacos/tests.md}` |
+| `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.2` | Java SDK pinned in batata's E2E matrix |
+| `sdk-tests/java-protocol-tests/pom.xml:19` | `3.3.2` | Java protocol-suite SDK, pinned together with the E2E matrix |
+| `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.2` | Version batata reports as its Nacos compatibility target |
+| `~/work/github/easynet-cn/nacos` | `3.3.2` @ `0663cd1ea`; HEAD `f549603e6` (`3.4.0-SNAPSHOT`) is post-release develop | Reference config pin remains at the release revision |
 
 The GA contract was originally verified from the official `-sources.jar` of
 `nacos-api`, `nacos-client` and `nacos-maintainer-client` 3.3.0 on Maven
@@ -631,9 +635,11 @@ been too broad:
     object body (nested values flattened to their JSON text), then the query
     string; **query wins** on duplicate keys, matching
     `crates/batata-naming/src/api/v3/admin/form.rs::merge_form`.
-    `multipart/form-data` is skipped so binary ZIP payloads can never inject
-    parameters. Malformed bodies are ignored rather than rejected, leaving the
-    handler's own structured 400 in place.
+    `multipart/form-data` text fields are merged by field name while file parts
+    (`filename=`) are skipped so binary ZIP payloads can never inject
+    parameters (extended in §51 for Nacos 3.3.2's multipart skill draft wire).
+    Malformed bodies are ignored rather than rejected, leaving the handler's
+    own structured 400 in place.
   - `decode<T>()` re-encodes the flat map through `serde_urlencoded`, keeping
     `Option<bool>`, `Option<u64>` and JSON-string fields working exactly as
     with `web::Query<T>`.
@@ -4438,3 +4444,105 @@ integration tests in `crates/batata-server/tests/config_v3_admin_parity.rs`;
 9 raw-HTTP live protocol tests in
 `sdk-tests/java-protocol-tests/.../NacosConfigFieldParityProtocolTest.java`
 asserting upstream 3.3.1 behavior; sdk-diff A/B 8/8 `MISMATCH=0`.
+
+## 51. Nacos 3.3.2 alignment and sdk-diff scenario expansion (2026-12-31)
+
+Upstream `3.3.2` (`0663cd1ea4a89409c8facfc2f28f4b9cbedcb00f`) changes 9
+pinned reference files: 8 (including MySQL/PG DDL) are byte-identical to the
+3.3.1 pin, only `distribution/conf/application.properties` changed. The
+declared alignment target, Java SDK poms, config/k8s version strings, advisory
+harness baselines and `docs/compat/nacos/conf/` were re-pinned with the new
+deterministic `scripts/nacos_conf_drift.py --sync --commit <rev>` mode; the
+static Nacos schema gate and its 52-row ledger are unchanged.
+
+`compat/nacos/sdk-diff` now drives two APIs new in 3.3.2 through the official
+`nacos-maintainer-client`: `ConfigMaintainerService.publishConfig(..., casMd5)`
+(`config-cas-publish`, asserting both CAS success and stale-md5 rejection) and
+`cloneConfigWithResult` (`config-clone-result`, asserting both the empty-selection
+business failure `100006` and a real single-config clone). The A/B run
+`20261231-332-final` against upstream `v3.3.2` and batata completed **11/11 PASS
+on both sides** with `STATE_HEALTH=OK` and `RESTART_CONSISTENCY=OK`.
+
+Those two scenarios uncovered two real 3.3.2 compatibility gaps, both fixed:
+
+1. **Empty-selection clone wire shape.** Upstream `ConfigCloneService` returns
+   HTTP 200 with `code=100006`, `data={"succCount":0}` so `cloneConfigWithResult`
+   can hand the business failure back to the caller. Batata's
+   `/v3/admin/cs/config/clone` and `/v3/console/cs/config/clone` returned HTTP 400
+   with a string `data`, making the official SDK throw `NacosException` instead.
+   Both handlers now return the upstream 200/business-Result shape, guarded by
+   `clone_empty_selection_preserves_upstream_business_failure` and
+   `clone_empty_selection_returns_upstream_http_200_business_failure`.
+2. **Multipart skill draft form.** 3.3.2's `SkillMaintainerServiceImpl`
+   `createDraft` / `updateDraft` set `setMultipartForm(true)` when `skillCard` is
+   non-blank. `AdminParams::from_request` previously ignored all multipart
+   bodies, so `skillCard` vanished and `NacosAiSkillTest` failed 10/10 with
+   `400 skillName or skillCard with name is required`. `admin_form.rs` now
+   extracts multipart text fields (byte-safe, case-sensitive boundary, query
+   wins on duplicate keys) while continuing to skip `filename=` file parts
+   used by ZIP uploads. New unit fixtures cover the exact 3.3.2 draft wire,
+   query precedence, and non-UTF-8 binary file parts alongside text fields.
+
+The 3.3.2-pinned full gate `20261231-184516` passed (1h12m56s, unit 4976,
+integration rust/nacos/consul, six-combination matrix with every anchored suite
+at full case count and 0 failures/errors, Raft health 0 anomalies,
+blockers=0/known=0). One earlier full run failed on these two gaps plus stopped
+local MySQL/Postgres test containers; both root causes were fixed before the
+green run.
+
+## 52. Deployed-database advisory and external-DB upstream profiles (2027-01-01)
+
+Added `scripts/live_schema_diff.py` as the runtime counterpart of the static
+`nacos_schema_diff.py` gate, wired into `stage_check` as a non-blocking advisory
+(mandatory `--self-test`, 26 cases; `--advisory` always exits 0). Scope follows
+protocol support: Nacos MySQL + PostgreSQL (table counts, column/index structure
+via the same normalizer and 52-row ledger, seed rows/key sets), Apollo MySQL only
+(`apollo_*` kept; mapped column/index structure + seed key sets via explicit
+upstream `ApolloConfigDB`+`ApolloPortalDB` mapping), Consul skipped (in-memory).
+A follow-up added Apollo table structure comparison via
+`scripts/apollo_schema_diff.py` (17 self-test cases + pinned DDL digest guard in
+`stage_check`); see `docs/compat/apollo/schema-baseline.md`. Upstream Apollo
+MySQL DDL (commit `a8eeeb61`, 19 ConfigDB + 20 PortalDB tables, 34 mapped tables
+including 2 expected upstream-only Spring Session tables) is pinned by commit and
+SHA-256 in `docs/compat/apollo/conf/UPSTREAM_PIN.txt`. PascalCase table/column
+and `IX_*`/`UK_*` index names are mapped to Batata's snake_case `apollo_*` schema;
+10 documented equivalence rules accept systematic differences (id widening,
+timestamp→datetime, bit→bool, portal soft-delete simplification, etc.) while
+every other structural divergence is surfaced as `UNLEDGERED_ADVISORY`.
+
+Added `compat/nacos/yudao/scripts/gen_baseline_db_compose.py` to generate a
+lightweight upstream Nacos 3.3.2 + MySQL 8.4 / PostgreSQL 18 stack seeded from
+the pinned DDL in `docs/compat/nacos/conf`. Upstream's image hard-codes
+`jdbc:mysql://` in its `MYSQL_SERVICE_*` placeholder, so the PostgreSQL profile
+also sets `NACOS_PLUGIN_DATASOURCE_DB_URL_0` for relaxed binding.
+
+End-to-end evidence (reports under `reports/compat/live-db/`):
+- `nacos/mysql` (`20270101-041341`): 16 vs 50 total tables (16 Nacos-domain vs
+  16; 34 other-plugin/migration tables excluded), `unledgered=0`, 14 accepted
+  ledger rows, 8 `EXPECTED_AI_SEED_SKEW` rows, 0 parser/introspection gaps.
+- `nacos/postgresql` (`20270101-041651`): 16 vs 50 total (16 vs 16 domain),
+  `unledgered=0`, 38 accepted ledger rows, 8 AI seed skew rows, 0 gaps. The live
+  structure findings matched the static gate's 38 PG findings **key for key**
+  (0 live-only, 0 static-only), confirming SeaORM's rendered schema and upstream
+  runtime DDL carry no drift beyond the recorded ledger.
+- `apollo/mysql` (`20270101-041704` initial seed-only; `20270101-043342` full
+  structure comparison against pinned `ApolloConfigDB+ApolloPortalDB`): 34
+  upstream mapped tables vs 50 total / 32 `apollo_*` tables in Batata (18
+  other-plugin/migration tables excluded); 222 divergences accepted by the 10
+  documented rules, 81 `UNLEDGERED_ADVISORY` findings for review, 4 prefix-index
+  introspection gaps, 1 `SEED_SKEW_NEEDS_REVIEW` — upstream
+  `ApolloPortalDB.Authorities` seeds `ROLE_user`, while Batata's
+  `PortalBootstrapService` seeds `ROLE_ADMIN`/`ROLE_SUPER_ADMIN`/`ROLE_USER`
+  (candidate for a future contract decision). Notable review candidates from the
+  structural diff: `apollo_release_message.message` narrowed `varchar(1024)`
+  → `varchar(256)`, `apollo_users.password` `varchar(512)` → `varchar(64)`,
+  missing `apollo_consumer_token.expires`/`rate_limit` and
+  `apollo_users.user_display_name`, `apollo_namespace` unique key using 128-char
+  prefixes instead of upstream's full 32-char columns, and structural redesigns
+  of `apollo_audit`, `apollo_consumer_audit`, `apollo_instance_config` and
+  `apollo_namespace_lock`.
+
+The AI seed skew reproduces the known upstream image bootstrap from
+`/home/nacos/data-seed/{skills-data.zip,agentspec-data.zip}`: ~2,271
+`config_info`, ~188 `his_config_info`, ~360 `ai_resource*` rows; Batata reports
+its real row counts (0 on a fresh DB) rather than fabricating upstream seed.

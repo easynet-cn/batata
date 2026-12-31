@@ -5,7 +5,7 @@ Usage:
     gen_compose.py <baseline|batata> <java|go> <out.yml>
 
 The generated stack has three services:
-    nacos         upstream Nacos 3.3.1 or batata, aliased nacos-upstream
+    nacos         upstream Nacos 3.3.2 or batata, aliased nacos-upstream
     compat-proxy  recording proxy, forwards 8848/9848 to nacos-upstream
     sdk-runner    the UNMODIFIED sdk-tests suite (Java Surefire or Go test),
                   pointed at the proxy via -Dnacos.server / NACOS_SERVER
@@ -22,7 +22,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-BASELINE_IMAGE = "docker.io/nacos/nacos-server:v3.3.1"
+BASELINE_IMAGE = "docker.io/nacos/nacos-server:v3.3.2"
 BATATA_IMAGE = "batata-compat:local"
 PROXY_IMAGE = "batata-sdk-diff-proxy:local"
 JAVA_IMAGE = "batata-sdk-ab-java:local"

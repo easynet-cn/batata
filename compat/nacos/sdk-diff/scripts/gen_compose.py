@@ -20,7 +20,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-BASELINE_IMAGE = "docker.io/nacos/nacos-server:v3.3.1"
+BASELINE_IMAGE = "docker.io/nacos/nacos-server:v3.3.2"
 BATATA_IMAGE = "batata-compat:local"
 PROXY_IMAGE = "batata-sdk-diff-proxy:local"
 RUNNER_IMAGE = "batata-sdk-diff-runner:local"

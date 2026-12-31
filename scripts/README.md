@@ -128,6 +128,8 @@ scripts/
 ├── perf_leader.py                  # Attribute each round to the Raft leader that served it
 ├── perf_paths.py                   # Split rounds into leader-local / forwarded medians
 ├── nacos_conf_drift.py             # Pinned Nacos reference config drift guard (check stage)
+├── nacos_schema_diff.py            # Per-dialect Nacos schema baseline + ledger (check stage)
+├── live_schema_diff.py             # Deployed-DB table/structure/seed advisory (check stage)
 ├── regression.sh                   # Unified regression gate (see "Regression Gate")
 ├── sim_suites.txt                  # Canonical sim suites read by regression.sh stage_sim
 ├── regression_whitelist.txt        # Known-failure baseline for the gate
@@ -604,10 +606,12 @@ result lands in `logs/perf-<case>-raft-health.log` and in the report's advisory
 section. It is **diagnostic, not a gate**: the driver SIGTERMs all three nodes
 between rounds, and a peer disappearing during shutdown can emit a
 `steady_state_election` WARN just before the shutdown marker. The matrix stage
-remains the authoritative Raft health gate. The `check` stage runs seven script
+remains the authoritative Raft health gate. The `check` stage runs eight script
 self-tests (`sdk_port_guard.sh`, `raft_health_check.py`,
 `perf_observability.py`, `perf_dispersion.py`, `perf_leader.py`,
-`perf_paths.py`, `nacos_conf_drift.py`) plus four additional guards: the sim
+`perf_paths.py`, `nacos_conf_drift.py`, `nacos_schema_diff.py`,
+`apollo_schema_diff.py`, `live_schema_diff.py`) plus four
+additional guards: the sim
 suite source-of-truth/wiring check (including `--features test-seams`), the
 shared `stop_server` SIGTERM→poll→SIGKILL guard, the 24-crate workspace
 coverage check with its one explicit live-server exclusion, and the matrix
@@ -624,7 +628,64 @@ reference files are pinned by commit and SHA-256 in `UPSTREAM_PIN.txt`;
 edit to a reference file blocks the gate. `--check-upstream` is a manual
 pre-sync review: it fails when the local upstream checkout has moved beyond the
 pin (set `NACOS_SRC` to the source checkout, not the stale binary distribution).
-Re-sync must update the files, the pin digests and the commit together.
+`--sync --commit <rev>` performs the re-sync atomically: it copies all nine files
+from `git show <rev>:<path>` and rewrites `UPSTREAM_PIN.txt` with the resolved
+commit and recomputed digests, so files and pin can never drift apart:
+
+```bash
+NACOS_SRC=~/work/github/easynet-cn/nacos \
+  python3 scripts/nacos_conf_drift.py --sync --commit 0663cd1ea
+```
+
+`nacos_schema_diff.py` is the schema counterpart of that pin. Batata ships no SQL
+DDL — its schema lives in `crates/batata-migration/src/m*.rs` and SeaORM renders
+it per backend — so there is no second SQL file to diff. The script parses the
+migration DSL (resolving each `column_helper` alias through an explicit table),
+parses the two pinned upstream DDL files, and compares **each dialect against its
+own upstream only**, never MySQL against PostgreSQL. Divergences are recorded in
+an in-script ledger keyed `<dialect>:<kind>:<table>.<column>` and the ledger is
+bidirectionally honest: an unledgered divergence fails, and a ledger row that no
+longer matches anything fails too. Decisions and the normalization rules live in
+[`docs/compat/nacos/schema-baseline.md`](../docs/compat/nacos/schema-baseline.md).
+
+`live_schema_diff.py` is the runtime counterpart of that static gate: it
+introspects *deployed* MySQL / PostgreSQL containers via `information_schema` /
+`pg_catalog`, then compares table counts, column/index structure and system-table
+seed rows. Scope follows protocol support, not DB naming:
+
+| Domain | Dialects | Structure | Seed / init data |
+|---|---|---|---|
+| `nacos` | `mysql`, `postgresql` | Nacos-domain tables, reusing `nacos_schema_diff`'s normalizer and 52-row ledger | `config_info` AI/internal groups, `ai_resource*`, `users`/`roles` key sets |
+| `apollo` | `mysql` only | `apollo_*` mapped to upstream PascalCase `ApolloConfigDB`+`ApolloPortalDB` via `apollo_schema_diff.py` (10 documented equivalence rules; other divergences surfaced for review) | upstream `ApolloConfigDB`+`ApolloPortalDB` keys mapped to `apollo_*` keys |
+| `consul` | none | skipped (in-memory/embedded store) | skipped |
+
+`apollo_schema_diff.py` pins both upstream MySQL DDL files by commit + SHA-256
+in `docs/compat/apollo/conf/UPSTREAM_PIN.txt` (`--check-pinned` in `stage_check`,
+`--check-upstream` for manual review, `--sync --commit <rev> --apollo-src <path>`
+for re-sync). It normalizes upstream PascalCase tables/columns/index columns to
+snake_case `apollo_*`, reuses `nacos_schema_diff`'s canonical type/default rules,
+and accepts only explicitly documented systematic differences (id widening,
+timestamp→datetime, bit→bool, portal soft-delete simplification, etc.); every
+other difference is reported as `UNLEDGERED_ADVISORY`. See
+[`docs/compat/apollo/schema-baseline.md`](../docs/compat/apollo/schema-baseline.md).
+
+The comparison is strictly **advisory**: `--advisory` and `--compare` always
+exit 0, and `stage_check` runs the self-tests plus one advisory invocation
+without ever failing the gate on a divergence or a missing DB pair. Configure
+pairs via `LIVE_DB_PAIRS` (or `data/live-db/pairs.txt`), one per line:
+
+```
+domain:dialect:upstream_container:upstream_db:batata_container:batata_db
+```
+
+Apollo needs both upstream schemas, joined with `+`:
+`apollo:mysql:<container>:ApolloConfigDB+ApolloPortalDB:<batata_container>:<batata_db>`.
+
+To bring up an external-DB upstream baseline (pinned DDL from
+`docs/compat/nacos/conf`), use
+`compat/nacos/yudao/scripts/gen_baseline_db_compose.py <mysql|postgres> <out.yml>`
+and `RUN_DIR=<out dir> docker-compose -f <out.yml> up -d`. Generated files must
+live under `$HOME` (not `/tmp`, which podman does not bind-mount).
 
 It needs `target/release/batata-server`; without it the stage is skipped with a
 warning rather than failing (a release build can take several minutes and

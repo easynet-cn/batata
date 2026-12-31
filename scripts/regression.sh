@@ -553,6 +553,45 @@ stage_check() {
         record_failure check "nacos reference files drifted from pin"
         guard_rc=1
     fi
+    # The schema counterpart of the conf pin: the conf guard proves the pinned
+    # upstream reference *files* have not moved, this one proves the schema Batata
+    # actually creates still matches them, or matches them in a way the baseline
+    # ledger has recorded. Both directions matter — an unledgered divergence and a
+    # ledger row that stopped matching anything both fail.
+    if ! python3 "${SCRIPT_DIR}/nacos_schema_diff.py" --self-test \
+        > "$LOG_DIR/check-nacos-schema.log" 2>&1; then
+        record_failure check "nacos_schema_diff self-test failed"
+        guard_rc=1
+    fi
+    if ! python3 "${SCRIPT_DIR}/nacos_schema_diff.py" --check \
+        >> "$LOG_DIR/check-nacos-schema.log" 2>&1; then
+        record_failure check "nacos schema diverges from the recorded baseline"
+        guard_rc=1
+    fi
+    # Runtime counterpart of the static schema gate. Self-test must pass so a
+    # broken introspector cannot silently disable the advisory; the live DB
+    # comparison itself never blocks the gate (pairs are opt-in via
+    # LIVE_DB_PAIRS / data/live-db/pairs.txt).
+    if ! python3 "${SCRIPT_DIR}/live_schema_diff.py" --self-test \
+        > "$LOG_DIR/check-live-db.log" 2>&1; then
+        record_failure check "live_schema_diff self-test failed"
+        guard_rc=1
+    fi
+    # Apollo structure comparison shares the same advisory: pinned upstream
+    # ConfigDB/PortalDB DDL must stay intact and the mapping/equivalence rules
+    # must survive their own hermetic mutants.
+    if ! python3 "${SCRIPT_DIR}/apollo_schema_diff.py" --self-test \
+        >> "$LOG_DIR/check-live-db.log" 2>&1; then
+        record_failure check "apollo_schema_diff self-test failed"
+        guard_rc=1
+    fi
+    if ! python3 "${SCRIPT_DIR}/apollo_schema_diff.py" --check-pinned \
+        >> "$LOG_DIR/check-live-db.log" 2>&1; then
+        record_failure check "apollo upstream DDL drifted from pin"
+        guard_rc=1
+    fi
+    python3 "${SCRIPT_DIR}/live_schema_diff.py" --advisory \
+        >> "$LOG_DIR/check-live-db.log" 2>&1 || true
     guard_sim_wiring || guard_rc=1
     guard_server_teardown || guard_rc=1
 
@@ -572,6 +611,11 @@ stage_check() {
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-perf-paths.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-nacos-drift.log" 2>/dev/null \
         || ! grep -q 'NACOS CONF PIN OK' "$LOG_DIR/check-nacos-drift.log" 2>/dev/null \
+        || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-nacos-schema.log" 2>/dev/null \
+        || ! grep -q 'NACOS SCHEMA DIFF OK' "$LOG_DIR/check-nacos-schema.log" 2>/dev/null \
+        || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-live-db.log" 2>/dev/null \
+        || ! grep -q 'apollo schema checks passed' "$LOG_DIR/check-live-db.log" 2>/dev/null \
+        || ! grep -q 'APOLLO DDL PIN OK' "$LOG_DIR/check-live-db.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-sim-wiring.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-server-teardown.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-crate-coverage.log" 2>/dev/null \

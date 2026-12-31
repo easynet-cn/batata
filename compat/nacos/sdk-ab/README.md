@@ -1,7 +1,7 @@
 # Nacos SDK cross-language A/B comparison (advisory)
 
 Runs the **unmodified** `sdk-tests` suites (`nacos-java-tests`, `nacos-go-tests`)
-against upstream Nacos **3.3.1** and batata through the same recording proxy
+against upstream Nacos **3.3.2** and batata through the same recording proxy
 used by [`sdk-diff`](../sdk-diff/), then produces three report layers:
 
 1. **Behaviour A/B** — per-case PASS/FAIL between baseline and batata, from
@@ -58,7 +58,7 @@ ports are shared.
 ## Prerequisites
 
 - `podman` + `podman compose`
-- baseline image `docker.io/nacos/nacos-server:v3.3.1` and `batata-compat:local`
+- baseline image `docker.io/nacos/nacos-server:v3.3.2` and `batata-compat:local`
   (build the latter via the yudao harness or as documented in `compat/README.md`)
 - the recording proxy image `batata-sdk-diff-proxy:local`
 
@@ -71,7 +71,7 @@ bash compat/nacos/sdk-ab/scripts/build_images.sh
 # if the proxy image is missing, build it once via sdk-diff
 bash compat/nacos/sdk-diff/scripts/build_images.sh
 
-# full advisory A/B (baseline 3.3.1 vs batata, both SDK languages)
+# full advisory A/B (baseline 3.3.2 vs batata, both SDK languages)
 bash compat/nacos/sdk-ab/scripts/run_ab.sh 20261215-130000
 
 # report
@@ -82,9 +82,9 @@ The four runs execute sequentially and each tear down its own stack:
 
 | run | server | suite |
 |---|---|---|
-| java-baseline | upstream 3.3.1 | `nacos-java-tests` (499 cases) |
+| java-baseline | upstream 3.3.2 | `nacos-java-tests` (499 cases) |
 | java-batata | batata | `nacos-java-tests` |
-| go-baseline | upstream 3.3.1 | `nacos-go-tests` (33 cases) |
+| go-baseline | upstream 3.3.2 | `nacos-go-tests` (33 cases) |
 | go-batata | batata | `nacos-go-tests` |
 
 ## Reading the reports

@@ -42,6 +42,9 @@ DEFAULT_HISTORY_DATA_IDS = (
     "sdkdiff-curated-listen",
     "sdkdiff-curated-beta",
     "sdkdiff-curated-metadata",
+    "sdkdiff-curated-cas",
+    "sdkdiff-curated-clone-src",
+    "sdkdiff-curated-clone-dst",
 )
 
 

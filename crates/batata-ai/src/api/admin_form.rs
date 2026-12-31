@@ -10,13 +10,17 @@
 //!
 //! Historically the AI admin handlers extracted `web::Query<T>` only, so a GA
 //! Java request arrived with an empty form object and returned 400. This
-//! module collects all three encodings into one flat string map and
-//! deserializes it into any `DeserializeOwned` DTO, so either client generation
-//! works without changing the wire contract.
+//! module collects urlencoded, JSON-object, multipart text-field and query
+//! encodings into one flat string map and deserializes it into any
+//! `DeserializeOwned` DTO, so either client generation works without changing
+//! the wire contract. Nacos 3.3.2's maintainer client sends `createDraft` /
+//! `updateDraft` with `setMultipartForm(true)` when `skillCard` is non-blank;
+//! Spring form binding reads those text parts alongside the query string.
 //!
 //! Deliberately not handled here:
-//! - `multipart/form-data` (ZIP uploads use `actix_multipart::Multipart` and
-//!   already keep identity fields in the query string);
+//! - multipart **file** parts (`filename=` in `Content-Disposition`; ZIP
+//!   uploads use `actix_multipart::Multipart` and keep identity fields in the
+//!   query string);
 //! - nested `AgentCard` JSON bodies, which `api::agent::resolve_agent_write`
 //!   decodes separately from the flat parameter map (both wires are accepted;
 //!   the remaining ARD model divergence is tracked as `F-NAC-AISRV-001`).
@@ -84,12 +88,17 @@ impl AdminParams {
     /// query, and the handler's own validation produces the structured 400.
     pub(crate) fn from_request(req: &HttpRequest, body: &[u8]) -> Self {
         let mut values = BTreeMap::new();
-        let content_type = content_type(req);
+        let raw_content_type = content_type(req);
+        let lower_content_type = raw_content_type.to_ascii_lowercase();
         let body = body.trim_ascii();
 
-        if !content_type.contains("multipart/form-data")
-            && !body.is_empty()
-            && let Some(pairs) = body_pairs(&content_type, body)
+        if lower_content_type.contains("multipart/form-data") {
+            // Boundary values are case-sensitive, so parse from the raw header.
+            for (key, value) in multipart_pairs(&raw_content_type, body).unwrap_or_default() {
+                values.insert(key, value);
+            }
+        } else if !body.is_empty()
+            && let Some(pairs) = body_pairs(&lower_content_type, body)
         {
             for (key, value) in pairs {
                 values.insert(key, value);
@@ -154,14 +163,14 @@ struct LabelsRequest {
     labels: HashMap<String, String>,
 }
 
-/// Lower-cased `Content-Type` header.
+/// Raw `Content-Type` header (boundary values are case-sensitive).
 fn content_type(req: &HttpRequest) -> String {
     use actix_web::http::header::CONTENT_TYPE;
     req.headers()
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
-        .to_ascii_lowercase()
+        .to_string()
 }
 
 /// Flatten a JSON object or an urlencoded form into `(key, value)` pairs.
@@ -179,6 +188,62 @@ fn body_pairs(content_type: &str, body: &[u8]) -> Option<Vec<(String, String)>> 
         );
     }
     serde_urlencoded::from_bytes::<Vec<(String, String)>>(body).ok()
+}
+
+/// Extract text fields from a `multipart/form-data` body.
+///
+/// Nacos 3.3.2's `SkillMaintainerServiceImpl.createDraft` / `updateDraft` set
+/// `setMultipartForm(true)` when `skillCard` is non-blank, so the parameters
+/// arrive as multipart text parts instead of urlencoded pairs. File parts
+/// (`filename=` in `Content-Disposition`) are skipped: ZIP uploads have their
+/// own multipart extractor.
+fn multipart_pairs(content_type: &str, body: &[u8]) -> Option<Vec<(String, String)>> {
+    let boundary = content_type
+        .split("boundary=")
+        .nth(1)?
+        .split(';')
+        .next()?
+        .trim()
+        .trim_matches('"');
+    if boundary.is_empty() {
+        return None;
+    }
+    let delimiter = format!("--{boundary}");
+    let delim = delimiter.as_bytes();
+    let Some(start) = body.windows(delim.len()).position(|w| w == delim) else {
+        return None;
+    };
+    let mut rest = &body[start + delim.len()..];
+    let mut pairs = Vec::new();
+    // Scan bytes rather than str: a binary file part in the same multipart
+    // body must not prevent text fields from being extracted.
+    while let Some(pos) = rest.windows(delim.len()).position(|w| w == delim) {
+        let part = rest[..pos].strip_prefix(b"\r\n").unwrap_or(&rest[..pos]);
+        rest = &rest[pos + delim.len()..];
+        let Some(sep) = part.windows(4).position(|w| w == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = std::str::from_utf8(&part[..sep]).ok()?;
+        let content = &part[sep + 4..];
+        let disposition = headers.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            (name.trim().eq_ignore_ascii_case("content-disposition")).then_some(value.trim())
+        })?;
+        if disposition.to_ascii_lowercase().contains("filename=") {
+            continue;
+        }
+        let name = disposition.split(';').find_map(|param| {
+            let (key, value) = param.split_once('=')?;
+            key.trim()
+                .eq_ignore_ascii_case("name")
+                .then(|| value.trim().trim_matches('"').to_string())
+        })?;
+        let content = content.strip_suffix(b"\r\n").unwrap_or(content);
+        if let Ok(value) = std::str::from_utf8(content) {
+            pairs.push((name, value.to_string()));
+        }
+    }
+    Some(pairs)
 }
 
 /// A JSON value usable as a flat form parameter. Objects and arrays become
@@ -369,12 +434,57 @@ mod tests {
         assert_eq!(params.get("namespaceId"), Some("ns-1"));
         assert_eq!(params.0.len(), 1);
 
-        // A multipart payload that looks like an urlencoded pair must not be
-        // able to inject or override admin parameters.
+        // A multipart text field that looks like an urlencoded pair must not be
+        // able to inject or override admin parameters: it stays under its own
+        // field name, and the query string still wins.
         let zip_part = b"--X\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nnamespaceId=attacker\r\n--X--\r\n";
         let params = AdminParams::from_request(&req, zip_part);
         assert_eq!(params.get("namespaceId"), Some("ns-1"));
-        assert_eq!(params.0.len(), 1);
+        assert_eq!(params.get("file"), Some("namespaceId=attacker"));
+        assert_eq!(params.0.len(), 2);
+    }
+
+    #[actix_web::test]
+    async fn nacos_332_multipart_skill_draft_form_is_accepted() {
+        // Exactly the wire produced by 3.3.2 SkillMaintainerServiceImpl.createDraft
+        // with setMultipartForm(true): skillCard in a multipart text part,
+        // namespaceId in the query string.
+        let req = request(
+            "/v3/admin/ai/skills/draft?namespaceId=public",
+            Some("multipart/form-data; boundary=----NacosBoundary332"),
+        );
+        let skill_card =
+            r#"{"name":"demo","description":"d","skillMd":"---\nname: demo\n---\nbody"}"#;
+        let body = format!(
+            "------NacosBoundary332\r\nContent-Disposition: form-data; name=\"skillCard\"\r\nContent-Type: application/json\r\n\r\n{skill_card}\r\n------NacosBoundary332--\r\n"
+        );
+        let params = AdminParams::from_request(&req, body.as_bytes());
+        assert_eq!(params.get("namespaceId"), Some("public"));
+        assert_eq!(params.get("skillCard"), Some(skill_card));
+        assert_eq!(
+            params.decode::<Sample>().unwrap().namespace_id,
+            Some("public".to_string())
+        );
+
+        // A binary file part (filename=) must be ignored by the flat form map.
+        let with_file = format!(
+            "------NacosBoundary332\r\nContent-Disposition: form-data; name=\"skillCard\"\r\n\r\n{skill_card}\r\n------NacosBoundary332\r\nContent-Disposition: form-data; name=\"file\"; filename=\"skills.zip\"\r\nContent-Type: application/zip\r\n\r\nPK\x03\x04binary\r\n------NacosBoundary332--\r\n"
+        );
+        let params = AdminParams::from_request(&req, with_file.as_bytes());
+        assert_eq!(params.get("skillCard"), Some(skill_card));
+        assert_eq!(params.get("file"), None);
+        assert_eq!(params.0.len(), 2);
+
+        // Non-UTF-8 binary bytes in a file part must not discard text fields.
+        let mut binary_body = format!(
+            "------NacosBoundary332\r\nContent-Disposition: form-data; name=\"skillCard\"\r\n\r\n{skill_card}\r\n------NacosBoundary332\r\nContent-Disposition: form-data; name=\"file\"; filename=\"skills.zip\"\r\n\r\n"
+        )
+        .into_bytes();
+        binary_body.extend_from_slice(&[0xff, 0xfe, 0x00, 0x80]);
+        binary_body.extend_from_slice(b"\r\n------NacosBoundary332--\r\n");
+        let params = AdminParams::from_request(&req, &binary_body);
+        assert_eq!(params.get("skillCard"), Some(skill_card));
+        assert_eq!(params.0.len(), 2);
     }
 
     #[actix_web::test]

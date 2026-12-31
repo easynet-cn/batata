@@ -595,6 +595,29 @@ async fn clone_supports_source_namespace_and_upstream_result_keys() {
 }
 
 #[actix_web::test]
+async fn clone_empty_selection_preserves_upstream_business_failure() {
+    let ts = TestStore::open().await;
+    let app = build_app(ts.store()).await;
+
+    // Upstream ConfigCloneService and 3.3.2's cloneConfigWithResult expect
+    // HTTP 200 + NO_SELECTED_CONFIG (100006) + data.succCount = 0. An HTTP 400
+    // with a string data body makes the official maintainer SDK throw instead
+    // of returning the business Result.
+    let (status, body, _) = call(
+        &app,
+        test::TestRequest::post()
+            .uri("/nacos/v3/admin/cs/config/clone?namespaceId=public&sourceNamespaceId=public&policy=ABORT")
+            .set_json(json!([]))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body:?}");
+    assert_eq!(body["code"], 100006, "{body:?}");
+    assert_eq!(body["message"], "No configuration selected", "{body:?}");
+    assert_eq!(body["data"]["succCount"], 0, "{body:?}");
+}
+
+#[actix_web::test]
 async fn upstream_config_listener_route_is_registered() {
     let ts = TestStore::open().await;
     let app = build_app(ts.store()).await;

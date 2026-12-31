@@ -8,9 +8,9 @@
 # image containing the binary, conf/ and the console UI.
 #
 # Build knobs:
-#   --build-arg RUST_IMAGE=rust:1.100.1-bookworm
-#       Use another builder if rust:1.101.0-bookworm has not yet been
-#       published to Docker Hub / your registry mirror.
+#   --build-arg RUST_IMAGE=rust:<tag>-bookworm
+#       Use another builder when your registry mirror has not synced the
+#       default tag yet.
 #   --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn
 #       Override the Debian apt mirror when deb.debian.org is slow or blocked.
 #       Use an http:// mirror: the runtime slim stage has no ca-certificates
@@ -27,8 +27,11 @@
 # The server builds with the current stable Rust toolchain (1.101.0, matching
 # the host and compat/nacos/yudao/Containerfile). 1.89 is only the MSRV of the
 # four published SDK crates; it is NOT the server build floor.
-# Bump the default tag together with the stable toolchain used in CI once the
-# Docker Official Image publishes it.
+# Bump the default tag together with the stable toolchain used in CI, but only
+# after `podman pull rust:<tag>-bookworm` succeeds. A Rust release and the
+# matching Docker Official Image are published days apart: 1.101.0 was pinned
+# here on 2026-12-26 while library/rust pushed that tag on 2026-12-28/29 UTC,
+# so any build in that window failed at FROM with "unable to pull image".
 # ---------------------------------------------------------------------------
 ARG RUST_IMAGE=rust:1.101.0-bookworm
 FROM ${RUST_IMAGE} AS builder

@@ -5,8 +5,8 @@ Usage:
     gen_compose.py <combo> <out.yml>
 
 Combos:
-    baseline            upstream Nacos 3.3.1 registry
-    baseline-330        legacy alias for the same 3.3.1 baseline
+    baseline            upstream Nacos 3.3.2 registry
+    baseline-330        legacy alias for the same 3.3.2 baseline
     standalone-rock     batata standalone, embedded RocksDB
     standalone-mysql    batata standalone, external MySQL
     standalone-postgres batata standalone, external PostgreSQL
@@ -28,9 +28,9 @@ COMBOS = {
     "standalone-postgres", "cluster-rock", "cluster-mysql", "cluster-postgres",
 }
 NACOS_IMAGES = {
-    "baseline": "docker.io/nacos/nacos-server:v3.3.1",
+    "baseline": "docker.io/nacos/nacos-server:v3.3.2",
     # Historical combo name retained for report continuity; now same latest pin.
-    "baseline-330": "docker.io/nacos/nacos-server:v3.3.1",
+    "baseline-330": "docker.io/nacos/nacos-server:v3.3.2",
 }
 AUTH_OFF = [
     "--batata.core.auth.enabled=false",

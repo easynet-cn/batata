@@ -7,9 +7,10 @@ Nacos files into `conf/`.
 - Upstream Nacos source: `distribution/conf/` (see the local checkout, e.g. `~/work/github/easynet-cn/nacos`)
 - Upstream Nacos binary distribution: `~/work/nacos/conf/`
 - Nacos reference files kept for comparison: [`conf/`](conf/) in this directory
-- Upstream pin: [`UPSTREAM_PIN.txt`](conf/UPSTREAM_PIN.txt) = `a82b95acd29f0a69c6701b4c7d9e68d423c58458` (Nacos 3.3.1 release revision; the compatibility baseline is 3.3.1 GA)
+- Upstream pin: [`UPSTREAM_PIN.txt`](conf/UPSTREAM_PIN.txt) = `0663cd1ea4a89409c8facfc2f28f4b9cbedcb00f` (Nacos 3.3.2 release revision; the compatibility baseline is 3.3.2 GA)
 - Verify the pinned bytes: `python3 scripts/nacos_conf_drift.py --check-refs` (wired into `regression.sh --only check`)
 - Detect upstream movement before a re-sync: `NACOS_SRC=~/work/github/easynet-cn/nacos python3 scripts/nacos_conf_drift.py --check-upstream`
+- Re-sync the nine reference files from a specific upstream revision (also rewrites `UPSTREAM_PIN.txt` deterministically): `NACOS_SRC=~/work/github/easynet-cn/nacos python3 scripts/nacos_conf_drift.py --sync --commit 0663cd1ea`
 - To diff Batata's runtime config against a local Nacos distribution: `scripts/diff-nacos-conf.sh`. It defaults to `~/work/nacos`; set `NACOS_CONF` to a source checkout's `distribution/conf` to compare against source HEAD. The binary distribution can lag the source, so prefer the pin checks above for the reference files.
 
 ## Naming convention
@@ -86,7 +87,13 @@ Nacos files into `conf/`.
 
 The pinned 3.3.x reference also adds `nacos.ai.resource.search.*`, `nacos.ai.ard.*`,
 `nacos.ai.rad.capacity.*`, `nacos.plugin.ai-resource-import.*` and
-`nacos.console.ai.mcp.import.*`. Batata's AI resource search runs whenever its tables
+`nacos.console.ai.mcp.import.*`. In 3.3.2 upstream further adds
+`nacos.ai.resource.search.vector.qdrant.*` (Qdrant vector backend),
+`nacos.config.history.clear.interval` (history cleanup schedule) and
+`nacos.plugin.auth.nacos.token.fingerprint.required` (post-revocation token guard),
+and renames the Spring Boot 4 properties `server.servlet.encoding.*` →
+`spring.servlet.encoding.*` and `server.error.include-message` →
+`spring.web.error.include-message`. Batata's AI resource search runs whenever its tables
 exist and has no config knobs, so the upstream search/ARD/RAD keys have no Batata
 equivalent (see [`ai/README.md`](ai/README.md)). Batata serves
 `/v3/console/ai/mcp/importToolsFromMcp` but has no upstream-style private-address
@@ -109,7 +116,7 @@ allow-list switch yet; treat that as an unported upstream guard, not a Batata ke
 | `nacos.naming.empty-service.*` | Batata handles empty-service cleanup internally |
 | `nacos.k8s.sync.*` | Batata K8s sync is part of `batata-plugin-cloud` |
 | `nacos.extension.naming.istio.enabled` | **Not ported by decision** — upstream Java package-scan/module gate; batata compiles Istio MCP into the server and uses `batata.istio.mcp.server.enabled` as the only actionable gate. `nacos.istio.enabled` does not exist upstream (verified at `b64bc9118` and `db1946649`). |
-| Oracle / Derby / H2 datasources | **Not supported** — Batata supports only SeaORM-backed databases (MySQL, PostgreSQL) plus embedded RocksDB; upstream 3.3.1's opt-in H2 standalone engine is out of scope |
+| Oracle / Derby / H2 datasources | **Not supported** — Batata supports only SeaORM-backed databases (MySQL, PostgreSQL) plus embedded RocksDB; upstream 3.3.2's opt-in H2 standalone engine is out of scope |
 
 ## Reference files in `conf/`
 

@@ -198,15 +198,27 @@ by CI (`dtolnay/rust-toolchain@stable`). Server-only dependencies such as `kube`
 the published SDK MSRV guarantee. Bump the container builder tag when stable
 advances; do not lower it to 1.89.
 
-If the Docker Official Image for that version has not been published yet (or
-your registry mirror has not synced it), override the builder without editing
-the Containerfile. `APT_MIRROR` can likewise point at a reachable Debian
-mirror (use `http://`, since the runtime slim stage has no CA certificates
-until apt installs them):
+A Rust release and the matching Docker Official Image are published days apart,
+so confirm the tag is pullable before bumping the default:
+
+```bash
+podman pull "rust:$(rustc --version | cut -d' ' -f2)-bookworm"
+```
+
+Until that succeeds, keep the previous tag as the default and reach the new one
+only through `--build-arg RUST_IMAGE`. Pinning ahead of publication is not
+harmless: `1.101.0` was pinned on 2026-12-26 while `library/rust` pushed that
+tag on 2026-12-28/29 UTC, so every `podman build` in that window died at `FROM`
+with "unable to pull image".
+
+A registry mirror can lag behind Docker Hub as well. Override the builder
+without editing the Containerfile; `APT_MIRROR` can likewise point at a
+reachable Debian mirror (use `http://`, since the runtime slim stage has no CA
+certificates until apt installs them):
 
 ```bash
 podman build \
-  --build-arg RUST_IMAGE=rust:1.100.1-bookworm \
+  --build-arg RUST_IMAGE=rust:<tag>-bookworm \
   --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn \
   -f Containerfile -t batata:local .
 ```

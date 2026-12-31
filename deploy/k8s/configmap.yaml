@@ -895,7 +895,7 @@ data:
     # =============================================================================
 
     # Nacos compatibility version (the Nacos version that Batata is compatible with)
-    nacos.version: 3.3.1
+    nacos.version: 3.3.2
   cluster.conf: |
     127.0.0.1:8848?node_id=1
     127.0.0.1:8858?node_id=2

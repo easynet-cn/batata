@@ -248,3 +248,23 @@ async fn clone_honours_abort_skip_and_overwrite_policies() {
         "OVERWRITE must actually update content"
     );
 }
+
+#[actix_web::test]
+async fn clone_empty_selection_returns_upstream_http_200_business_failure() {
+    let ts = TestStore::open().await;
+    let app = build_app(ts.store()).await;
+    let resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/v3/console/cs/config/clone?targetNamespaceId=public&policy=ABORT")
+            .set_json(json!([]))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let body = test::read_body(resp).await;
+    let value = serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
+    assert_eq!(value["code"], 100006, "{value:?}");
+    assert_eq!(value["message"], "No configuration selected", "{value:?}");
+    assert_eq!(value["data"]["succCount"], 0, "{value:?}");
+}

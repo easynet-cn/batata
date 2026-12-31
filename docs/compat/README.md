@@ -51,33 +51,46 @@ cases (see below).
 
 ### Baseline alignment
 
-**Alignment target: Nacos 3.3.1 GA** (released 2026-11-27; revision bump
-`a82b95acd29f0a69c6701b4c7d9e68d423c58458`, release range
-`b64bc9118..a82b95acd`). Keep the source snapshot distinct from the released
+**Alignment target: Nacos 3.3.2 GA** (released 2026-12-30; revision bump
+`0663cd1ea4a89409c8facfc2f28f4b9cbedcb00f`, release range
+`a82b95acd..0663cd1ea`). Keep the source snapshot distinct from the released
 version:
 
 | Where | Version | Meaning |
 |-------|---------|---------|
-| `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.1` | Java SDK pinned in batata's E2E matrix |
-| `sdk-tests/java-protocol-tests/pom.xml:19` | `3.3.1` | Java protocol-suite SDK, pinned with the E2E matrix |
-| `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.1` | Nacos version batata reports as its compatibility target |
-| `~/work/github/easynet-cn/nacos` | `3.3.1` release @ `a82b95acd`; HEAD `d58e2bf4c` is post-release develop | Reference config pin stays on the release revision; no config files changed after it |
+| `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.2` | Java SDK pinned in batata's E2E matrix |
+| `sdk-tests/java-protocol-tests/pom.xml:19` | `3.3.2` | Java protocol-suite SDK, pinned with the E2E matrix |
+| `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.2` | Nacos version batata reports as its compatibility target |
+| `~/work/github/easynet-cn/nacos` | `3.3.2` release @ `0663cd1ea`; HEAD `f549603e6` (`3.4.0-SNAPSHOT`) is post-release develop | Reference config pin stays on the release revision; re-sync with `scripts/nacos_conf_drift.py --sync --commit 0663cd1ea` |
 
-The 3.3.1 release range changes no `.proto` files; the externally visible
-deltas are Java DTOs, controllers, auth parsing and metadata. Batata has
-synced the A2A security shape, lock gRPC authorization, config publish
-`changeMessage`, tenant isolation on push, namespace auth parsing, MCP
-Registry remotes/status, Copilot console config and `NamingEvent.fromPush`.
+The 3.3.2 release range changes no `.proto` files and no SQL DDL: of the nine
+pinned reference files only `distribution/conf/application.properties` changed
+(Spring Boot 4 property renames, configurable history cleanup interval, Qdrant
+vector store and token fingerprint guard). Externally visible delta commits
+include invalid config import validation (#16188), Copilot console config
+writes disabled by default (#16205), MCP version rejection (#16221) and ARD 1.0
+adaptation (#16245). The 3.3.1 range previously synced the A2A security shape,
+lock gRPC authorization, config publish `changeMessage`, tenant isolation on
+push, namespace auth parsing, MCP Registry remotes/status, Copilot console
+config and `NamingEvent.fromPush`.
 `docs/compat/nacos/conf/UPSTREAM_PIN.txt` remains at the release revision;
 `--check-refs` is deterministic and passes, while `--check-upstream` against
 the post-release local HEAD is expected to request review.
 
-Maven Central publishes `nacos-client:3.3.1`, so the two Java SDK poms are now
-pinned to it. The last full gate and SDK matrix below were run with the older
-3.3.0 pin and remain historical evidence; **the 3.3.1-pinned full matrix has
-not been re-run yet**. The earlier
-`reports/sdk/20261109-163544` matrix was pinned to 3.2.4 and is historical
-only. The SDK matrix gained `sdk-tests/nacos-go-tests` (official
+Maven Central publishes `nacos-client:3.3.2` and
+`nacos-maintainer-client:3.3.2`, so the two Java SDK poms are now pinned to it.
+The authoritative full gate `20261231-184516` (1h12m56s, `GATE PASSED`,
+blockers=0/known=0) and the six-combination SDK matrix
+(`reports/sdk/20261231-190237/summary.md`) were run with the **3.3.2 pin**;
+unit 4976 passed, integration rust/nacos/consul green, every anchored
+combination/suite ran its full case count with 0 failures/errors, and Raft
+health had 0 anomalies with telemetry active. The 3.3.2 pin exposed two real
+gaps that are now fixed (see `docs/compat/review-report.md` §40): empty-selection
+clone must answer HTTP 200 with `NO_SELECTED_CONFIG` + `succCount: 0`, and
+`SkillMaintainerServiceImpl.createDraft`/`updateDraft` send multipart text
+fields when `skillCard` is non-blank. Older gates such as `20261229-151504`
+(3.3.1 pin) and `reports/sdk/20261109-163544` (3.2.4 pin) are historical
+evidence only. The SDK matrix gained `sdk-tests/nacos-go-tests` (official
 `nacos-sdk-go/v2` v2.3.5 at the time, now pinned to v2.3.6, 33 cases per combination) on 2026-11-28 as an
 independent wire-contract probe; raw endpoint assertions were then moved from
 the SDK suites into `java-protocol-tests` / `consul-protocol-tests`

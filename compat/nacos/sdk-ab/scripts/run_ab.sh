@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the UNMODIFIED sdk-tests suites (Java + Go) against upstream Nacos 3.3.1
+# Run the UNMODIFIED sdk-tests suites (Java + Go) against upstream Nacos 3.3.2
 # and batata through the recording proxy, then produce three comparisons:
 #   - per-case behaviour A/B (Surefire XML / go test JSON)
 #   - per-language wire A/B (reused sdk-diff analyzer)
@@ -87,7 +87,7 @@ python3 "$SCRIPTS/compare_wire.py" "$REPORT_ROOT" | tee "$REPORT_ROOT/wire.txt"
   echo "run=${RUN_ID}"
   echo "--- images ---"
   for image in \
-    "docker.io/nacos/nacos-server:v3.3.1" \
+    "docker.io/nacos/nacos-server:v3.3.2" \
     "${BATATA_IMAGE:-batata-compat:local}" \
     "${PROXY_IMAGE:-batata-sdk-diff-proxy:local}" \
     "${JAVA_IMAGE:-batata-sdk-ab-java:local}" \

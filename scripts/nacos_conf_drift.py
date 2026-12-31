@@ -8,6 +8,8 @@ upstream commit they came from.
                      (no upstream checkout needed; wired into regression.sh)
   --check-upstream   manual: verify the pin is still upstream HEAD and that the
                      pinned blobs exist; set NACOS_SRC to the source checkout
+  --sync [--commit]  re-sync all reference files from an upstream checkout and
+                     rewrite UPSTREAM_PIN.txt deterministically (default: HEAD)
   --self-test        fixtures + shell/doc wiring guards
 
 Exit code 0 = ok, 1 = drift or broken wiring, 3 = no mode selected.
@@ -94,12 +96,12 @@ def parse_pin(text: str) -> tuple[str, dict[str, str]]:
     return commit, digests
 
 
+def sha256_bytes(blob: bytes) -> str:
+    return hashlib.sha256(blob).hexdigest()
+
+
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(65536), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    return sha256_bytes(path.read_bytes())
 
 
 def digest_matches(actual: str, expected: str) -> bool:
@@ -180,6 +182,73 @@ def check_upstream(src: Path) -> int:
     if not failed:
         print(f"NACOS UPSTREAM AT PIN: {head}")
     return failed
+
+
+PIN_HEADER = (
+    "# Upstream Nacos commit that every upstream-sourced file in docs/compat/nacos/conf was synced from.\n"
+    "# Deterministic gate:  python3 scripts/nacos_conf_drift.py --check-refs\n"
+    "# Manual drift review: NACOS_SRC=~/work/github/easynet-cn/nacos \\\n"
+    "#                       python3 scripts/nacos_conf_drift.py --check-upstream\n"
+    "# Re-sync:             python3 scripts/nacos_conf_drift.py --sync --commit <rev> \\\n"
+    "#                       --nacos-src ~/work/github/easynet-cn/nacos\n"
+)
+
+
+def render_pin(commit: str, digests: dict[str, str]) -> str:
+    """Render the pin deterministically (sorted keys, no timestamps)."""
+    lines = [PIN_HEADER.rstrip("\n"), f"commit={commit}"]
+    lines.extend(f"sha256.{name}={digests[name]}" for name in sorted(digests))
+    return "\n".join(lines) + "\n"
+
+
+def git_bytes(src: Path, *args: str) -> bytes:
+    return subprocess.run(
+        ["git", "-C", str(src), *args], check=True, capture_output=True
+    ).stdout
+
+
+def resolve_commit(src: Path, rev: str) -> str:
+    """Resolve a revision (short hash, tag, HEAD) to a full commit id."""
+    return git_bytes(src, "rev-parse", "--verify", f"{rev}^{{commit}}").decode().strip()
+
+
+def sync_from_upstream(
+    src: Path,
+    rev: str,
+    ref_dir: Path = REF_DIR,
+    pin_file: Path = PIN_FILE,
+) -> int:
+    """Copy every pinned reference file from an upstream commit and rewrite the pin."""
+    try:
+        commit = resolve_commit(src, rev)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"nacos_conf_drift: cannot resolve {rev} in {src}: {error}", file=sys.stderr)
+        return 1
+    if not COMMIT_RE.fullmatch(commit):
+        print(f"nacos_conf_drift: invalid commit {commit!r}", file=sys.stderr)
+        return 1
+
+    digests: dict[str, str] = {}
+    for name, upstream_path in sorted(UPSTREAM_PATHS.items()):
+        try:
+            blob = git_bytes(src, "show", f"{commit}:{upstream_path}")
+        except (OSError, subprocess.CalledProcessError):
+            print(f"[FAIL] sync cannot read {upstream_path} at {commit}")
+            return 1
+        (ref_dir / name).write_bytes(blob)
+        digests[name] = sha256_bytes(blob)
+    pin_file.write_text(render_pin(commit, digests), encoding="utf-8")
+    print(f"NACOS CONF SYNCED: {len(digests)} files from {commit}")
+    try:
+        head = git_bytes(src, "rev-parse", "HEAD").decode().strip()
+    except (OSError, subprocess.CalledProcessError):
+        head = ""
+    if head and head != commit:
+        print(
+            f"NOTE: upstream HEAD {head} != synced commit {commit}; "
+            "--check-upstream will ask for review"
+        )
+    return 0
 
 
 def self_test() -> int:
@@ -282,13 +351,55 @@ def self_test() -> int:
     ):
         record(f"stage_check wires {token}", token in check_body)
 
+    rendered = render_pin("a" * 40, {name: str(i) * 64 for i, name in enumerate(fixture_names, 1)})
+    try:
+        r_commit, r_digests = parse_pin(rendered)
+        record("render_pin round-trips through parse_pin",
+               r_commit == "a" * 40 and r_digests == parse_pin(rendered)[1]
+               and "--sync" in rendered)
+    except ValueError as error:
+        record("render_pin round-trips through parse_pin", False, str(error))
+
+    with tempfile.TemporaryDirectory() as temp:
+        src = Path(temp) / "upstream"
+        ref_dir = Path(temp) / "refs"
+        pin_file = Path(temp) / "UPSTREAM_PIN.txt"
+        ref_dir.mkdir()
+        for name, upstream_path in UPSTREAM_PATHS.items():
+            path = src / upstream_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"content:{name}\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(src), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(src), "add", "."], check=True)
+        subprocess.run(
+            ["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=t@t",
+             "commit", "-qm", "fixture"],
+            check=True,
+        )
+        first = resolve_commit(src, "HEAD")
+        record("sync copies every tracked file and writes a matching pin",
+               sync_from_upstream(src, first[:8], ref_dir, pin_file) == 0
+               and parse_pin(pin_file.read_text(encoding="utf-8"))[0] == first
+               and not mismatches(parse_pin(pin_file.read_text(encoding="utf-8"))[1], ref_dir))
+        (src / UPSTREAM_PATHS["mysql-schema.sql"]).write_text("drifted\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(src), "add", "."], check=True)
+        subprocess.run(
+            ["git", "-C", str(src), "-c", "user.name=t", "-c", "user.email=t@t",
+             "commit", "-qm", "drift"],
+            check=True,
+        )
+        record("sync picks up upstream drift",
+               sync_from_upstream(src, "HEAD", ref_dir, pin_file) == 0
+               and (ref_dir / "mysql-schema.sql").read_text(encoding="utf-8") == "drifted\n")
+
     readme = (ROOT / "scripts" / "README.md").read_text(encoding="utf-8")
     record("scripts README documents the guard", "nacos_conf_drift.py" in readme)
+    record("scripts README documents --sync", "--sync" in readme)
 
     mapping = (ROOT / "docs" / "compat" / "nacos" / "config-mapping.md").read_text(
         encoding="utf-8"
     )
-    for token in ("UPSTREAM_PIN.txt", "--check-upstream", pin_commit):
+    for token in ("UPSTREAM_PIN.txt", "--check-upstream", "--sync", pin_commit):
         record(f"config-mapping documents {token}", bool(token) and token in mapping)
 
     failed = 0
@@ -313,6 +424,10 @@ def main(argv: list[str]) -> int:
                         help="verify reference bytes against the recorded pin")
     parser.add_argument("--check-upstream", action="store_true",
                         help="verify the pin still matches the local upstream HEAD")
+    parser.add_argument("--sync", action="store_true",
+                        help="copy all pinned reference files from upstream and rewrite the pin")
+    parser.add_argument("--commit", default="HEAD",
+                        help="upstream revision to sync from (default: HEAD)")
     parser.add_argument("--nacos-src",
                         default=os.environ.get(
                             "NACOS_SRC",
@@ -326,6 +441,8 @@ def main(argv: list[str]) -> int:
         return check_refs()
     if args.check_upstream:
         return check_upstream(Path(args.nacos_src))
+    if args.sync:
+        return sync_from_upstream(Path(args.nacos_src), args.commit)
     parser.print_help()
     return 3
 

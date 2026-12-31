@@ -1,0 +1,9 @@
+# Upstream Apollo commit that every upstream-sourced file in docs/compat/apollo/conf was synced from.
+# Deterministic gate: python3 scripts/apollo_schema_diff.py --check-pinned
+# Manual drift review: APOLLO_SRC=~/work/github/easynet-cn/apollo \
+#                       python3 scripts/apollo_schema_diff.py --check-upstream
+# Re-sync:             python3 scripts/apollo_schema_diff.py --sync --commit <rev> \
+#                       --apollo-src ~/work/github/easynet-cn/apollo
+commit=a8eeeb618a0d598bfac17b8888b869b2793db19f
+sha256.apolloconfigdb.sql=8d66bb615bd7253bae44bc79829547265be6a6b11899cb9eef43ffb692901828
+sha256.apolloportaldb.sql=07d9d923329bd0dd01beb10cb8b037f335ec92ee8ccd49d8b2358e3fa3d47067

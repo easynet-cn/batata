@@ -37,7 +37,7 @@ case "$COMBO" in
 esac
 
 # Nacos 3.2+ removed v1/v2 Admin APIs from the main distribution. Both active
-# baseline combos pin Nacos 3.3.1, so they use the v3 Admin plane.
+# baseline combos pin Nacos 3.3.2, so they use the v3 Admin plane.
 REGISTRY_API=admin-v2
 case "$COMBO" in baseline|baseline-*) REGISTRY_API=admin-v3 ;; esac
 export REGISTRY_API

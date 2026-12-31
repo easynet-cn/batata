@@ -1,8 +1,8 @@
 # Nacos Feature Inventory
 
-Upstream baseline: **Nacos 3.3.1 GA (released 2026-11-27)**. The inventory was
-originally labelled `3.3.0-SNAPSHOT`, then `3.3.0-RC` and `3.3.0 GA`; see
-**Baseline alignment** below for how the release source was verified.
+Upstream baseline: **Nacos 3.3.2 GA (released 2026-12-30)**. The inventory was
+originally labelled `3.3.0-SNAPSHOT`, then `3.3.0-RC`, `3.3.0 GA` and `3.3.1 GA`;
+see **Baseline alignment** below for how the release source was verified.
 
 > Purpose & scope: track batata's Nacos **compatibility** implementation status.
 > Nacos exposes **four** contract surfaces:
@@ -24,36 +24,42 @@ Status: `🟢 full` | `🟡 partial` | `⚡ in-progress` | `⚪ planned` | `⛔ 
 > (enforced by `scripts/compat_check.py`). A row is `🟡` when only part of the
 > upstream contract is exposed by the Rust SDK, even if the server implements it.
 
-## Baseline alignment (2026-12-04)
+## Baseline alignment (2026-12-31)
 
-**Alignment target: Nacos 3.3.1 GA** (released 2026-11-27; revision bump
-`a82b95acd29f0a69c6701b4c7d9e68d423c58458`). The release range
-`b64bc9118..a82b95acd` was audited from the local upstream checkout; the
+**Alignment target: Nacos 3.3.2 GA** (released 2026-12-30; revision bump
+`0663cd1ea4a89409c8facfc2f28f4b9cbedcb00f`). The 3.3.2 release range
+`a82b95acd..0663cd1ea` was audited from the local upstream checkout; the
 3.3.0 GA contract was previously verified against Maven Central
-`-sources.jar`, and `nacos-client:3.3.1` is published there as the current
-release. All version statements now point at 3.3.1:
+`-sources.jar`, and `nacos-client:3.3.2` / `nacos-maintainer-client:3.3.2`
+are published there as the current release. All version statements now point
+at 3.3.2:
 
 | Where | Version | Meaning |
 |-------|---------|---------|
-| `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.1` | Java SDK pinned in batata's E2E matrix |
-| `sdk-tests/java-protocol-tests/pom.xml:19` | `3.3.1` | Java protocol-suite SDK, pinned together with the E2E matrix |
+| `sdk-tests/nacos-java-tests/pom.xml:19` | `3.3.2` | Java SDK pinned in batata's E2E matrix |
+| `sdk-tests/java-protocol-tests/pom.xml:19` | `3.3.2` | Java protocol-suite SDK, pinned together with the E2E matrix |
 | `sdk-tests/nacos-go-tests/go.mod` | `v2.3.6` | Official Go SDK pinned in batata's E2E matrix (matches v2.3.6 tag `66566539f685`) |
-| `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.1` | Version batata reports as its Nacos compatibility target |
-| Local `~/work/github/easynet-cn/nacos` | `3.3.1` release @ `a82b95acd`; HEAD `d58e2bf4c` is post-release develop | Reference config pin stays at the release revision |
+| `conf/application.yml` + `deploy/k8s/configmap.yaml` | `3.3.2` | Version batata reports as its Nacos compatibility target |
+| Local `~/work/github/easynet-cn/nacos` | `3.3.2` release @ `0663cd1ea`; HEAD `f549603e6` (`3.4.0-SNAPSHOT`) is post-release develop | Reference config pin stays at the release revision |
 
-The 3.3.1 release range contains no `.proto` changes. Externally visible
-changes are in Java DTOs, controllers, auth parsing, config properties and
-metadata names; batata's corresponding sync is covered in
-`docs/compat/review-report.md` §39. Historical 3.3.0 GA evidence below is
-retained but is no longer the declared target. The local upstream HEAD is
-past `a82b95acd`; `nacos_conf_drift.py --check-refs` stays deterministic while
+The 3.3.2 release range contains no `.proto` changes and no SQL DDL changes;
+of the nine pinned reference files only `application.properties` changed
+(Spring Boot 4 property renames, history cleanup interval, Qdrant vector store,
+token fingerprint guard). Externally visible changes also include invalid
+config import validation (#16188), Copilot console config writes disabled by
+default (#16205), MCP version rejection (#16221) and ARD 1.0 adaptation
+(#16245); the 3.3.1 sync is recorded in `docs/compat/review-report.md` §39.
+Historical 3.3.0 GA evidence below is retained but is no longer the declared
+target. The local upstream HEAD is past `0663cd1ea`;
+`nacos_conf_drift.py --check-refs` stays deterministic while
 `--check-upstream` legitimately asks for review because develop moved.
 
 Consequence: capabilities introduced in 3.3.0 (config 304 conditional GET, MCP
 version lifecycle, AI maintainer delegates, RAD routing) are listed here
-because they exist upstream. The E2E matrix is now pinned to 3.3.1, but the
-full matrix has **not** yet been re-run with that pin; the numbers quoted
-below are from the earlier 3.3.0 run. It
+because they exist upstream. The E2E matrix is pinned to 3.3.2 and the
+3.3.2-pinned full gate `20261231-184516` passed all six combinations with 0
+failures/errors (see `docs/compat/README.md`); the counts quoted below are the
+current 3.3.2-pinned counts. It
 also runs the official Go SDK (`nacos-sdk-go/v2`, now v2.3.6) as an independent
 wire-contract probe: a Java-only matrix can inherit a shared misunderstanding
 of an interface contract, whereas the Go SDK is written against upstream's
@@ -171,7 +177,7 @@ deserialization regression in gRPC naming deregister/batch requests. See
 | F-NAC-CORE-002 | GET `v3/console/core/namespace` (namespaceId) | batata-console | 🟢 | | detail |
 | F-NAC-CORE-003 | POST/PUT/DELETE `v3/console/core/namespace` | batata-console | 🟢 | | create/update/delete |
 | F-NAC-CORE-004 | GET `v3/console/core/cluster/nodes?keyword=` | batata-console | 🟢 | | nodes |
-| F-NAC-CORE-005 | POST `v3/console/core/cluster/server/leave` | — | 🟡 | | UI-only call; absent in Nacos 3.3.1 GA server (memberLeave is internal only) |
+| F-NAC-CORE-005 | POST `v3/console/core/cluster/server/leave` | — | 🟡 | | UI-only call; absent in Nacos 3.3.2 GA server (memberLeave is internal only) |
 | F-NAC-CORE-006 | GET `v3/console/server/state` | batata-console | 🟢 | | server/version |
 | F-NAC-CORE-007 | GET `v3/console/server/announcement?language=` | batata-console | 🟢 | | |
 | F-NAC-CORE-008 | GET `v3/console/server/guide` | batata-console | 🟢 | | |

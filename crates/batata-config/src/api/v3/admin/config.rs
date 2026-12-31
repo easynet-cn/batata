@@ -2677,11 +2677,13 @@ async fn clone_config(
 
     let clone_infos = body.into_inner();
     if clone_infos.is_empty() {
-        return model::common::Result::<ImportResult>::http_response(
-            StatusCode::BAD_REQUEST.as_u16(),
+        // Upstream ConfigCloneService returns HTTP 200 with a failure Result
+        // whose data carries `succCount: 0`, which cloneConfigWithResult reads.
+        return model::common::Result::<serde_json::Value>::http_response(
+            StatusCode::OK.as_u16(),
             error::NO_SELECTED_CONFIG.code,
             error::NO_SELECTED_CONFIG.message.to_string(),
-            "No configuration selected",
+            serde_json::json!({"succCount": 0}),
         );
     }
 

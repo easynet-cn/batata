@@ -3,7 +3,7 @@
 Advisory A/B harness that drives a **fixed, curated set of official Nacos Java
 SDK calls** through a recording proxy against two registries:
 
-- **baseline** — upstream `docker.io/nacos/nacos-server:v3.3.1` (latest 3.3.x,
+- **baseline** — upstream `docker.io/nacos/nacos-server:v3.3.2` (latest 3.3.x,
   pinned by tag; override with `BASELINE_IMAGE` to move within 3.3.x)
 - **batata** — this repo's `batata-compat:local`, standalone + embedded RocksDB
 
@@ -77,13 +77,23 @@ output prefix so source-tree moves do not break historical evidence.
 | 7 | `connection-idle-healthcheck` | idle wait > SDK `connectionKeepAlive` (5s) | gRPC |
 | 8 | `config-beta-admin` | maintainer `publishConfig` → `publishBetaConfig` → `queryBeta` → `stopBeta` → `queryBeta` | HTTP |
 | 9 | `config-state-metadata` | admin HTTP v3 `publish`/`update`/`delete` with `username` + `X-Real-IP` + tags/desc | HTTP |
+| 10 | `config-cas-publish` | maintainer `publishConfig(..., casMd5)` success, then stale-md5 rejection | HTTP |
+| 11 | `config-clone-result` | maintainer `cloneConfigWithResult` empty-selection failure (100006) + single-config clone | HTTP |
+
+Scenarios 10 and 11 exercise the two `ConfigMaintainerService` APIs added in
+3.3.2: the `casMd5` overload (sends the `casMd5` header and turns a CAS
+conflict into `NacosException`) and `cloneConfigWithResult` (preserves the
+Admin API business code/message/data instead of collapsing a business failure
+into a generic exception).
 
 The driver prints `SCENARIO|<name>|<PASS|FAIL>|<detail>` and exits non-zero if
 any scenario fails. A scenario failure still produces captures; the A/B runner
 records it but the process is advisory.
 
 Deterministic checks (`config-read-missing`, `config-publish-read`,
-`naming-register-list`, `naming-deregister`) are real assertions. The two push
+`naming-register-list`, `naming-deregister`, `config-beta-admin`,
+`config-state-metadata`, `config-cas-publish`, `config-clone-result`) are real
+assertions. The two push
 scenarios (`config-listener`, `naming-subscribe`) drive the gRPC push path and
 report `callbackFired` / `pushFired` as **evidence** rather than gating on
 delivery: push timing through the proxy is nondeterministic on upstream, and
@@ -95,7 +105,7 @@ holds the connection open past the SDK's 5s `connectionKeepAlive` so the
 ## Layout
 
 - `proxy/` — trimmed recording proxy (Nacos HTTP `8848` + SDK gRPC `9848`).
-- `scenarios/` — Java driver using `nacos-client` and `nacos-maintainer-client` 3.3.1 public APIs.
+- `scenarios/` — Java driver using `nacos-client` and `nacos-maintainer-client` 3.3.2 public APIs.
 - `scripts/` — image builder, compose generator, A/B driver, offline analyzer.
 - Generated compose files are written under the run directory.
 - Runtime: `<repo>/data/compat-sdk-diff/<run>/<side>/` (git-ignored).
@@ -107,7 +117,7 @@ holds the connection open past the SDK's 5s `connectionKeepAlive` so the
 # one-time: build the recording proxy and the scenario runner images
 bash compat/nacos/sdk-diff/scripts/build_images.sh
 
-# full A/B (baseline 3.3.1 vs batata) with a stable run id
+# full A/B (baseline 3.3.2 vs batata) with a stable run id
 bash compat/nacos/sdk-diff/scripts/run_ab.sh 20261215-090000
 
 # or let the runner stamp the id
@@ -360,3 +370,14 @@ These are **not** gating failures. They are candidates for a future
 the driver was hardened accordingly: the sub-second stale read (fixed with a
 bounded poll in `config-publish-read`) and nondeterministic push delivery
 through the proxy (the two push scenarios now report delivery as evidence).
+
+Validation run `20261231-332-final` against upstream `v3.3.2` and batata
+completed **11/11 PASS on both sides** (`STATE_HEALTH=OK`,
+`RESTART_CONSISTENCY=OK`), including the two 3.3.2 API scenarios. The initial
+run exposed a real contract gap: batata's empty-selection clone answered
+HTTP 400 with a string `data`, making `cloneConfigWithResult` throw, whereas
+upstream `ConfigCloneService` answers HTTP 200 with `code=100006` and
+`data={"succCount":0}`. Both `/v3/admin/cs/config/clone` and
+`/v3/console/cs/config/clone` were aligned to the upstream shape; the analyzer's
+remaining `MISMATCH` rows are JSON field-order and admin GET detail-shape
+differences, not behavioral divergence.

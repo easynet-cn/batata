@@ -10,8 +10,8 @@
 # Stage 1 — build
 # Use the same Rust as the host toolchain (1.101.0) so a container build is
 # behaviourally identical to a local one. 1.89 is only the SDK MSRV floor.
-# Override with `--build-arg RUST_IMAGE=rust:1.100.1-bookworm` until the
-# Docker Official Image publishes 1.101.0.
+# Override with `--build-arg RUST_IMAGE=...` when a registry mirror has not
+# synced this tag yet.
 # ---------------------------------------------------------------------------
 ARG RUST_IMAGE=rust:1.101.0-bookworm
 FROM ${RUST_IMAGE} AS builder
