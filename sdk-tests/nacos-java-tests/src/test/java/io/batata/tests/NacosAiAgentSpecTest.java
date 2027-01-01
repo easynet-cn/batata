@@ -56,6 +56,7 @@ public class NacosAiAgentSpecTest {
 
         Map<String, Object> worker = new HashMap<>();
         worker.put("name", name);
+        worker.put("suggested_name", name);
         worker.put("description", description);
         manifest.put("worker", worker);
 

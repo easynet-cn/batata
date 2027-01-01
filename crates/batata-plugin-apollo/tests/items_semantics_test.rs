@@ -136,6 +136,25 @@ async fn item006_deleted_items_are_scoped_to_latest_release() {
         .publish(&app_id, "default", ns, "r2", None, "t", false)
         .await
         .unwrap();
+    // Pin the second-precision release timestamp to the deletion commit so the
+    // same-second assertion cannot flake when the wall clock crosses a second
+    // boundary between r1 and r2 (upstream DATETIME columns are second-precision).
+    use batata_plugin_apollo::persistence::traits::{CommitPersistence, ReleasePersistence};
+    let commits = CommitPersistence::list_by_namespace(&p, &app_id, "default", ns)
+        .await
+        .unwrap();
+    let delete_commit_ts = commits
+        .iter()
+        .map(|c| c.data_change_created_time)
+        .max()
+        .unwrap_or_else(|| batata_common::datetime::Utc::now().timestamp_millis());
+    let releases = ReleasePersistence::list_active(&p, &app_id, "default", ns)
+        .await
+        .unwrap();
+    let mut latest = releases.into_iter().next().unwrap();
+    latest.data_change_created_time = delete_commit_ts;
+    ReleasePersistence::update(&p, latest).await.unwrap();
+
     let resp = test::call_service(&app, test::TestRequest::get().uri(&uri).to_request()).await;
     let body: serde_json::Value = test::read_body_json(resp).await;
     let deleted = body.as_array().expect("items/deleted returns an array");
@@ -147,7 +166,6 @@ async fn item006_deleted_items_are_scoped_to_latest_release() {
 
     // Once the latest release is strictly in a later second, the delete is
     // before the boundary and nothing is "deleted since".
-    use batata_plugin_apollo::persistence::traits::ReleasePersistence;
     let releases = ReleasePersistence::list_active(&p, &app_id, "default", ns)
         .await
         .unwrap();
