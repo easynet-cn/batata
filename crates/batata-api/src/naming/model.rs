@@ -748,8 +748,9 @@ pub struct NamingFuzzyWatchRequest {
     #[serde(default)]
     /// The `group_key_pattern` field.
     pub group_key_pattern: String,
-    #[serde(default, alias = "receivedGroupKeys")]
-    /// The `received_service_keys` field.
+    /// Named `receivedGroupKeys` in the upstream Java SDK; keep the old batata
+    /// `receivedServiceKeys` spelling as a decode alias.
+    #[serde(default, rename = "receivedGroupKeys", alias = "receivedServiceKeys")]
     pub received_service_keys: HashSet<String>,
     /// The `watch_type` field.
     pub watch_type: String,
@@ -783,12 +784,13 @@ impl From<&Payload> for NamingFuzzyWatchRequest {
 
 // Naming fuzzy watch change notify context
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 /// The `NamingContext` struct.
 pub struct NamingContext {
     /// The `service_key` field.
     pub service_key: String,
-    /// Named "changedType" in Java SDK (not "changeType")
+    /// Named "changedType" in Java SDK (not "changeType"); may be omitted
+    /// during the initial fuzzy watch sync.
     #[serde(rename = "changedType")]
     pub changed_type: String,
 }

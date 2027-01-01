@@ -24,7 +24,9 @@ use crate::grpc::{GrpcClient, ServerPushHandler};
 /// Watch type constant for subscribing to matching services.
 pub const WATCH_TYPE_WATCH: &str = "WATCH";
 /// Watch type constant for removing a subscription.
-pub const WATCH_TYPE_UNWATCH: &str = "UN_WATCH";
+/// Upstream `Constants.WATCH_TYPE_CANCEL_WATCH`; previously the batata-only
+/// `UN_WATCH` spelling.
+pub const WATCH_TYPE_UNWATCH: &str = "CANCEL_WATCH";
 
 /// Change type constant for a service being added.
 pub const CHANGE_TYPE_ADD: &str = "ADD_SERVICE";
@@ -85,6 +87,14 @@ impl WatchKey {
     fn to_string_key(&self) -> String {
         format!(
             "{}#{}#{}",
+            self.namespace, self.group_name_pattern, self.service_name_pattern
+        )
+    }
+
+    /// Upstream `groupKeyPattern` wire format (`namespace>>group>>service`).
+    fn to_group_key_pattern(&self) -> String {
+        format!(
+            "{}>>{}>>{}",
             self.namespace, self.group_name_pattern, self.service_name_pattern
         )
     }
@@ -330,6 +340,7 @@ impl NamingFuzzyWatchService {
         let mut req = NamingFuzzyWatchRequest::new();
         req.request.request_id = uuid::Uuid::new_v4().to_string();
         req.namespace = key.namespace.clone();
+        req.group_key_pattern = key.to_group_key_pattern();
         req.group_name_pattern = key.group_name_pattern.clone();
         req.service_name_pattern = key.service_name_pattern.clone();
         req.watch_type = if watch {
@@ -743,7 +754,7 @@ mod tests {
         assert_eq!(CHANGE_TYPE_ADD, "ADD_SERVICE");
         assert_eq!(CHANGE_TYPE_DELETE, "DELETE_SERVICE");
         assert_eq!(WATCH_TYPE_WATCH, "WATCH");
-        assert_eq!(WATCH_TYPE_UNWATCH, "UN_WATCH");
+        assert_eq!(WATCH_TYPE_UNWATCH, "CANCEL_WATCH");
     }
 
     #[test]

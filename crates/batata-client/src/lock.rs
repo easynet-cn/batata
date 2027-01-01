@@ -202,7 +202,16 @@ impl BatataLockService {
         // Unregister first: avoid a late RENEW resurrecting a released lock.
         self.watchdog.unregister(key);
 
-        let req = build_lock_request(LOCK_OP_RELEASE, key, 0, "", Default::default(), &self.owner);
+        // Upstream LockRequestHandler validates lockType for RELEASE too, so
+        // send the same default type used by ACQUIRE/RENEW.
+        let req = build_lock_request(
+            LOCK_OP_RELEASE,
+            key,
+            0,
+            DEFAULT_LOCK_TYPE,
+            Default::default(),
+            &self.owner,
+        );
         let resp: LockOperationResponse = self.grpc_client.request_typed(&req).await?;
 
         debug!("Lock release key={}, result={}", key, resp.result);
@@ -294,7 +303,14 @@ impl BatataLockService {
     ///
     /// Mirrors upstream `NacosLockService#remoteReleaseLock(LockInstance)`.
     pub async fn remote_release_lock(&self, key: &str) -> Result<bool> {
-        let req = build_lock_request(LOCK_OP_RELEASE, key, 0, "", Default::default(), &self.owner);
+        let req = build_lock_request(
+            LOCK_OP_RELEASE,
+            key,
+            0,
+            DEFAULT_LOCK_TYPE,
+            Default::default(),
+            &self.owner,
+        );
         let resp: LockOperationResponse = self.grpc_client.request_typed(&req).await?;
         debug!("Remote release key={}, result={}", key, resp.result);
         Ok(resp.result)
@@ -684,16 +700,25 @@ mod tests {
 
     #[test]
     fn test_unlock_request_wire_is_release_with_zero_ttl() {
-        // unlock() always sends RELEASE with expired_time 0; it must never be
-        // mistaken for a RENEW (whose expired_time 0 is rejected server-side).
-        let req = build_lock_request(LOCK_OP_RELEASE, "my-lock", 0, "", HashMap::new(), "owner");
+        // unlock() always sends RELEASE with expired_time 0 and a valid
+        // lockType (upstream validates lockType on RELEASE too); it must never
+        // be mistaken for a RENEW (whose expired_time 0 is rejected server-side).
+        let req = build_lock_request(
+            LOCK_OP_RELEASE,
+            "my-lock",
+            0,
+            DEFAULT_LOCK_TYPE,
+            HashMap::new(),
+            "owner",
+        );
         assert_eq!(req.lock_operation, "RELEASE");
         assert_ne!(req.lock_operation, LOCK_OP_RENEW);
-        assert_eq!(req.lock_instance.as_ref().unwrap().expired_time, 0);
-        assert_eq!(
-            req.lock_instance.as_ref().unwrap().owner.as_deref(),
-            Some("owner")
-        );
+        let inst = req.lock_instance.as_ref().unwrap();
+        assert_eq!(inst.expired_time, 0);
+        assert_eq!(inst.lock_type, DEFAULT_LOCK_TYPE);
+        assert_eq!(inst.owner.as_deref(), Some("owner"));
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("\"lockOperationEnum\":\"RELEASE\""), "{json}");
     }
 
     #[test]

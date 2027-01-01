@@ -344,11 +344,13 @@ impl From<&Payload> for ConfigFuzzyWatchChangeNotifyRequest {
 
 /// Context for fuzzy watch sync
 #[derive(Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct Context {
     /// The `group_key` field.
     pub group_key: String,
-    /// The `change_type` field.
+    /// Named `changedType` in the upstream Java SDK; omitted during initial
+    /// sync, and `changeType` was the older batata wire spelling.
+    #[serde(rename = "changedType", alias = "changeType")]
     pub change_type: String,
 }
 
@@ -1088,5 +1090,36 @@ mod tests {
         // Upstream clone ids are Java Long: output must stay numeric.
         let json = serde_json::to_value(&from_string).unwrap();
         assert_eq!(json["configId"], serde_json::json!(42));
+    }
+
+    #[test]
+    fn fuzzy_watch_sync_context_accepts_upstream_changed_type_and_omission() {
+        // Upstream ConfigFuzzyWatchSyncRequest.Context uses `changedType` and
+        // omits it entirely for initial key syncs.
+        let upstream = r#"{"contexts":[{"groupKey":"public@@DEFAULT_GROUP@@a"},{"groupKey":"public@@DEFAULT_GROUP@@b","changedType":"ADD_CONFIG"}]}"#;
+        let decoded: ConfigFuzzyWatchSyncRequest =
+            serde_json::from_str(upstream).expect("upstream sync payload must deserialize");
+        assert_eq!(decoded.contexts.len(), 2);
+        assert!(
+            decoded
+                .contexts
+                .iter()
+                .any(|c| c.group_key.ends_with("@@a") && c.change_type.is_empty())
+        );
+        assert!(
+            decoded
+                .contexts
+                .iter()
+                .any(|c| c.change_type == "ADD_CONFIG")
+        );
+
+        // Legacy batata `changeType` spelling still decodes, and outbound wire
+        // uses the upstream `changedType` name.
+        let legacy: Context =
+            serde_json::from_str(r#"{"groupKey":"g","changeType":"ADD"}"#).unwrap();
+        assert_eq!(legacy.change_type, "ADD");
+        let wire = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(wire["changedType"], serde_json::json!("ADD"));
+        assert!(wire.get("changeType").is_none());
     }
 }

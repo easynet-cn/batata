@@ -25,6 +25,26 @@ use uuid::Uuid;
 use crate::error::{ClientError, Result};
 use crate::tls::TlsOptions;
 
+/// Bounded wait for the server's `SetupAckRequest` after sending
+/// `ConnectionSetupRequest`. Nacos 3.x servers acknowledge immediately once
+/// the connection is registered; the timeout only protects against legacy
+/// servers that never send an ack.
+const SETUP_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Client ability table advertised during connection setup.
+///
+/// Upstream Nacos 3.3.x (`GrpcBiStreamRequestAcceptor`) sends
+/// `SetupAckRequest` only when `abilityTable` is present on
+/// `ConnectionSetupRequest`. Advertising the abilities this SDK actually
+/// implements enables capability negotiation and lets connection setup be
+/// ack-driven rather than timer-driven.
+fn client_ability_table() -> HashMap<String, bool> {
+    let mut table = HashMap::with_capacity(2);
+    table.insert("fuzzyWatch".to_string(), true);
+    table.insert("lock".to_string(), true);
+    table
+}
+
 /// Represents an established gRPC connection to a Batata server.
 ///
 /// Cloning is cheap (`Channel` and `mpsc::Sender` are `Arc`-backed) and lets
@@ -128,6 +148,7 @@ impl GrpcConnection {
         setup_req.tenant = tenant.to_string();
         setup_req.labels = all_labels;
         setup_req.client_abilities = ClientAbilities {};
+        setup_req.ability_table = Some(client_ability_table());
 
         if let Some(token) = access_token {
             let mut headers = HashMap::new();
@@ -153,6 +174,8 @@ impl GrpcConnection {
         // likewise does not wait for response headers before returning.
         let mut bi_client = BiRequestStreamClient::new(channel.clone());
         let client_stream = ReceiverStream::new(client_rx);
+        let (setup_ack_tx, setup_ack_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut setup_ack_tx = Some(setup_ack_tx);
         tokio::spawn(async move {
             match bi_client.request_bi_stream(client_stream).await {
                 Ok(response) => {
@@ -165,6 +188,14 @@ impl GrpcConnection {
                             .unwrap_or("unknown");
                         debug!("Received server push: type={}", payload_type);
 
+                        if payload_type == "SetupAckRequest"
+                            && let Some(tx) = setup_ack_tx.take()
+                        {
+                            let _ = tx.send(());
+                        }
+
+                        // Still forward the ack to the push dispatcher so
+                        // registered handlers see the same server push stream.
                         if push_tx.send(payload).await.is_err() {
                             warn!("Server push receiver dropped, stopping stream reader");
                             break;
@@ -174,11 +205,27 @@ impl GrpcConnection {
                 }
                 Err(err) => warn!("Bi-stream setup failed: {}", err),
             }
+            // Dropping the sender on stream termination wakes the setup
+            // waiter instead of making it burn the whole timeout.
         });
 
-        // Brief delay for server to process setup (configurable via push_channel_capacity param context)
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        // Note: this delay should ideally be configurable but 100ms is the Nacos standard
+        // Step 4: Wait for the server's setup acknowledgment. This mirrors the
+        // official Java SDK's `RecAbilityContext.await(...)` and replaces the
+        // legacy fixed 100 ms sleep, which dominated cold-client latency.
+        match tokio::time::timeout(SETUP_ACK_TIMEOUT, setup_ack_rx).await {
+            Ok(Ok(())) => debug!(
+                "Connection setup acknowledged, connection_id={}",
+                connection_id
+            ),
+            Ok(Err(_)) => debug!(
+                "Bi-stream ended before setup ack, connection_id={}",
+                connection_id
+            ),
+            Err(_) => debug!(
+                "No setup ack within {:?}; proceeding for legacy server compatibility",
+                SETUP_ACK_TIMEOUT
+            ),
+        }
 
         Ok((
             Self {
@@ -342,7 +389,183 @@ fn compute_grpc_addr(server_addr: &str, tls: &TlsOptions) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use batata_api::grpc::{
+        bi_request_stream_server::{BiRequestStream, BiRequestStreamServer},
+        request_server::{Request as GrpcRequest, RequestServer},
+    };
+    use batata_api::remote::model::{
+        Response, ResponseTrait, ServerCheckResponse, SetupAckRequest,
+    };
+    use tokio::sync::oneshot;
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::transport::Server;
+
     use super::*;
+
+    /// Minimal Nacos 3.x-like gRPC server for testing the setup handshake.
+    #[derive(Clone)]
+    struct MockNacosService {
+        send_ack: bool,
+        observed_setup: Arc<Mutex<Option<ConnectionSetupRequest>>>,
+    }
+
+    #[tonic::async_trait]
+    impl GrpcRequest for MockNacosService {
+        async fn request(
+            &self,
+            _request: tonic::Request<Payload>,
+        ) -> std::result::Result<tonic::Response<Payload>, tonic::Status> {
+            let resp = ServerCheckResponse {
+                response: Response::new(),
+                connection_id: "mock-conn".to_string(),
+                support_ability_negotiation: true,
+            };
+            Ok(tonic::Response::new(resp.build_payload()))
+        }
+    }
+
+    #[tonic::async_trait]
+    #[allow(non_camel_case_types)]
+    impl BiRequestStream for MockNacosService {
+        type requestBiStreamStream = ReceiverStream<std::result::Result<Payload, tonic::Status>>;
+
+        async fn request_bi_stream(
+            &self,
+            request: tonic::Request<tonic::Streaming<Payload>>,
+        ) -> std::result::Result<tonic::Response<Self::requestBiStreamStream>, tonic::Status>
+        {
+            // Like upstream, return response headers immediately and process
+            // the inbound ConnectionSetupRequest in the background task.
+            let mut inbound = request.into_inner();
+            let (tx, rx) = mpsc::channel(4);
+            let send_ack = self.send_ack;
+            let observed = Arc::clone(&self.observed_setup);
+            tokio::spawn(async move {
+                while let Ok(Some(payload)) = inbound.message().await {
+                    let payload_type = payload
+                        .metadata
+                        .as_ref()
+                        .map(|m| m.r#type.as_str())
+                        .unwrap_or("unknown");
+                    if payload_type == "ConnectionSetupRequest" {
+                        *observed.lock().unwrap() = Some(ConnectionSetupRequest::from(&payload));
+                        if send_ack {
+                            let ack = SetupAckRequest::default().build_server_push_payload();
+                            if tx.send(Ok(ack)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+            Ok(tonic::Response::new(ReceiverStream::new(rx)))
+        }
+    }
+
+    async fn spawn_mock_server(
+        send_ack: bool,
+    ) -> (
+        u16,
+        oneshot::Sender<()>,
+        Arc<Mutex<Option<ConnectionSetupRequest>>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let grpc_port = listener.local_addr().unwrap().port();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let observed_setup = Arc::new(Mutex::new(None));
+        let service = MockNacosService {
+            send_ack,
+            observed_setup: Arc::clone(&observed_setup),
+        };
+        tokio::spawn(async move {
+            Server::builder()
+                .add_service(RequestServer::new(service.clone()))
+                .add_service(BiRequestStreamServer::new(service))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        (grpc_port, shutdown_tx, observed_setup)
+    }
+
+    fn mock_http_addr(grpc_port: u16) -> String {
+        format!("127.0.0.1:{}", grpc_port - SDK_GRPC_PORT_DEFAULT_OFFSET)
+    }
+
+    #[tokio::test]
+    async fn test_connect_waits_for_setup_ack_and_forwards_push() {
+        let (grpc_port, shutdown_tx, observed_setup) = spawn_mock_server(true).await;
+        let addr = mock_http_addr(grpc_port);
+
+        let start = Instant::now();
+        let (conn, mut push_rx) =
+            GrpcConnection::connect(&addr, "config", HashMap::new(), "", None, 8)
+                .await
+                .unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(conn.connection_id(), "mock-conn");
+        // Ack-driven setup finishes far below the legacy 100 ms fixed sleep.
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "setup ack should complete in <100ms, took {:?}",
+            elapsed
+        );
+
+        let setup = observed_setup.lock().unwrap().clone().unwrap();
+        let abilities = setup.ability_table.unwrap();
+        assert_eq!(abilities.get("fuzzyWatch"), Some(&true));
+        assert_eq!(abilities.get("lock"), Some(&true));
+
+        // The setup ack must remain visible to the push dispatcher.
+        let ack = tokio::time::timeout(Duration::from_secs(1), push_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ack.metadata.as_ref().map(|m| m.r#type.as_str()),
+            Some("SetupAckRequest")
+        );
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn test_connect_without_setup_ack_falls_back_after_timeout() {
+        let (grpc_port, shutdown_tx, observed_setup) = spawn_mock_server(false).await;
+        let addr = mock_http_addr(grpc_port);
+
+        let start = Instant::now();
+        let (conn, _push_rx) =
+            GrpcConnection::connect(&addr, "config", HashMap::new(), "", None, 8)
+                .await
+                .unwrap();
+        let elapsed = start.elapsed();
+
+        assert_eq!(conn.connection_id(), "mock-conn");
+        assert!(
+            elapsed >= SETUP_ACK_TIMEOUT,
+            "legacy fallback must wait for the bounded timeout, took {:?}",
+            elapsed
+        );
+        assert!(
+            observed_setup
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .ability_table
+                .is_some(),
+            "ability table must be advertised even to legacy servers"
+        );
+
+        let _ = shutdown_tx.send(());
+    }
 
     #[test]
     fn test_compute_grpc_addr() {

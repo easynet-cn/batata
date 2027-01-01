@@ -39,7 +39,25 @@ the client failed against upstream Nacos.
    TCP peer, which does not match the Rust SDK's gRPC channel shape (ServerCheck
    succeeds, subsequent requests stall). Wire diffing is covered by `sdk-diff`.
 4. `scripts/analyze.py` produces per-case behaviour A/B (`behavior.tsv`),
-   upstream-failure triage (`upstream-failures.tsv`), and `summary.txt`.
+   upstream-failure triage (`upstream-failures.tsv`), and isolated per-case
+   wall time (`timing.tsv`, `timing-summary.txt`). Only `BOTH_PASS` cases enter
+   latency comparison — an early upstream failure finishes fast and would
+   otherwise masquerade as a batata slowdown.
+5. `scripts/storage_probe.py` performs write-then-read checks on both sides and
+   dumps persisted config content/md5/type, namespaces, and naming instances to
+   `storage-snapshot.json` / `storage-probe.tsv` (convergence latency included).
+   `root_cause.py` compares those snapshots into `storage-diff.tsv` — response
+   codes alone never establish that the same state was stored.
+6. `scripts/run_client_probes.py` runs symmetric 8-operation latency probes for
+   `batata-client` (Rust) and the upstream Java SDK 3.3.2 on the same server,
+   creating a fresh client per operation. `client-latency.tsv` answers whether
+   `batata-client` actually outperforms the native Java client; only steps that
+   succeed on both clients are paired (upstream read-after-write staleness can
+   make a fresh-read step fail on baseline).
+7. `scripts/root_cause.py` classifies every `BATATA_ONLY` failure against the
+   *executable* batata Rust route table vs upstream Java controller mappings,
+   the persisted storage diff, and upstream's own API tests. Unknown failures
+   default to `SHARED_CONTRACT_DEFECT` so stale excuses cannot accumulate.
 
 ### Verdict semantics
 
@@ -47,12 +65,15 @@ the client failed against upstream Nacos.
 |---|---|
 | `BOTH_PASS` | compatible on both sides |
 | `UPSTREAM_ONLY` | upstream passes, batata fails → server-side compatibility gap |
-| `BATATA_ONLY` | upstream fails, batata passes → **triage**: either a batata-only admin endpoint, or a genuine Rust SDK defect against upstream |
+| `BATATA_ONLY` | upstream fails, batata passes → **must be classified** by `root_cause.py` before judging |
 | `BOTH_FAIL` | both fail (shared defect or environment constraint) |
 
-`upstream-failures.tsv` lists every case that failed against upstream Nacos with
-its panic line, so SDK defects can be separated from batata-specific endpoints
-(`/v3/admin/core/state/readiness`, plugin/cluster introspection, etc.).
+`root-cause.tsv` distinguishes `BATATA_ONLY_API` / `BATATA_ONLY_METHOD`
+(batata-only endpoints, excluded from upstream-failure counts),
+`UPSTREAM_READ_STALENESS` (only when `storage-diff.tsv` confirms identical
+persisted state), `SHARED_SEMANTIC_DIFF` (same endpoint, different server
+contract), `UPSTREAM_HISTORY_GUARD`, `SHARED_WIRE_FORMAT_DIFF`, and
+`SHARED_CONTRACT_DEFECT` (requires SDK fix).
 
 ## Usage
 
@@ -66,38 +87,59 @@ Outputs (git-ignored):
 
 The runner always exits 0; verdicts never gate CI.
 
-## Baseline findings (run `20270101-rust-ab-v2`)
+## Findings (latest run `20270102-rust-ab-v12`)
 
-First full dual-side run after the initial SDK fixes: **201 cases**, batata
-**201/201 PASS**, upstream Nacos 3.3.2 **147/201 PASS**, `UPSTREAM_ONLY=0`,
-`BOTH_PASS=147`, `BATATA_ONLY=54`. The 54 upstream failures break down as:
+**204 cases**: `BOTH_PASS=167`, batata **204/204 PASS**, upstream
+**167/204 PASS**, `UPSTREAM_ONLY=0`, `BATATA_ONLY=37`.
 
-| Category | Count | Diagnosis |
+Every `BATATA_ONLY` case is classified by `root_cause.py` against executable
+route tables and persisted storage (see `root-cause.tsv`):
+
+| Category | Count | Meaning |
 |---|---:|---|
-| `ServerError code=300` | 12 | Upstream's known sub-second config read staleness (publish then immediate get); `sdk-diff` uses a bounded poll for the same reason |
-| Naming/config semantics or read lag | 14 | Upstream `allIps` / registration visibility / batata-specific admin assertions |
-| HTTP decode error | 10 | Admin response DTO shape or error body differences |
-| HTTP 400 | 8 | Admin form/param contract differences |
-| HTTP 404 / 405 | 6 | Batata-only admin endpoints absent on upstream |
-| Naming selection / weight | 3 | Upstream selection semantics |
-| fuzzyWatch ability | 1 | Upstream ability negotiation (see `DIAG-002`) |
+| `BATATA_ONLY_API` | 4 | batata-only `GET /v3/admin/core/cluster/health` / `node/self/health` (upstream 404) — excluded from upstream-failure count |
+| `BATATA_ONLY_METHOD` | 2 | `POST /v3/admin/cs/config/beta` exists only on batata (upstream 405) — excluded |
+| `UPSTREAM_READ_STALENESS` | 13 | upstream returns `code=300` on immediate read-after-write, while `storage-diff.tsv` confirms identical persisted content + MD5 |
+| `SHARED_SEMANTIC_DIFF` | 16 | same endpoint, different server contract (upstream `ServiceForm` defaults `ephemeral=false`, persistent services reject ephemeral registration; async visibility/selection) |
+| `SHARED_WIRE_FORMAT_DIFF` | 1 | config import: upstream multipart ZIP vs batata JSON `ConfigImportDTO` |
+| `UPSTREAM_HISTORY_GUARD` | 1 | upstream deliberately returns 400 `Source must not be null` when previous history is absent (asserted by upstream's own OpenAPI test) |
+| `SHARED_CONTRACT_DEFECT` | 0 | no unexplained SDK wire defect remains |
+
+**Persisted storage** (`storage-diff.tsv`): config contents, MD5 (from the read
+API), namespace, and all naming instance state (ip/port/weight/healthy/enabled/
+ephemeral/cluster/metadata) match across both sides; convergence is 0 ms on
+batata vs ~160 ms on upstream for config writes and ~650 ms for naming writes.
+One list-DTO note: upstream `/v3/admin/cs/history/configs` reports `md5: null`
+even though its read API returns the same MD5 as batata.
+
+**Latency** (`timing-summary.txt`, `client-latency-summary.txt`):
+- 167 `BOTH_PASS` cases, isolated per-case wall time: batata **93926 ms** vs
+  upstream **99714 ms**, p50 **51 ms** vs **70 ms**, `batata_slower=0`.
+  (v8's apparent 1 s batata slowdowns were early upstream failures on
+  persistent services; failed cases are now excluded from latency comparison.)
+- Symmetric Rust vs Java SDK probes on the same server: Rust now **wins every
+  paired step** on both sides — batata **329 ms** vs Java **1141 ms** (7/7,
+  init 323 vs 879 ms, op 1 vs 257 ms); upstream **323 ms** vs Java **869 ms**
+  (5/5, init 311 vs 628 ms, op 9 vs 238 ms). Replacing the fixed 100 ms
+  `connect()` sleep with bounded `SetupAckRequest` negotiation (300 ms
+  fallback for legacy servers) cut Rust cold-client setup from ~160 ms to
+  ~45-55 ms per client; v11 was 1142 vs 1143 ms on batata.
 
 ### SDK defects found and fixed by this harness
 
 1. **Bi-stream connection deadlock (P0, `crates/batata-client/src/grpc/connection.rs`)** —
-   `connect_with_tls` awaited `request_bi_stream(...).await` before sending
-   `ConnectionSetupRequest`, while upstream Nacos 3.3.x's
-   `GrpcBiStreamRequestAcceptor` sends HTTP/2 response headers only after the
-   first client message. Result: every gRPC connection stalled (~22s or
-   indefinite) against upstream. Setup is now pre-queued into the bounded mpsc
-   channel and the bi-stream reader runs in the background, matching the
-   official Java async stub. Connection setup dropped from ~22s to ~0.1s.
-2. **`ConfigQueryResponse` missing payload fields (P0, `crates/batata-api/src/config/model.rs`)** —
-   upstream omits `content`/`md5`/`contentType`/`lastModified`/`beta` on a
-   `CONFIG_NOT_FOUND` (300) response; the strict Rust DTO failed to deserialize
-   it. Added `#[serde(default)]` on payload fields with a regression test using
-   the upstream not-found wire shape.
-
-Remaining upstream admin HTTP 400/decode cases are batata-extension or
-admin-contract differences to triage case-by-case; they are tracked in
-`reports/compat-rust-sdk-ab/20270101-rust-ab-v2/upstream-failures.tsv`.
+   setup pre-queued before awaiting bi-stream headers; ~22 s → ~0.1 s.
+2. **`ConfigQueryResponse` omitted fields (P0, `crates/batata-api/src/config/model.rs`)** —
+   `#[serde(default)]` for upstream `CONFIG_NOT_FOUND` (300) payloads.
+3. **18 upstream wire/DTO/admin-contract fixes** — `namespaceId`, `configImport`
+   query, listener/loader/log endpoints, `ConfigBasicInfo`/`ServiceSelector`/
+   `ClientListResponse`/`Context`/`NamingContext` tolerance, `lockOperationEnum`
+   + `NACOS_LOCK` default + RELEASE lockType, FuzzyWatch exposure + push
+   handlers +    `groupKeyPattern`/`CANCEL_WATCH`/`receivedGroupKeys`, and
+   `PUT /v3/admin/ai/prompt/scope` on server and maintainer client.
+4. **Cold-client setup latency (P2, `crates/batata-client/src/grpc/connection.rs`)** —
+   advertise `abilityTable` (`fuzzyWatch`, `lock`) so Nacos 3.x emits
+   `SetupAckRequest`, wait for that ack with a bounded 300 ms legacy-server
+   fallback instead of a fixed 100 ms sleep, and keep forwarding the ack to
+   the push dispatcher. Rust cold-client total dropped from ~1142 ms to
+   ~329 ms on batata and ~1232 ms to ~323 ms upstream.

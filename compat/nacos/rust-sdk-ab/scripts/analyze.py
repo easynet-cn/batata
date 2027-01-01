@@ -128,8 +128,85 @@ def main(argv: list[str]) -> int:
         "note=advisory only; verdicts do not affect any gate",
     ]
     (root / "summary.txt").write_text("\n".join(lines) + "\n")
+    analyze_timings(root)
     print("\n".join(lines))
     return 0
+
+
+def percentile(values: list[float], p: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = (len(ordered) - 1) * p
+    lo = int(idx)
+    hi = min(lo + 1, len(ordered) - 1)
+    return ordered[lo] + (ordered[hi] - ordered[lo]) * (idx - lo)
+
+
+def read_timings(path: Path) -> dict[tuple[str, str], float]:
+    if not path.is_file():
+        return {}
+    out: dict[tuple[str, str], float] = {}
+    for line in path.read_text().splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        try:
+            out[(parts[0], parts[1])] = float(parts[2])
+        except ValueError:
+            continue
+    return out
+
+
+def analyze_timings(root: Path) -> None:
+    base = read_timings(root / "baseline" / "timings.tsv")
+    bat = read_timings(root / "batata" / "timings.tsv")
+    # Only BOTH_PASS cases are latency-comparable: an early upstream failure
+    # finishes fast and would otherwise masquerade as a batata slowdown.
+    both_pass: set[tuple[str, str]] = set()
+    behavior = root / "behavior.tsv"
+    if behavior.is_file():
+        for line in behavior.read_text().splitlines()[1:]:
+            parts = line.split("\t")
+            if len(parts) >= 5 and parts[4] == "BOTH_PASS":
+                both_pass.add((parts[0], parts[1]))
+    paired = set(base) & set(bat)
+    keys = sorted(paired & both_pass) if both_pass else sorted(paired)
+    if not keys:
+        return
+    b_vals = [base[k] for k in keys]
+    t_vals = [bat[k] for k in keys]
+    rows = []
+    for k in keys:
+        b, t = base[k], bat[k]
+        ratio = t / b if b > 0 else 0.0
+        flag = "BATATA_SLOWER" if ratio > 1.5 and t - b > 80 else (
+            "BATATA_FASTER" if b > 0 and ratio < 0.67 and b - t > 40 else "COMPARABLE"
+        )
+        rows.append((k[0], k[1], b, t, t - b, ratio, flag))
+    with (root / "timing.tsv").open("w") as f:
+        f.write("suite\tcase\tbaseline_ms\tbatata_ms\tdelta_ms\tratio\tflag\n")
+        for suite, case, b, t, d, r, flag in rows:
+            f.write(f"{suite}\t{case}\t{b:.0f}\t{t:.0f}\t{d:+.0f}\t{r:.2f}\t{flag}\n")
+
+    slower = sorted([r for r in rows if r[6] == "BATATA_SLOWER"], key=lambda r: -r[4])
+    faster = [r for r in rows if r[6] == "BATATA_FASTER"]
+    lines = [
+        f"paired_cases={len(keys)}",
+        f"excluded_non_both_pass_or_unpaired={len(paired) - len(keys)}",
+        f"baseline_total_ms={sum(b_vals):.0f}",
+        f"batata_total_ms={sum(t_vals):.0f}",
+        f"baseline_p50_ms={percentile(b_vals, .5):.0f}",
+        f"batata_p50_ms={percentile(t_vals, .5):.0f}",
+        f"baseline_p95_ms={percentile(b_vals, .95):.0f}",
+        f"batata_p95_ms={percentile(t_vals, .95):.0f}",
+        f"batata_faster={len(faster)}",
+        f"batata_slower={len(slower)}",
+        "top_batata_slower:",
+        *[f"  {r[0]}/{r[1]}: baseline={r[2]:.0f}ms batata={r[3]:.0f}ms delta={r[4]:+.0f}ms ratio={r[5]:.2f}" for r in slower[:15]],
+        "note=per-case isolated wall time; includes process startup (~10ms) on both sides",
+    ]
+    (root / "timing-summary.txt").write_text("\n".join(lines) + "\n")
 
 
 if __name__ == "__main__":

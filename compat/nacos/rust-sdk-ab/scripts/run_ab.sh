@@ -32,6 +32,7 @@ run_side() {
     batata)   http_port=19149; grpc_port=20149 ;;
   esac
   mkdir -p "$work" "$report"
+  rm -f "$report/timings.tsv"
 
   python3 "$SCRIPTS/gen_compose.py" "$combo" "$work/compose.yml" || return 1
 
@@ -60,10 +61,18 @@ EOF
     -d "username=nacos&password=nacos" || true
 
   echo "[$combo] running Rust SDK suites against 127.0.0.1:${http_port} ..."
-  python3 "$SCRIPTS/run_suite.py" "$REPO/sdk-tests/batata-client-tests" \
+  python3 "$SCRIPTS/run_suite.py" --timing "$REPO/sdk-tests/batata-client-tests" \
     "$report" "127.0.0.1:${http_port}" "/nacos" 2>&1 | tee "$report/client-tests.log"
-  python3 "$SCRIPTS/run_suite.py" "$REPO/sdk-tests/batata-maintainer-tests" \
+  python3 "$SCRIPTS/run_suite.py" --timing "$REPO/sdk-tests/batata-maintainer-tests" \
     "$report" "127.0.0.1:${http_port}" "/nacos" 2>&1 | tee "$report/maintainer-tests.log"
+
+  echo "[$combo] probing actual persisted storage ..."
+  python3 "$SCRIPTS/storage_probe.py" --addr "127.0.0.1:${http_port}" \
+    --side "$combo" --out "$report" 2>&1 | tee "$report/storage-probe.log"
+
+  echo "[$combo] running Rust vs Java client latency probes ..."
+  python3 "$SCRIPTS/run_client_probes.py" --addr "127.0.0.1:${http_port}" \
+    --side "$combo" --out "$report" 2>&1 | tee "$report/client-probes.log"
 
   down
   return 0
@@ -74,8 +83,12 @@ BAT_RC=0
 run_side baseline || BASE_RC=1
 run_side batata || BAT_RC=1
 
-echo "[analyze] behavior A/B ..."
+echo "[analyze] behavior + timing A/B ..."
 python3 "$SCRIPTS/analyze.py" "$REPORT_ROOT" | tee "$REPORT_ROOT/behavior-summary.txt"
+
+echo "[analyze] storage diff + root-cause classification ..."
+python3 "$SCRIPTS/root_cause.py" "$REPORT_ROOT" --repo "$REPO" \
+  --nacos-src "$HOME/work/github/easynet-cn/nacos" | tee "$REPORT_ROOT/root-cause-summary.txt"
 
 {
   echo "run=${RUN_ID}"
@@ -84,6 +97,10 @@ python3 "$SCRIPTS/analyze.py" "$REPORT_ROOT" | tee "$REPORT_ROOT/behavior-summar
   echo "note=advisory only; verdicts do not affect any gate"
   echo "--- behavior ---"
   cat "$REPORT_ROOT/behavior-summary.txt" 2>/dev/null || true
+  echo "--- timing ---"
+  cat "$REPORT_ROOT/timing-summary.txt" 2>/dev/null || true
+  echo "--- root cause ---"
+  cat "$REPORT_ROOT/root-cause-summary.txt" 2>/dev/null || true
 } > "$REPORT_ROOT/summary.txt"
 
 echo "=== done; report: $REPORT_ROOT/summary.txt ==="
