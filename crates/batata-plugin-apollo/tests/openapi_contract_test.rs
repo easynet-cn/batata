@@ -122,11 +122,20 @@ async fn server_config_crud_uses_upstream_paths_and_real_storage() {
 async fn user_tokens_use_upstream_dto_and_hide_the_hash() {
     let app = make_app!();
 
+    // Derive a future expiry at runtime: a hardcoded date turns into a
+    // time-bomb once the wall clock passes it (resolve_expires rejects past).
+    let expires = batata_common::datetime::format_naive(batata_common::datetime::naive(
+        batata_common::datetime::Utc::now() + batata_common::datetime::Duration::hours(24 * 7),
+    ))
+    .split('T')
+    .next()
+    .expect("formatted date")
+    .to_string();
     let (status, created) = call!(
         app,
         test::TestRequest::post()
             .uri("/openapi/v1/user-tokens")
-            .set_json(json!({ "name": "e2e-token", "expires": "2026-12-31" }))
+            .set_json(json!({ "name": "e2e-token", "expires": expires }))
             .to_request()
     );
     assert_eq!(status, 200);
