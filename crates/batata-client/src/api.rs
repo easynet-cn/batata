@@ -63,17 +63,20 @@ impl BatataApiClient {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Form<'a> {
-            custom_namespace_id: &'a str,
+            namespace_id: &'a str,
             namespace_name: &'a str,
             namespace_desc: &'a str,
         }
 
+        // Upstream `NamespaceForm` requires `namespaceId`; `customNamespaceId`
+        // is only a legacy console alias accepted by batata. Sending the
+        // upstream field works on both sides (batata prefers `namespaceId`).
         let response: ApiResponse<OkOrBool> = self
             .http_client
             .post_form(
                 "/v3/admin/core/namespace",
                 &Form {
-                    custom_namespace_id: namespace_id,
+                    namespace_id,
                     namespace_name,
                     namespace_desc,
                 },
@@ -383,9 +386,10 @@ impl BatataApiClient {
         namespace_id: &str,
         policy: &str,
     ) -> anyhow::Result<ImportResult> {
-        // Build query parameters
+        // Both batata (`ImportRequest` with `rename_all = "camelCase"`) and
+        // upstream (`@RequestParam("namespaceId")`) require camelCase here.
         let query_string =
-            serde_urlencoded::to_string([("namespace_id", namespace_id), ("policy", policy)])?;
+            serde_urlencoded::to_string([("namespaceId", namespace_id), ("policy", policy)])?;
         let path = format!("/v3/admin/cs/config/import?{}", query_string);
 
         // Create multipart form
@@ -1170,10 +1174,13 @@ impl BatataApiClient {
             namespace_id: &'a str,
         }
 
+        // `/v3/admin/cs/config/listener` is the shared upstream/batata route
+        // for config-keyed listener queries. `/v3/admin/cs/listener` means
+        // "by ip" on upstream 3.3.x.
         let response: ApiResponse<serde_json::Value> = self
             .http_client
             .get_with_query(
-                "/v3/admin/cs/listener",
+                "/v3/admin/cs/config/listener",
                 &Query {
                     data_id,
                     group_name,
@@ -1192,11 +1199,24 @@ impl BatataApiClient {
             ip: &'a str,
         }
 
-        let response: ApiResponse<serde_json::Value> = self
+        // Batata exposes `/v3/admin/cs/listener/ip`; upstream 3.3.x exposes
+        // `/v3/admin/cs/listener?ip=...` for the same query. Try batata first
+        // and fall back to the upstream shape on 404.
+        let primary: anyhow::Result<ApiResponse<serde_json::Value>> = self
             .http_client
             .get_with_query("/v3/admin/cs/listener/ip", &Query { ip })
-            .await?;
-        Ok(response.data)
+            .await;
+        match primary {
+            Ok(response) => Ok(response.data),
+            Err(err) if err.to_string().contains("status 404") => {
+                let response: ApiResponse<serde_json::Value> = self
+                    .http_client
+                    .get_with_query("/v3/admin/cs/listener", &Query { ip })
+                    .await?;
+                Ok(response.data)
+            }
+            Err(err) => Err(err),
+        }
     }
     // ============== Instance Admin APIs ==============
 
@@ -1482,9 +1502,12 @@ impl BatataApiClient {
 
     /// Get available health checkers
     pub async fn health_checkers(&self) -> anyhow::Result<Vec<serde_json::Value>> {
-        let response: ApiResponse<Vec<serde_json::Value>> =
+        // Batata returns an array of `{name, description}` objects, while
+        // upstream Nacos 3.3.x returns a map keyed by checker type. Normalize
+        // the map into the same array shape so callers work on both sides.
+        let response: ApiResponse<serde_json::Value> =
             self.http_client.get("/v3/admin/ns/health/checkers").await?;
-        Ok(response.data)
+        Ok(normalize_health_checkers(response.data))
     }
 
     // ============== Config Admin Extension APIs ==============
@@ -1582,38 +1605,40 @@ impl BatataApiClient {
     ) -> anyhow::Result<String> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
-        struct Body<'a> {
+        struct Query<'a> {
             count: i32,
             redirect_address: &'a str,
         }
-        let response: ApiResponse<String> = self
+        // Both batata and upstream read these parameters from the query string;
+        // upstream returns `data: null` while batata returns a status string.
+        let response: ApiResponse<Option<String>> = self
             .http_client
-            .post_form(
+            .post_with_query(
                 "/v3/admin/core/loader/reloadCurrent",
-                &Body {
+                &Query {
                     count,
                     redirect_address,
                 },
             )
             .await?;
-        Ok(response.data)
+        Ok(response.data.unwrap_or_default())
     }
 
     /// Smart reload cluster (balance connections across nodes)
     pub async fn loader_smart_reload(&self, loader_factor: &str) -> anyhow::Result<String> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
-        struct Body<'a> {
+        struct Query<'a> {
             loader_factor: &'a str,
         }
-        let response: ApiResponse<String> = self
+        let response: ApiResponse<Option<String>> = self
             .http_client
-            .post_form(
+            .post_with_query(
                 "/v3/admin/core/loader/smartReloadCluster",
-                &Body { loader_factor },
+                &Query { loader_factor },
             )
             .await?;
-        Ok(response.data)
+        Ok(response.data.unwrap_or_default())
     }
 
     /// Reload a single client connection
@@ -1643,12 +1668,24 @@ impl BatataApiClient {
 
     /// Update log level dynamically
     pub async fn update_log_level(&self, log_name: &str, log_level: &str) -> anyhow::Result<bool> {
-        let path = format!(
-            "/v3/admin/core/ops/log?logName={}&logLevel={}",
-            log_name, log_level
-        );
-        let response: ApiResponse<OkOrBool> = self.http_client.put_form(&path, &()).await?;
-        Ok(response.data.0)
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Params<'a> {
+            log_name: &'a str,
+            log_level: &'a str,
+        }
+        // Batata binds `LogUpdateParam` from query params; upstream 3.3.x binds
+        // `@RequestBody LogUpdateRequest` from a JSON body and returns `data: null`.
+        // Sending both satisfies both servers without changing the public API.
+        let params = Params {
+            log_name,
+            log_level,
+        };
+        let response: ApiResponse<Option<bool>> = self
+            .http_client
+            .put_json_with_query("/v3/admin/core/ops/log", &params, &params)
+            .await?;
+        Ok(response.data.unwrap_or(true))
     }
 
     // ============== Auth / RBAC APIs ==============
@@ -1820,6 +1857,30 @@ impl BatataApiClient {
     }
 }
 
+/// Normalize the two `/v3/admin/ns/health/checkers` wire shapes: batata emits
+/// an array of `{name, description}` objects, upstream 3.3.x emits a map keyed
+/// by checker type with a nested config object.
+fn normalize_health_checkers(data: serde_json::Value) -> Vec<serde_json::Value> {
+    match data {
+        serde_json::Value::Array(items) => items,
+        serde_json::Value::Object(map) => map
+            .into_iter()
+            .map(|(name, config)| {
+                let mut entry = serde_json::Map::new();
+                entry.insert("name".to_string(), serde_json::Value::String(name));
+                match config {
+                    serde_json::Value::Object(cfg) => entry.extend(cfg),
+                    other => {
+                        entry.insert("config".to_string(), other);
+                    }
+                }
+                serde_json::Value::Object(entry)
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1830,5 +1891,25 @@ mod tests {
         let config = HttpClientConfig::new("http://localhost:8848");
         let http_client = BatataHttpClient::new_without_auth(config).unwrap();
         let _api_client = BatataApiClient::new(http_client);
+    }
+
+    #[test]
+    fn health_checkers_normalizes_upstream_map_and_keeps_batata_array() {
+        let upstream = serde_json::json!({
+            "TCP": {},
+            "HTTP": {"expectedResponseCode": 200, "path": ""}
+        });
+        let normalized = normalize_health_checkers(upstream);
+        assert_eq!(normalized.len(), 2);
+        assert!(normalized.iter().any(|c| c["name"] == "TCP"));
+        assert!(
+            normalized
+                .iter()
+                .any(|c| c["name"] == "HTTP" && c["expectedResponseCode"] == 200)
+        );
+
+        let batata = serde_json::json!([{"name": "TCP", "description": "TCP check"}]);
+        let normalized = normalize_health_checkers(batata.clone());
+        assert_eq!(normalized, batata.as_array().unwrap().clone());
     }
 }

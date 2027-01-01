@@ -993,17 +993,20 @@ impl MaintainerClient {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Form<'a> {
-            custom_namespace_id: &'a str,
+            namespace_id: &'a str,
             namespace_name: &'a str,
             namespace_desc: &'a str,
         }
 
+        // Upstream `NamespaceForm` requires `namespaceId`; `customNamespaceId`
+        // is only a legacy console alias accepted by batata. Sending the
+        // upstream field works on both sides (batata prefers `namespaceId`).
         let response: ApiResponse<bool> = self
             .http_client
             .post_form(
                 admin_api_path::NAMESPACE,
                 &Form {
-                    custom_namespace_id: namespace_id,
+                    namespace_id,
                     namespace_name,
                     namespace_desc,
                 },
@@ -5979,6 +5982,37 @@ impl MaintainerClient {
             },
         )
         .await
+    }
+
+    /// Change the prompt's visibility scope (`PUBLIC` / `PRIVATE`).
+    ///
+    /// Upstream `PromptMaintainerService#updateScope` binds `@RequestParam`s
+    /// from the query string; batata's `/v3/admin/ai/prompt/scope` binds a
+    /// form body. Echoing the fields into both satisfies either server.
+    pub async fn prompt_update_scope(
+        &self,
+        namespace_id: &str,
+        prompt_key: &str,
+        scope: &str,
+    ) -> anyhow::Result<bool> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Form<'a> {
+            namespace_id: &'a str,
+            prompt_key: &'a str,
+            scope: &'a str,
+        }
+
+        let form = Form {
+            namespace_id,
+            prompt_key,
+            scope,
+        };
+        let response: ApiResponse<serde_json::Value> = self
+            .http_client
+            .put_form_with_query(admin_api_path::AI_PROMPT_SCOPE, &form, &form)
+            .await?;
+        Ok(response.code == 0 || response.code == 200)
     }
 
     /// Legacy single-label bind (deprecated upstream, still mounted).

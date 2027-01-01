@@ -311,6 +311,8 @@ pub mod admin_api_path {
     pub const AI_PROMPT_DESCRIPTION: &str = "/v3/admin/ai/prompt/description";
     /// The `AI_PROMPT_BIZ_TAGS` constant.
     pub const AI_PROMPT_BIZ_TAGS: &str = "/v3/admin/ai/prompt/biz-tags";
+    /// The `AI_PROMPT_SCOPE` constant.
+    pub const AI_PROMPT_SCOPE: &str = "/v3/admin/ai/prompt/scope";
 
     // AI AgentSpec resources
     /// The `AI_AGENTSPECS` constant.

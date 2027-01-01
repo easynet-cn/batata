@@ -24,6 +24,8 @@ use crate::grpc::GrpcClient;
 const LOCK_OP_ACQUIRE: &str = "ACQUIRE";
 const LOCK_OP_RELEASE: &str = "RELEASE";
 const LOCK_OP_RENEW: &str = "RENEW";
+/// Upstream `LockConstants.NACOS_LOCK_TYPE`; batata accepts any lock type.
+const DEFAULT_LOCK_TYPE: &str = "NACOS_LOCK";
 
 /// Watchdog default TTL when `expiredTime <= 0` (GA uses 30000 ms).
 const DEFAULT_LOCK_TTL_MS: u64 = 30_000;
@@ -151,7 +153,7 @@ impl BatataLockService {
     /// # Returns
     /// * `true` if the lock was acquired, `false` if it's already held
     pub async fn lock(&self, key: &str, expired_time: i64) -> Result<bool> {
-        self.lock_with_params(key, expired_time, "mutex", Default::default())
+        self.lock_with_params(key, expired_time, DEFAULT_LOCK_TYPE, Default::default())
             .await
     }
 
@@ -247,7 +249,7 @@ impl BatataLockService {
 
     /// Convenient renew using the default `mutex` lock type and empty params.
     pub async fn renew_default(&self, key: &str, expired_time: i64) -> Result<bool> {
-        self.renew(key, expired_time, "mutex", Default::default())
+        self.renew(key, expired_time, DEFAULT_LOCK_TYPE, Default::default())
             .await
     }
 
@@ -255,6 +257,47 @@ impl BatataLockService {
     /// Same as `lock()` but semantically indicates a non-blocking try.
     pub async fn try_lock(&self, key: &str, expired_time: i64) -> Result<bool> {
         self.lock(key, expired_time).await
+    }
+
+    /// Remote try-lock without registering the local watchdog.
+    ///
+    /// Mirrors upstream `NacosLockService#remoteTryLock(LockInstance)`:
+    /// sends a single `ACQUIRE` RPC and leaves local lock bookkeeping to the
+    /// caller.
+    pub async fn remote_try_lock(&self, key: &str, expired_time: i64) -> Result<bool> {
+        self.remote_try_lock_with_params(key, expired_time, DEFAULT_LOCK_TYPE, Default::default())
+            .await
+    }
+
+    /// Remote try-lock with custom lock type and parameters.
+    pub async fn remote_try_lock_with_params(
+        &self,
+        key: &str,
+        expired_time: i64,
+        lock_type: &str,
+        params: HashMap<String, String>,
+    ) -> Result<bool> {
+        let req = build_lock_request(
+            LOCK_OP_ACQUIRE,
+            key,
+            expired_time,
+            lock_type,
+            params,
+            &self.owner,
+        );
+        let resp: LockOperationResponse = self.grpc_client.request_typed(&req).await?;
+        debug!("Remote try-lock key={}, result={}", key, resp.result);
+        Ok(resp.result)
+    }
+
+    /// Remote release without touching the local watchdog.
+    ///
+    /// Mirrors upstream `NacosLockService#remoteReleaseLock(LockInstance)`.
+    pub async fn remote_release_lock(&self, key: &str) -> Result<bool> {
+        let req = build_lock_request(LOCK_OP_RELEASE, key, 0, "", Default::default(), &self.owner);
+        let resp: LockOperationResponse = self.grpc_client.request_typed(&req).await?;
+        debug!("Remote release key={}, result={}", key, resp.result);
+        Ok(resp.result)
     }
 
     /// Acquire a lock and return a guard that auto-releases on drop.
@@ -321,7 +364,7 @@ impl LockWatchdog {
     /// Start renewing `key` on the default `mutex` schedule.
     /// Idempotent: a second call for an already-registered key is a no-op.
     pub fn register(&self, key: &str, expired_time: i64) {
-        self.register_full(key, expired_time, "mutex", HashMap::new());
+        self.register_full(key, expired_time, DEFAULT_LOCK_TYPE, HashMap::new());
     }
 
     fn register_full(
@@ -629,9 +672,10 @@ mod tests {
         assert_eq!(inst.key, "my-lock");
         assert_eq!(inst.expired_time, 30000);
         assert_eq!(inst.owner.as_deref(), Some("client-1:ThreadId(1)"));
-        // camelCase wire must carry the RENEW op and the owner.
+        // Upstream wire must carry the RENEW op under `lockOperationEnum`
+        // and the owner.
         let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains("\"lockOperation\":\"RENEW\""), "{json}");
+        assert!(json.contains("\"lockOperationEnum\":\"RENEW\""), "{json}");
         assert!(
             json.contains("\"owner\":\"client-1:ThreadId(1)\""),
             "{json}"

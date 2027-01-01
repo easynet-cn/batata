@@ -628,6 +628,35 @@ impl BatataHttpClient {
         .await
     }
 
+    /// Make a PUT request with both query parameters and a form body.
+    ///
+    /// Upstream admin endpoints bind `@RequestParam`s from the query string
+    /// while batata's equivalents bind `web::Form` from the body; echoing the
+    /// same fields into both satisfies either server.
+    pub async fn put_form_with_query<
+        T: DeserializeOwned,
+        Q: Serialize + ?Sized,
+        F: Serialize + ?Sized,
+    >(
+        &self,
+        path: &str,
+        query: &Q,
+        form: &F,
+    ) -> anyhow::Result<T> {
+        self.request_with_retry(
+            |client, url, auth_headers, request_id| async move {
+                with_auth_headers(client.put(&url), &auth_headers)
+                    .header(NACOS_REQUEST_ID, request_id)
+                    .query(query)
+                    .form(form)
+                    .send()
+                    .await
+            },
+            path,
+        )
+        .await
+    }
+
     /// Make a PUT request with JSON body
     pub async fn put_json<T: DeserializeOwned, B: Serialize + ?Sized>(
         &self,

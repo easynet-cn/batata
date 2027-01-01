@@ -41,6 +41,18 @@ impl PromptOperationService {
         Self { persistence }
     }
 
+    /// Update the visibility scope of a prompt resource.
+    pub async fn update_scope(
+        &self,
+        namespace_id: &str,
+        prompt_key: &str,
+        scope: &str,
+    ) -> anyhow::Result<()> {
+        self.persistence
+            .ai_resource_update_scope(namespace_id, prompt_key, resource_type::PROMPT, scope)
+            .await
+    }
+
     // ========================================================================
     // Internal helpers — resource access
     // ========================================================================

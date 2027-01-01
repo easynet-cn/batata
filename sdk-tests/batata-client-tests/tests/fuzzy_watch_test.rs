@@ -8,6 +8,9 @@ use batata_client::config::{
     fuzzy_watch::{ConfigFuzzyWatchEvent, ConfigFuzzyWatchListener, ConfigFuzzyWatchService},
     BatataConfigService,
 };
+use batata_client::naming::fuzzy_watch::{
+    NamingFuzzyWatchEvent, NamingFuzzyWatchListener,
+};
 use std::sync::{
     atomic::{AtomicU32, Ordering},
     Arc,
@@ -22,6 +25,16 @@ struct CountFuzzyListener {
 
 impl ConfigFuzzyWatchListener for CountFuzzyListener {
     fn on_change(&self, _event: ConfigFuzzyWatchEvent) {
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct CountNamingFuzzyListener {
+    count: Arc<AtomicU32>,
+}
+
+impl NamingFuzzyWatchListener for CountNamingFuzzyListener {
+    fn on_change(&self, _event: NamingFuzzyWatchEvent) {
         self.count.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -75,4 +88,46 @@ async fn test_config_fuzzy_watch_with_keys() {
         .await
         .unwrap();
     config_svc.shutdown().await;
+}
+
+/// Unified `BatataClient` must expose both fuzzy watch services and register
+/// their push handlers once on the shared gRPC connections.
+#[tokio::test]
+async fn test_fuzzy_watch_services_via_unified_client() {
+    common::init_tracing();
+    let config = batata_client::ClientConfig::new(common::SERVER_ADDR.as_str())
+        .with_auth(common::USERNAME.as_str(), common::PASSWORD.as_str());
+    let mut client = batata_client::BatataClient::new(config).await.unwrap();
+
+    let config_fuzzy = client.config_fuzzy_watch_service().await.unwrap();
+    let pattern = format!("{}>>{}>>*", TENANT, GROUP);
+    config_fuzzy
+        .watch(
+            &pattern,
+            Arc::new(CountFuzzyListener {
+                count: Arc::new(AtomicU32::new(0)),
+            }),
+        )
+        .await
+        .unwrap();
+    config_fuzzy.unwatch(&pattern).await.unwrap();
+
+    let naming_fuzzy = client.naming_fuzzy_watch_service().await.unwrap();
+    naming_fuzzy
+        .watch(
+            TENANT,
+            GROUP,
+            "unified-fz-*",
+            Arc::new(CountNamingFuzzyListener {
+                count: Arc::new(AtomicU32::new(0)),
+            }),
+        )
+        .await
+        .unwrap();
+    naming_fuzzy
+        .unwatch(TENANT, GROUP, "unified-fz-*")
+        .await
+        .unwrap();
+
+    client.shutdown();
 }

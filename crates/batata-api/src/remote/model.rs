@@ -1160,8 +1160,9 @@ pub struct LockOperationRequest {
     pub module: String,
     /// The `lock_instance` field.
     pub lock_instance: Option<LockInstance>,
-    #[serde(alias = "lockOperationEnum")]
-    /// The `lock_operation` field.
+    /// Upstream 3.3.x binds `lockOperationEnum` (Jackson enum); batata accepts
+    /// either spelling. Emit the upstream wire name and accept the legacy one.
+    #[serde(rename = "lockOperationEnum", alias = "lockOperation")]
     pub lock_operation: String,
 }
 
@@ -1304,6 +1305,23 @@ mod tests {
         let parsed: LockInstance = serde_json::from_str(json).unwrap();
         assert_eq!(parsed.key, "test-lock");
         assert!(parsed.params.is_empty());
+    }
+
+    #[test]
+    fn test_lock_operation_request_emits_upstream_wire_name() {
+        let mut req = LockOperationRequest::default();
+        req.lock_operation = "ACQUIRE".to_string();
+        let wire = serde_json::to_value(&req).unwrap();
+        assert_eq!(wire["lockOperationEnum"], "ACQUIRE");
+        assert!(
+            wire.get("lockOperation").is_none(),
+            "upstream 3.3.x only binds lockOperationEnum"
+        );
+
+        // Batata's legacy spelling is still accepted on input.
+        let legacy =
+            serde_json::from_str::<LockOperationRequest>(r#"{"lockOperation":"RELEASE"}"#).unwrap();
+        assert_eq!(legacy.lock_operation, "RELEASE");
     }
 
     #[test]

@@ -68,9 +68,18 @@ pub struct ConfigBasicInfo {
     pub group_name: String,
     /// Config data ID.
     pub data_id: String,
-    /// MD5 hash of the config content.
+    /// MD5 hash of the config content. Upstream `history/configs` returns
+    /// `null` for internal config rows, so tolerate null/absent here.
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     pub md5: String,
     /// Config type (e.g. "text", "yaml", "json").
+    #[serde(
+        default,
+        deserialize_with = "batata_api::serde_ext::null_as_empty_string::deserialize"
+    )]
     pub r#type: String,
     /// Owning application name.
     pub app_name: String,
@@ -520,15 +529,50 @@ pub struct SelfMemberResponse {
 }
 
 /// Client list response from `/v3/admin/ns/client/list`
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientListResponse {
-    #[serde(default)]
     /// Number of connected clients.
     pub count: i32,
-    #[serde(alias = "clients", default)]
     /// Connected client IDs.
     pub client_ids: Vec<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for ClientListResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Batata returns `{"count": N, "clientIds": [...]}` while upstream
+        // Nacos 3.3.x returns a bare `["client-id", ...]` array from
+        // `ClientControllerV3#getClientList`. Accept both wire shapes.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            #[serde(rename_all = "camelCase")]
+            Object {
+                #[serde(default)]
+                count: i32,
+                #[serde(alias = "clients", default)]
+                client_ids: Vec<String>,
+            },
+            Ids(Vec<String>),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Object { count, client_ids } => Ok(Self {
+                count: if count > 0 {
+                    count
+                } else {
+                    client_ids.len() as i32
+                },
+                client_ids,
+            }),
+            Wire::Ids(client_ids) => Ok(Self {
+                count: client_ids.len() as i32,
+                client_ids,
+            }),
+        }
+    }
 }
 
 /// Paginated response (re-exported from batata-common)
@@ -582,7 +626,7 @@ pub struct ServiceDetail {
 }
 
 /// Service selector
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServiceSelector {
     #[serde(rename = "type")]
@@ -590,6 +634,32 @@ pub struct ServiceSelector {
     pub selector_type: String,
     /// Selector expression.
     pub expression: String,
+}
+
+impl<'de> serde::Deserialize<'de> for ServiceSelector {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Upstream 3.3.x Jackson serializes `NoneSelector` with a duplicate
+        // `type` key (`{"type":"NoneSelector","contextType":"NONE","type":"none"}`)
+        // and omits `expression`. serde_json's derived struct deserializer
+        // rejects duplicate keys, so parse into a Value (last-wins) first.
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| serde::de::Error::custom("service selector must be a JSON object"))?;
+        let str_field = |key: &str| {
+            obj.get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        Ok(Self {
+            selector_type: str_field("type"),
+            expression: str_field("expression"),
+        })
+    }
 }
 
 /// Cluster info in service detail
@@ -939,7 +1009,7 @@ mod tests {
 
 #[cfg(test)]
 mod upstream_null_field_contract_tests {
-    use super::ConfigGrayInfo;
+    use super::{ClientListResponse, ConfigBasicInfo, ConfigGrayInfo};
 
     #[test]
     fn gray_info_accepts_upstream_null_fields() {
@@ -949,5 +1019,47 @@ mod upstream_null_field_contract_tests {
         assert_eq!(decoded.gray_name, "beta");
         assert_eq!(decoded.r#type, "");
         assert_eq!(decoded.content, "v1");
+    }
+
+    #[test]
+    fn config_basic_info_accepts_upstream_history_null_fields() {
+        // Upstream `/v3/admin/cs/history/configs` emits null md5 and type for
+        // internal config rows; the SDK must not reject the whole page.
+        let upstream = r#"{"id":"0","namespaceId":"public","groupName":"nacos_internal","dataId":"nacos.ai.resource.search.readiness.agent.v1","md5":null,"type":null,"appName":"","createTime":0,"modifyTime":1798813024218,"desc":null,"configTags":null}"#;
+        let decoded: ConfigBasicInfo = serde_json::from_str(upstream)
+            .expect("upstream history/configs JSON with nulls must deserialize");
+        assert_eq!(decoded.id, 0);
+        assert_eq!(
+            decoded.data_id,
+            "nacos.ai.resource.search.readiness.agent.v1"
+        );
+        assert_eq!(decoded.md5, "");
+        assert_eq!(decoded.r#type, "");
+        assert_eq!(decoded.namespace_id, "public");
+    }
+
+    #[test]
+    fn service_detail_accepts_upstream_none_selector() {
+        let upstream = r#"{"clusterMap":{},"ephemeral":false,"groupName":"DEFAULT_GROUP","metadata":{},"namespaceId":"public","protectThreshold":0.0,"selector":{"type":"NoneSelector","contextType":"NONE","type":"none"},"serviceName":"triage-svc"}"#;
+        let decoded: super::ServiceDetail = serde_json::from_str(upstream)
+            .expect("upstream service detail with NoneSelector must deserialize");
+        assert_eq!(decoded.service_name, "triage-svc");
+        assert_eq!(decoded.selector.unwrap().selector_type, "none");
+        assert_eq!(decoded.clusters.len(), 0);
+    }
+
+    #[test]
+    fn client_list_response_accepts_upstream_array_and_batata_object() {
+        let upstream = r#"["conn-a","conn-b"]"#;
+        let decoded: ClientListResponse =
+            serde_json::from_str(upstream).expect("upstream client/list array must deserialize");
+        assert_eq!(decoded.count, 2);
+        assert_eq!(decoded.client_ids, vec!["conn-a", "conn-b"]);
+
+        let batata = r#"{"count":1,"clientIds":["conn-c"]}"#;
+        let decoded: ClientListResponse =
+            serde_json::from_str(batata).expect("batata client/list object must deserialize");
+        assert_eq!(decoded.count, 1);
+        assert_eq!(decoded.client_ids, vec!["conn-c"]);
     }
 }

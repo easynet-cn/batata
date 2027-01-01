@@ -25,10 +25,12 @@ use std::sync::Arc;
 use crate::ClientConfig;
 use crate::api::BatataApiClient;
 use crate::config::BatataConfigService;
+use crate::config::fuzzy_watch::ConfigFuzzyWatchService;
 use crate::grpc::GrpcClient;
 use crate::http::BatataHttpClient;
 use crate::local_config::{LocalConfigInfoProcessor, SnapshotSwitch};
 use crate::naming::BatataNamingService;
+use crate::naming::fuzzy_watch::NamingFuzzyWatchService;
 use crate::server_list::ServerListManager;
 
 /// Unified Batata SDK client.
@@ -40,6 +42,8 @@ pub struct BatataClient {
     server_list: Arc<ServerListManager>,
     grpc_config: Option<Arc<GrpcClient>>,
     grpc_naming: Option<Arc<GrpcClient>>,
+    config_fuzzy: Option<Arc<ConfigFuzzyWatchService>>,
+    naming_fuzzy: Option<Arc<NamingFuzzyWatchService>>,
     http: Option<Arc<BatataHttpClient>>,
 }
 
@@ -66,12 +70,13 @@ impl BatataClient {
             server_list,
             grpc_config: None,
             grpc_naming: None,
+            config_fuzzy: None,
+            naming_fuzzy: None,
             http: None,
         })
     }
 
-    /// Get (or create) the Config gRPC service.
-    pub async fn config_service(&mut self) -> anyhow::Result<BatataConfigService> {
+    async fn ensure_grpc_config(&mut self) -> anyhow::Result<Arc<GrpcClient>> {
         if self.grpc_config.is_none() {
             let mut cfg = self.config.clone();
             cfg.module = "config".to_string();
@@ -79,12 +84,31 @@ impl BatataClient {
             grpc.connect().await?;
             self.grpc_config = Some(grpc);
         }
-        // Safe: we just ensured grpc_config is Some above
-        let grpc = Arc::clone(
+        Ok(Arc::clone(
             self.grpc_config
                 .as_ref()
                 .expect("grpc_config just initialized"),
-        );
+        ))
+    }
+
+    async fn ensure_grpc_naming(&mut self) -> anyhow::Result<Arc<GrpcClient>> {
+        if self.grpc_naming.is_none() {
+            let mut cfg = self.config.clone();
+            cfg.module = "naming".to_string();
+            let grpc = Arc::new(GrpcClient::from_config(&cfg)?);
+            grpc.connect().await?;
+            self.grpc_naming = Some(grpc);
+        }
+        Ok(Arc::clone(
+            self.grpc_naming
+                .as_ref()
+                .expect("grpc_naming just initialized"),
+        ))
+    }
+
+    /// Get (or create) the Config gRPC service.
+    pub async fn config_service(&mut self) -> anyhow::Result<BatataConfigService> {
+        let grpc = self.ensure_grpc_config().await?;
 
         // GA `SnapShotSwitch` is resolved once from `configSnapshotEnabled`
         // and gates every snapshot read/write. The unified client passes its
@@ -119,24 +143,52 @@ impl BatataClient {
 
     /// Get (or create) the Naming gRPC service.
     pub async fn naming_service(&mut self) -> anyhow::Result<BatataNamingService> {
-        if self.grpc_naming.is_none() {
-            let mut cfg = self.config.clone();
-            cfg.module = "naming".to_string();
-            let grpc = Arc::new(GrpcClient::from_config(&cfg)?);
-            grpc.connect().await?;
-            self.grpc_naming = Some(grpc);
-        }
-        // Safe: we just ensured grpc_naming is Some above
-        let grpc = Arc::clone(
-            self.grpc_naming
-                .as_ref()
-                .expect("grpc_naming just initialized"),
-        );
+        let grpc = self.ensure_grpc_naming().await?;
         if self.config.naming_push_empty_protection {
             Ok(BatataNamingService::with_empty_protection(grpc, true))
         } else {
             Ok(BatataNamingService::new(grpc))
         }
+    }
+
+    /// Get (or create) the Config fuzzy watch service.
+    ///
+    /// Reuses the shared config gRPC connection and registers the fuzzy watch
+    /// push handlers once so server change notifications are delivered.
+    pub async fn config_fuzzy_watch_service(
+        &mut self,
+    ) -> anyhow::Result<Arc<ConfigFuzzyWatchService>> {
+        if self.config_fuzzy.is_none() {
+            let grpc = self.ensure_grpc_config().await?;
+            let service = Arc::new(ConfigFuzzyWatchService::new(grpc));
+            service.register_push_handlers();
+            self.config_fuzzy = Some(service);
+        }
+        Ok(Arc::clone(
+            self.config_fuzzy
+                .as_ref()
+                .expect("config_fuzzy just initialized"),
+        ))
+    }
+
+    /// Get (or create) the Naming fuzzy watch service.
+    ///
+    /// Reuses the shared naming gRPC connection and registers the fuzzy watch
+    /// push handlers once so server change notifications are delivered.
+    pub async fn naming_fuzzy_watch_service(
+        &mut self,
+    ) -> anyhow::Result<Arc<NamingFuzzyWatchService>> {
+        if self.naming_fuzzy.is_none() {
+            let grpc = self.ensure_grpc_naming().await?;
+            let service = Arc::new(NamingFuzzyWatchService::new(grpc));
+            service.register_push_handlers();
+            self.naming_fuzzy = Some(service);
+        }
+        Ok(Arc::clone(
+            self.naming_fuzzy
+                .as_ref()
+                .expect("naming_fuzzy just initialized"),
+        ))
     }
 
     /// Create a new HTTP API client for admin/maintainer operations.
@@ -166,6 +218,8 @@ impl BatataClient {
     pub fn shutdown(&mut self) {
         self.grpc_config = None;
         self.grpc_naming = None;
+        self.config_fuzzy = None;
+        self.naming_fuzzy = None;
         self.http = None;
     }
 }

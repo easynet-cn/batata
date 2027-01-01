@@ -836,6 +836,19 @@ pub struct PromptBizTagsForm {
     pub biz_tags: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+/// Request body for updating the prompt visibility scope.
+pub struct PromptScopeForm {
+    /// Namespace identifier.
+    #[serde(default)]
+    pub namespace_id: String,
+    /// Prompt key (identifier).
+    pub prompt_key: String,
+    /// New visibility scope (`PUBLIC` / `PRIVATE`).
+    pub scope: String,
+}
+
 // ============================================================================
 // Lifecycle handlers
 // ============================================================================
@@ -1245,6 +1258,36 @@ async fn update_biz_tags(
     }
 }
 
+/// PUT /v3/admin/ai/prompt/scope — Update visibility scope
+#[put("scope")]
+async fn update_scope(
+    req: HttpRequest,
+    data: web::Data<AppState>,
+    prompt_service: web::Data<Arc<PromptOperationService>>,
+    body: web::Form<PromptScopeForm>,
+) -> impl Responder {
+    secured!(
+        Secured::builder(&req, &data, "")
+            .action(ActionTypes::Write)
+            .sign_type(SignType::Ai)
+            .api_type(ApiType::AdminApi)
+            .build()
+    );
+
+    let form = body.into_inner();
+    let ns = normalize_namespace(&form.namespace_id);
+    match prompt_service
+        .update_scope(ns, &form.prompt_key, &form.scope)
+        .await
+    {
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
+        Err(e) => Result::<()>::http_bad_request(
+            &batata_common::error::PARAMETER_VALIDATE_ERROR,
+            e.to_string(),
+        ),
+    }
+}
+
 /// Configure admin prompt routes at `/v3/admin/ai/prompt`
 pub fn admin_routes() -> actix_web::Scope {
     web::scope("/prompt")
@@ -1272,6 +1315,7 @@ pub fn admin_routes() -> actix_web::Scope {
         .service(update_labels)
         .service(update_description)
         .service(update_biz_tags)
+        .service(update_scope)
 }
 
 /// Configure client prompt routes at `/v3/client/ai/prompt`
@@ -1279,4 +1323,28 @@ pub fn client_routes() -> actix_web::Scope {
     web::scope("/prompt")
         .service(client_query_prompt)
         .service(client_search_prompts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PromptScopeForm;
+
+    #[test]
+    fn prompt_scope_form_accepts_upstream_camel_case() {
+        let form: PromptScopeForm =
+            serde_urlencoded::from_str("namespaceId=ns-1&promptKey=hello&scope=PRIVATE").unwrap();
+        assert_eq!(form.namespace_id, "ns-1");
+        assert_eq!(form.prompt_key, "hello");
+        assert_eq!(form.scope, "PRIVATE");
+    }
+
+    #[test]
+    fn prompt_scope_route_is_mounted_on_admin_routes() {
+        // Upstream `PromptMaintainerService#updateScope` hits
+        // `PUT /v3/admin/ai/prompt/scope`; both the handler and registration
+        // must be present or the endpoint silently 404s.
+        const SRC: &str = include_str!("prompt.rs");
+        assert!(SRC.contains("#[put(\"scope\")]"));
+        assert!(SRC.contains(".service(update_scope)"));
+    }
 }

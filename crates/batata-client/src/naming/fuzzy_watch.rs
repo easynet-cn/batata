@@ -113,6 +113,19 @@ impl NamingFuzzyWatchService {
         }
     }
 
+    /// Register server push handlers on the gRPC client.
+    /// Must be called after wrapping in `Arc`.
+    pub fn register_push_handlers(self: &Arc<Self>) {
+        self.grpc_client.register_push_handler(
+            "NamingFuzzyWatchChangeNotifyRequest",
+            NamingFuzzyWatchChangeNotifyHandler::new(self.clone()),
+        );
+        self.grpc_client.register_push_handler(
+            "NamingFuzzyWatchSyncRequest",
+            NamingFuzzyWatchSyncHandler::new(self.clone()),
+        );
+    }
+
     /// Start watching services matching the given patterns
     pub async fn watch(
         &self,

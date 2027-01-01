@@ -4815,3 +4815,30 @@ async fn test_agents_update_agent_http_error_is_err() {
     };
     assert!(client.agents_update_agent(&form).await.is_err());
 }
+
+/// Upstream `PromptMaintainerService#updateScope` binds query params while
+/// batata's `/v3/admin/ai/prompt/scope` binds a form body; both must be sent.
+#[tokio::test]
+async fn test_prompt_update_scope_sends_query_and_form() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path("/v3/admin/ai/prompt/scope"))
+        .and(query_param("namespaceId", "ns-1"))
+        .and(query_param("promptKey", "hello"))
+        .and(query_param("scope", "PRIVATE"))
+        .and(body_string_contains("namespaceId=ns-1"))
+        .and(body_string_contains("promptKey=hello"))
+        .and(body_string_contains("scope=PRIVATE"))
+        .respond_with(api_ok(&"ok"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = make_client(&server).await;
+    assert!(
+        client
+            .prompt_update_scope("ns-1", "hello", "PRIVATE")
+            .await
+            .unwrap()
+    );
+}
