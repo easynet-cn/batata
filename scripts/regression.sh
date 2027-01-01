@@ -590,6 +590,21 @@ stage_check() {
         record_failure check "apollo upstream DDL drifted from pin"
         guard_rc=1
     fi
+    # Takeover preflight for adopting an upstream Nacos database (D2/D6 fixes).
+    if ! python3 "${SCRIPT_DIR}/nacos_takeover_check.py" --self-test \
+        >> "$LOG_DIR/check-live-db.log" 2>&1; then
+        record_failure check "nacos_takeover_check self-test failed"
+        guard_rc=1
+    fi
+    # Provenance pin for upstream built-in AI seed archives (not git-tracked
+    # upstream, not vendored by Batata; on-demand extraction only).
+    if ! { python3 "${SCRIPT_DIR}/nacos_seed_extract.py" --self-test \
+        >> "$LOG_DIR/check-live-db.log" 2>&1 \
+        && python3 "${SCRIPT_DIR}/nacos_seed_extract.py" --check-pin \
+        >> "$LOG_DIR/check-live-db.log" 2>&1; }; then
+        record_failure check "nacos seed provenance pin failed"
+        guard_rc=1
+    fi
     python3 "${SCRIPT_DIR}/live_schema_diff.py" --advisory \
         >> "$LOG_DIR/check-live-db.log" 2>&1 || true
     guard_sim_wiring || guard_rc=1
@@ -616,6 +631,9 @@ stage_check() {
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-live-db.log" 2>/dev/null \
         || ! grep -q 'apollo schema checks passed' "$LOG_DIR/check-live-db.log" 2>/dev/null \
         || ! grep -q 'APOLLO DDL PIN OK' "$LOG_DIR/check-live-db.log" 2>/dev/null \
+        || ! grep -q 'SELF-TEST PASS: nacos takeover preflight' "$LOG_DIR/check-live-db.log" 2>/dev/null \
+        || ! grep -q 'SELF-TEST PASS: nacos seed provenance' "$LOG_DIR/check-live-db.log" 2>/dev/null \
+        || ! grep -q 'SEED PIN OK' "$LOG_DIR/check-live-db.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-sim-wiring.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-server-teardown.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-crate-coverage.log" 2>/dev/null \

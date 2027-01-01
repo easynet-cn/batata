@@ -1,0 +1,41 @@
+# Upstream Nacos 3.3.2 built-in AI seed archive provenance
+#
+# Verified against the pinned upstream source commit in ../conf/UPSTREAM_PIN.txt.
+# Upstream alibaba/nacos git does NOT track these archives: `git ls-tree -r <commit>`
+# contains no .zip file at all, and ai/src/test/java/.../SkillZipParserSeedArchiveTest.java
+# explicitly tolerates "bootstrap/skills-data.zip is not bundled in this test runtime".
+# The AI-related files tracked in alibaba/nacos git are `skills/` (1 file:
+# skills/nacos-skill-registry/SKILL.md) and `specs/{en,zh-cn}/ai/` (45 design docs),
+# neither of which is a seed archive. The archives are instead fetched as prebuilt
+# static artifacts by nacos-group/nacos-docker build/Dockerfile (ARG NACOS_VERSION=3.3.2):
+#   ARG SKILLS_DATA_URL="https://download.nacos.io/nacos-server-data/skills-data.zip"
+#   ARG AGENTSPEC_DATA_URL="https://download.nacos.io/nacos-server-data/agentspec-data.zip"
+# into /home/nacos/data-seed/ (Dockerfile.Lite does not include them). Their entries
+# are snapshots of third-party GitHub repositories: skills-data.zip has 979 entries
+# across 11 repos (only 1 entry, github.com/alibaba/nacos/nacos-skill-registry/SKILL.md,
+# corresponds to an alibaba/nacos git path, and its content differs from the pinned
+# commit's version); agentspec-data.zip has 1302 entries all from
+# github.com/jnMetaCode/agency-agents-zh. No public nacos-server-data git repo exists.
+# At container start, /home/nacos/bin/docker-startup.sh copies them to
+# /home/nacos/data/ before SkillDataBootstrapInitializer /
+# AgentSpecDataBootstrapInitializer import them on ApplicationReadyEvent.
+#
+# Batata does NOT vendor these binaries and does NOT import them by default:
+# they are optional built-in AI example assets, not a protocol contract. Use
+# `python3 scripts/nacos_seed_extract.py --out <dir>` for on-demand A/B
+# reproduction from a locally available image; it fails closed on SHA mismatch.
+
+upstream_commit=0663cd1ea4a89409c8facfc2f28f4b9cbedcb00f
+image_ref=docker.io/nacos/nacos-server:v3.3.2
+image_digest=sha256:9e9c1460b7fcd2fefe88f70ed0284faf4ed5c37f2bcb82bbfede06399dc1fff6
+image_path=/home/nacos/data-seed
+startup_script=/home/nacos/bin/docker-startup.sh
+runtime_path=/home/nacos/data
+
+archive=skills-data.zip
+sha256=e47974082851b233ba5048696d62725fc9bb27a83c88b36a0a6db151ab4b2582
+entries=979
+
+archive=agentspec-data.zip
+sha256=a06c1f381c9f2e5c4a1b2af300c1b9f4ca32ae441baa61497b9e0523a42d4d0d
+entries=1302

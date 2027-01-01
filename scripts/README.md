@@ -130,6 +130,8 @@ scripts/
 ├── nacos_conf_drift.py             # Pinned Nacos reference config drift guard (check stage)
 ├── nacos_schema_diff.py            # Per-dialect Nacos schema baseline + ledger (check stage)
 ├── live_schema_diff.py             # Deployed-DB table/structure/seed advisory (check stage)
+├── nacos_takeover_check.py         # Read-only upstream DB takeover preflight (D2/D6)
+├── nacos_seed_extract.py           # On-demand extraction of pinned upstream AI seed archives
 ├── regression.sh                   # Unified regression gate (see "Regression Gate")
 ├── sim_suites.txt                  # Canonical sim suites read by regression.sh stage_sim
 ├── regression_whitelist.txt        # Known-failure baseline for the gate
@@ -606,11 +608,12 @@ result lands in `logs/perf-<case>-raft-health.log` and in the report's advisory
 section. It is **diagnostic, not a gate**: the driver SIGTERMs all three nodes
 between rounds, and a peer disappearing during shutdown can emit a
 `steady_state_election` WARN just before the shutdown marker. The matrix stage
-remains the authoritative Raft health gate. The `check` stage runs eight script
+remains the authoritative Raft health gate. The `check` stage runs twelve script
 self-tests (`sdk_port_guard.sh`, `raft_health_check.py`,
 `perf_observability.py`, `perf_dispersion.py`, `perf_leader.py`,
 `perf_paths.py`, `nacos_conf_drift.py`, `nacos_schema_diff.py`,
-`apollo_schema_diff.py`, `live_schema_diff.py`) plus four
+`apollo_schema_diff.py`, `live_schema_diff.py`,
+`nacos_takeover_check.py`, `nacos_seed_extract.py`) plus four
 additional guards: the sim
 suite source-of-truth/wiring check (including `--features test-seams`), the
 shared `stop_server` SIGTERM→poll→SIGKILL guard, the 24-crate workspace
@@ -669,6 +672,34 @@ timestamp→datetime, bit→bool, additive audit columns, prefix-index equivalen
 plus exact enumerated additive Batata extensions; every other difference is
 reported as `UNLEDGERED_ADVISORY`. See
 [`docs/compat/apollo/schema-baseline.md`](../docs/compat/apollo/schema-baseline.md).
+
+For **adopting an existing upstream Nacos database**, `live_schema_diff.py`
+adds `TAKEOVER_CHECK_REQUIRED` entries (D2 NULL tenant columns, D6 PG timestamp
+epoch columns). `scripts/nacos_takeover_check.py` expands those into a
+read-only preflight with exact NULL counts and proposed transaction-wrapped SQL:
+
+```bash
+python3 scripts/nacos_takeover_check.py --probe \
+    --dialect postgresql --container <c> --database nacos
+# or analyze a captured JSON: --check-snapshot <file> [--advisory]
+```
+
+It never modifies a database, and `--self-test` (22 hermetic cases + mutants)
+runs in `stage_check`.
+
+Upstream Nacos git does **not** track `skills-data.zip` / `agentspec-data.zip`;
+they are baked into the published image and imported on startup there. Batata
+does not vendor those binaries or import them by default — they are optional
+built-in AI example assets, not a protocol contract. Their provenance (image
+digest, per-zip SHA-256, entry counts) is pinned in
+[`docs/compat/nacos/seed/UPSTREAM_SEED_PIN.txt`](../docs/compat/nacos/seed/UPSTREAM_SEED_PIN.txt)
+and guarded by `nacos_seed_extract.py --self-test` + `--check-pin` in `stage_check`.
+For on-demand A/B reproduction from a locally available image:
+
+```bash
+python3 scripts/nacos_seed_extract.py --out /tmp/nacos-seed
+# fails closed on SHA-256 mismatch; never pulls an image, never writes into the repo
+```
 
 The comparison is strictly **advisory**: `--advisory` and `--compare` always
 exit 0, and `stage_check` runs the self-tests plus one advisory invocation

@@ -4573,3 +4573,43 @@ The AI seed skew reproduces the known upstream image bootstrap from
 `/home/nacos/data-seed/{skills-data.zip,agentspec-data.zip}`: ~2,271
 `config_info`, ~188 `his_config_info`, ~360 `ai_resource*` rows; Batata reports
 its real row counts (0 on a fresh DB) rather than fabricating upstream seed.
+
+### Nacos divergence disposition and takeover preflight (2027-01-01)
+
+Unlike Apollo, Nacos was **not** aligned table-for-table: upstream 3.3.2's own
+MySQL and PostgreSQL DDL disagree on index names, `config_info.group_id` width,
+`encrypted_data_key` type/default and `tenant_info.gmt_*` types, and Batata's 14
+SeaORM migrations are live (recorded in `__seaql_migrations`, so any change
+would require a new migration plus a matching ledger edit). The 52 accepted rows
+were therefore triaged instead of cleared: 11 unmatchable cross-dialect
+conflicts (D3/D4/D5), 27 intentional Batata supersets/beneficial corrections
+(D1/D7/D8/D9/D10), and 14 rows with real takeover impact (D2/D6).
+
+P0 landed as `scripts/nacos_takeover_check.py` (22 hermetic self-test cases +
+mutants; `--probe` read-only via `podman exec`, `--check-snapshot` for captured
+facts; never modifies a database). D2 reports exact NULL counts for all six
+`tenant_id`/`tenant_name` columns with transaction-wrapped `UPDATE ... = ''`
+SQL and a duplicate-key/ROLLBACK guard — Batata keeps `NOT NULL` because
+`uk_tenant_info_kptenantid (kp, tenant_id)` would lose uniqueness under `NULL`.
+D6 detects PostgreSQL `tenant_info` timestamp columns and emits the verified
+`extract(epoch ...) * 1000` cast rather than a plain rename. `live_schema_diff.py`
+now adds `TAKEOVER_CHECK_REQUIRED` rows and proposed SQL to Nacos reports; the
+final reports are `reports/compat/live-db/20270101-053252/report-nacos-mysql.md`
+and `report-nacos-postgresql.md` (alongside `report-apollo-mysql.md`), all with
+0 unledgered findings and 0 parser gaps.
+
+For the AI seed archives, upstream Nacos git at the pinned commit tracks **no**
+`.zip` files: `nacos-group/nacos-docker` `build/Dockerfile` downloads them as
+prebuilt artifacts from `https://download.nacos.io/nacos-server-data/` (not
+packaged from `alibaba/nacos` git directories — zip entries are snapshots of
+third-party GitHub repos; git only tracks `skills/nacos-skill-registry/SKILL.md`
+and AI spec docs under `specs/`), bakes them into `nacos/nacos-server:v3.3.2`
+under `/home/nacos/data-seed/`, and `docker-startup.sh` copies them to
+`/home/nacos/data/` before startup bootstrap. Batata does not vendor those
+binaries or import them
+by default (optional built-in example assets, not a protocol contract).
+Provenance is pinned in `docs/compat/nacos/seed/UPSTREAM_SEED_PIN.txt` (image
+digest + per-zip SHA-256 + entry counts) and guarded by
+`scripts/nacos_seed_extract.py --self-test` (18 cases) and `--check-pin`; on-demand
+`--out <dir>` extracts from a locally available image and fails closed on SHA
+mismatch. Both new self-tests are wired into `stage_check` with PASS markers.

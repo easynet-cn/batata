@@ -63,6 +63,11 @@ _asd_spec = importlib.util.spec_from_file_location(
 )
 asd = importlib.util.module_from_spec(_asd_spec)
 _asd_spec.loader.exec_module(asd)
+_ntc_spec = importlib.util.spec_from_file_location(
+    "nacos_takeover_check", ROOT / "scripts" / "nacos_takeover_check.py"
+)
+ntc = importlib.util.module_from_spec(_ntc_spec)
+_ntc_spec.loader.exec_module(ntc)
 
 PAIRS_FILE = ROOT / "data" / "live-db" / "pairs.txt"
 REPORT_ROOT = ROOT / "reports" / "compat" / "live-db"
@@ -509,6 +514,7 @@ def compare(domain: str, dialect: str, upstream: dict, batata: dict,
         "schema_findings": [],
         "accepted_findings": [],
         "seed_findings": [],
+        "takeover_findings": [],
         "parse_gaps": sorted(set(upstream.get("parse_gaps", [])) | set(batata.get("parse_gaps", []))),
         "consul_skipped": domain == "consul",
     }
@@ -537,6 +543,7 @@ def compare(domain: str, dialect: str, upstream: dict, batata: dict,
             else:
                 result["schema_findings"].append({**f, "classification": "UNLEDGERED_ADVISORY"})
         result["seed_findings"] = _compare_seed(dialect, upstream, batata)
+        result["takeover_findings"] = _takeover_findings(dialect, upstream)
     elif domain == "apollo":
         # Protocol compatibility preserves apollo_* names; map upstream
         # ConfigDB/PortalDB PascalCase names onto snake_case apollo_* and compare
@@ -562,6 +569,38 @@ def compare(domain: str, dialect: str, upstream: dict, batata: dict,
         )
         result["seed_findings"] = _compare_apollo_seed(dialect, upstream, batata)
     return result
+
+
+def _takeover_findings(dialect: str, upstream: dict) -> list[dict]:
+    """Flag accepted divergences that only bite when adopting an upstream DB.
+
+    Column types come from the upstream introspection snapshot (D6); D2's NULL
+    row counts require row-level probing via ``scripts/nacos_takeover_check.py
+    --probe`` and are reported as a standing checklist item.
+    """
+    ti = upstream.get("tables", {}).get("tenant_info", {}).get("cols", {})
+    epoch_types = {
+        f"tenant_info.{col}": ti[col].get("typ", "")
+        for col in ntc.EPOCH_COLUMNS if col in ti
+    }
+    findings = [{
+        "rule": "D2",
+        "subject": "tenant_id / tenant_name",
+        "detail": ("upstream allows NULL; Batata declares NOT NULL DEFAULT '' — "
+                   "probe NULL rows with `python3 scripts/nacos_takeover_check.py "
+                   "--probe` and normalize before takeover"),
+        "sql": "",
+        "classification": "TAKEOVER_CHECK_REQUIRED",
+    }]
+    for b in ntc.analyze(dialect, {}, epoch_types):
+        findings.append({
+            "rule": b["rule"],
+            "subject": b["subject"],
+            "detail": b["detail"],
+            "sql": b["sql"],
+            "classification": "TAKEOVER_CHECK_REQUIRED",
+        })
+    return findings
 
 
 def _compare_seed(dialect: str, upstream: dict, batata: dict) -> list[dict]:
@@ -703,6 +742,29 @@ def render_report(report: dict) -> str:
         lines.append(
             f"| `{f['kind']}` | `{f['subject']}` | {f['detail']} | `{f['classification']}` |"
         )
+    if report.get("takeover_findings"):
+        lines += [
+            "",
+            "## Takeover checklist (adopting an upstream database)",
+            "",
+            "| rule | subject | detail | classification |",
+            "|---|---|---|---|",
+        ]
+        for f in report["takeover_findings"]:
+            lines.append(
+                f"| `{f['rule']}` | `{f['subject']}` | {f['detail']} | "
+                f"`{f['classification']}` |"
+            )
+        lines.append("")
+        seen_sql: set[str] = set()
+        for f in report["takeover_findings"]:
+            if f.get("sql") and f["sql"] not in seen_sql:
+                seen_sql.add(f["sql"])
+                lines += [f"### `{f['rule']}` `{f['subject']}` proposed SQL", "",
+                          "```sql", f["sql"], "```", ""]
+        lines += ["Run `python3 scripts/nacos_takeover_check.py --probe "
+                  "--dialect <mysql|postgresql> --container <c> --database <db>` "
+                  "for a complete, read-only preflight report.", ""]
     lines += ["", "## Parser / introspection gaps", ""]
     for gap in report["parse_gaps"]:
         lines.append(f"- `{gap}`")
@@ -992,6 +1054,32 @@ def self_test() -> int:
     _record(results, "postgresql dialect uses pg ledger keys",
             any(f["key"] == pg_ledger_key for f in pg_rep["accepted_findings"])
             and not any(f["key"] == pg_ledger_key for f in pg_rep["schema_findings"]))
+    # Takeover checklist: D2 standing note + D6 type-based detection.
+    pg_epoch_up = {"tables": {"tenant_info": {"cols": {
+        "gmt_create": {"typ": "timestamp(6)"},
+        "gmt_modified": {"typ": "timestamp(6)"},
+    }, "idx": []}}}
+    pg_takeover = compare("nacos", "postgresql", pg_epoch_up, {"tables": {}})
+    _record(results, "PG upstream timestamp epoch columns flagged as takeover blockers",
+            sum(1 for f in pg_takeover["takeover_findings"]
+                if f["rule"] == "D6" and f["classification"] == "TAKEOVER_CHECK_REQUIRED") == 2
+            and "extract(epoch from" in render_report(pg_takeover))
+    mysql_epoch_up = {"tables": {"tenant_info": {"cols": {
+        "gmt_create": {"typ": "bigint"},
+        "gmt_modified": {"typ": "bigint"},
+    }, "idx": []}}}
+    mysql_takeover = compare("nacos", "mysql", mysql_epoch_up, {"tables": {}})
+    _record(results, "MySQL bigint epoch columns produce D2 note only",
+            len(mysql_takeover["takeover_findings"]) == 1
+            and mysql_takeover["takeover_findings"][0]["rule"] == "D2"
+            and "Takeover checklist" in render_report(mysql_takeover))
+    mutant_epoch_up = json.loads(json.dumps(pg_epoch_up))
+    mutant_epoch_up["tables"]["tenant_info"]["cols"]["gmt_create"]["typ"] = "bigint"
+    _record(results, "mutant: fixing one PG epoch column drops one D6 finding",
+            sum(1 for f in compare("nacos", "postgresql", mutant_epoch_up,
+                                   {"tables": {}})["takeover_findings"]
+                if f["rule"] == "D6") == 1)
+
     _record(results, "parse_pairs validates protocol scope",
             len(parse_pairs("# comment\nnacos:mysql:u:db:b:db2\n")) == 1)
     try:

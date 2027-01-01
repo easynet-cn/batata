@@ -316,7 +316,17 @@ before running Batata's migrations.
    Any future change to a recorded decision must land as a **new** migration
    (e.g. `m20260101_000015_*`), never as an edit to an existing `up()` — and must
    be paired with the matching ledger edit in the same commit.
-2. **D6 is a type change, not a rename.** Adopting Batata on a database created
+2. **D2 needs NULL-row normalization first.** Batata's `NOT NULL DEFAULT ''`
+   choice is deliberate: `tenant_info`'s unique key `(kp, tenant_id)` would lose
+   its uniqueness under `NULL` (both MySQL and PostgreSQL allow repeated `NULL`s
+   in a unique index), and Batata's persistence traits pass `tenant_id: &str`.
+   An upstream database may still contain `NULL` tenant columns, so run
+   `python3 scripts/nacos_takeover_check.py --probe --dialect <mysql|postgresql>
+   --container <c> --database <db>` (read-only) before adopting Batata. It
+   reports exact NULL counts and prints transaction-wrapped `UPDATE ... SET
+   col = '' WHERE col IS NULL` statements with a collision/ROLLBACK guard; apply
+   them manually after review.
+3. **D6 is a type change, not a rename.** Adopting Batata on a database created
    from upstream PostgreSQL DDL needs an explicit cast; a plain `ALTER COLUMN
    TYPE` from `timestamp` to `bigint` will not convert the wall-clock value:
 
@@ -329,7 +339,9 @@ before running Batata's migrations.
 
    Upstream PostgreSQL declares these as timestamps, so an upstream-created
    database may hold a wall-clock value. Verify before casting; the cast above is
-   the shape of the change, not a drop-in script.
+   the shape of the change, not a drop-in script. `nacos_takeover_check.py`
+   detects the `timestamp` column types from a live probe or snapshot and emits
+   the same guarded cast.
 
 D1/D3/D4/D5 need **no** takeover work: they are accepted as they stand, and none
 of them is `ALTER`-able into agreement with both upstream dialects at once
@@ -400,6 +412,31 @@ these are classified `EXPECTED_AI_SEED_SKEW` in the advisory. Non-AI key-set or
 row-count differences are classified `SEED_SKEW_NEEDS_REVIEW` for contract
 evaluation (e.g. upstream `ApolloPortalDB.Authorities` `ROLE_user` vs Batata's
 `ROLE_ADMIN`/`ROLE_SUPER_ADMIN`/`ROLE_USER`).
+
+**Seed archive provenance / why Batata does not vendor them.** Those two `.zip`
+archives are **not tracked in upstream Nacos git** (verified at the pinned commit
+`0663cd1ea`: zero `.zip` files in `git ls-tree -r`, and upstream's
+`SkillZipParserSeedArchiveTest` explicitly tolerates a missing `bootstrap/*.zip`).
+They are prebuilt static artifacts downloaded by `nacos-group/nacos-docker`
+`build/Dockerfile` from `https://download.nacos.io/nacos-server-data/` (not
+compiled from `alibaba/nacos` git source directories; `skills/` in git holds
+only `nacos-skill-registry/SKILL.md`, and zip entries are mostly snapshots of
+third-party GitHub repos), baked into `nacos/nacos-server:v3.3.2`, copied to
+`/home/nacos/data/` by `docker-startup.sh`, then imported at
+`ApplicationReadyEvent`. They are optional built-in AI example assets, not a
+protocol contract, so Batata neither commits the binaries nor imports them by
+default. Their provenance is pinned (image digest, per-zip SHA-256, entry counts)
+in [`seed/UPSTREAM_SEED_PIN.txt`](seed/UPSTREAM_SEED_PIN.txt); on-demand A/B
+reproduction uses `python3 scripts/nacos_seed_extract.py --out <dir>`, which
+extracts from a locally available pinned image and fails closed on SHA mismatch.
+
+**Takeover warnings.** On Nacos comparisons `live_schema_diff.py` also emits
+`TAKEOVER_CHECK_REQUIRED` rows (standing D2 item plus D6 when an upstream
+PostgreSQL snapshot has `timestamp` epoch columns), with proposed SQL; the full
+row-level NULL probe lives in `scripts/nacos_takeover_check.py`. Final evidence:
+`reports/compat/live-db/20270101-053252/report-nacos-mysql.md`,
+`report-nacos-postgresql.md` and `report-apollo-mysql.md` — all with
+`0 UNLEDGERED_ADVISORY` and `0` parser gaps.
 
 The advisory is **never a gate**: `stage_check` runs `--self-test` (mandatory
 marker guard) and `--advisory` (always exit 0; `SKIP` when no pairs are
