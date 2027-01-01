@@ -202,7 +202,7 @@ async fn delete_agentspec(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_internal_error(e),
     }
 }
@@ -263,7 +263,7 @@ async fn upload_agentspec(
     req: HttpRequest,
     data: web::Data<AppState>,
     agentspec_service: web::Data<Arc<dyn AgentSpecService>>,
-    body: web::Json<ConsoleAgentSpecUploadForm>,
+    body: super::form_body::ConsoleFormOrJson<ConsoleAgentSpecUploadForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/agentspecs")
@@ -394,7 +394,7 @@ async fn update_draft(
     req: HttpRequest,
     data: web::Data<AppState>,
     agentspec_service: web::Data<Arc<dyn AgentSpecService>>,
-    body: web::Json<AgentSpecUpdateForm>,
+    body: super::form_body::ConsoleFormOrJson<AgentSpecUpdateForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/agentspecs")
@@ -466,7 +466,7 @@ async fn update_draft(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -513,7 +513,7 @@ async fn delete_draft(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -527,7 +527,7 @@ async fn submit_agentspec(
     req: HttpRequest,
     data: web::Data<AppState>,
     agentspec_service: web::Data<Arc<dyn AgentSpecService>>,
-    body: web::Json<AgentSpecSubmitForm>,
+    body: super::form_body::ConsoleFormOrJson<AgentSpecSubmitForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/agentspecs")
@@ -571,7 +571,7 @@ async fn publish_agentspec(
     req: HttpRequest,
     data: web::Data<AppState>,
     agentspec_service: web::Data<Arc<dyn AgentSpecService>>,
-    body: web::Json<AgentSpecPublishForm>,
+    body: super::form_body::ConsoleFormOrJson<AgentSpecPublishForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/agentspecs")
@@ -601,7 +601,7 @@ async fn publish_agentspec(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -615,7 +615,7 @@ async fn force_publish_agentspec(
     req: HttpRequest,
     data: web::Data<AppState>,
     agentspec_service: web::Data<Arc<dyn AgentSpecService>>,
-    body: web::Json<AgentSpecPublishForm>,
+    body: super::form_body::ConsoleFormOrJson<AgentSpecPublishForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/agentspecs")
@@ -645,7 +645,7 @@ async fn force_publish_agentspec(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -659,7 +659,7 @@ async fn redraft_agentspec(
     req: HttpRequest,
     data: web::Data<AppState>,
     agentspec_service: web::Data<Arc<dyn AgentSpecService>>,
-    body: web::Json<AgentSpecPublishForm>,
+    body: super::form_body::ConsoleFormOrJson<AgentSpecPublishForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/agentspecs")
@@ -689,7 +689,7 @@ async fn redraft_agentspec(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -703,7 +703,7 @@ async fn update_labels(
     req: HttpRequest,
     data: web::Data<AppState>,
     agentspec_service: web::Data<Arc<dyn AgentSpecService>>,
-    body: web::Json<AgentSpecLabelsUpdateForm>,
+    body: super::form_body::ConsoleFormOrJson<AgentSpecLabelsUpdateForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/agentspecs")
@@ -744,7 +744,7 @@ async fn update_labels(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -758,7 +758,7 @@ async fn update_biz_tags(
     req: HttpRequest,
     data: web::Data<AppState>,
     agentspec_service: web::Data<Arc<dyn AgentSpecService>>,
-    body: web::Json<AgentSpecBizTagsUpdateForm>,
+    body: super::form_body::ConsoleFormOrJson<AgentSpecBizTagsUpdateForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/agentspecs")
@@ -788,7 +788,7 @@ async fn update_biz_tags(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -802,7 +802,7 @@ async fn online_agentspec(
     req: HttpRequest,
     data: web::Data<AppState>,
     agentspec_service: web::Data<Arc<dyn AgentSpecService>>,
-    body: web::Json<AgentSpecOnlineForm>,
+    body: super::form_body::ConsoleFormOrJson<AgentSpecOnlineForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/agentspecs")
@@ -834,7 +834,7 @@ async fn online_agentspec(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -848,7 +848,7 @@ async fn offline_agentspec(
     req: HttpRequest,
     data: web::Data<AppState>,
     agentspec_service: web::Data<Arc<dyn AgentSpecService>>,
-    body: web::Json<AgentSpecOnlineForm>,
+    body: super::form_body::ConsoleFormOrJson<AgentSpecOnlineForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/agentspecs")
@@ -880,7 +880,7 @@ async fn offline_agentspec(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -894,7 +894,7 @@ async fn update_scope(
     req: HttpRequest,
     data: web::Data<AppState>,
     agentspec_service: web::Data<Arc<dyn AgentSpecService>>,
-    body: web::Json<AgentSpecScopeForm>,
+    body: super::form_body::ConsoleFormOrJson<AgentSpecScopeForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/agentspecs")
@@ -924,7 +924,7 @@ async fn update_scope(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),

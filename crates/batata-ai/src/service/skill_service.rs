@@ -193,6 +193,85 @@ impl SkillOperationService {
             .unwrap_or_default()
     }
 
+    /// Upstream `SkillOperationServiceImpl` writes the created version into the
+    /// SKILL.md YAML front matter on draft creation.
+    fn inject_skill_md_version(md: &str, version: &str) -> String {
+        if !md.starts_with("---") {
+            return md.to_string();
+        }
+        let after = &md[3..];
+        let Some(close) = after.find("\n---") else {
+            return md.to_string();
+        };
+        let yaml = &after[..close];
+        if yaml.lines().any(|line| {
+            line.split_once(':')
+                .is_some_and(|(k, _)| k.trim() == "version")
+        }) {
+            return md.to_string();
+        }
+        format!("---\nversion: {version}{yaml}{}", &after[close..])
+    }
+
+    /// Extract `key: value` YAML front matter from the editing SKILL.md version,
+    /// mirroring upstream `SkillFrontMatterProjection` (including the 64-key cap).
+    async fn front_matter_of(
+        &self,
+        namespace_id: &str,
+        name: &str,
+        version: Option<&str>,
+    ) -> (Option<HashMap<String, String>>, Option<bool>) {
+        let Some(version) = version else {
+            return (None, None);
+        };
+        let Ok(Some(ver)) = self.find_version(namespace_id, name, version).await else {
+            return (None, None);
+        };
+        let Some(storage_json) = ver.storage.as_deref() else {
+            return (None, None);
+        };
+        let Ok(storage) = serde_json::from_str::<SkillStorage>(storage_json) else {
+            return (None, None);
+        };
+        let Some(md) = storage
+            .files
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case("SKILL.md"))
+            .and_then(|f| f.content.as_deref())
+        else {
+            return (None, None);
+        };
+        let body = md.strip_prefix("---").and_then(|rest| {
+            let rest = rest
+                .strip_prefix("\r\n")
+                .or_else(|| rest.strip_prefix('\n'))?;
+            rest.split_once("\n---")
+        });
+        let Some((yaml, _)) = body else {
+            return (None, None);
+        };
+        let mut front_matter = HashMap::new();
+        let mut truncated = false;
+        for line in yaml.lines() {
+            let Some((key, value)) = line.split_once(':') else {
+                continue;
+            };
+            if front_matter.len() >= 64 {
+                truncated = true;
+                break;
+            }
+            front_matter.insert(
+                key.trim().to_string(),
+                value
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .to_string(),
+            );
+        }
+        (Some(front_matter), Some(truncated))
+    }
+
     fn resource_to_summary(resource: &AiResourceInfo) -> SkillSummary {
         let vi = Self::parse_version_info(resource);
         SkillSummary {
@@ -209,6 +288,10 @@ impl SkillOperationService {
             reviewing_version: vi.reviewing_version,
             online_cnt: vi.online_cnt,
             download_count: resource.download_count,
+            owner: resource.owner.clone(),
+            front_matter: None,
+            front_matter_truncated: None,
+            writable: true,
         }
     }
 
@@ -217,7 +300,7 @@ impl SkillOperationService {
             version: v.version.clone(),
             status: v.status.clone(),
             author: v.author.clone(),
-            description: v.description.clone(),
+            commit_msg: v.description.clone(),
             create_time: datetime_str_to_millis(&v.gmt_create),
             update_time: datetime_str_to_millis(&v.gmt_modified),
             publish_pipeline_info: v.publish_pipeline_info.clone(),
@@ -305,6 +388,9 @@ impl SkillOperationService {
 
         let versions = self.list_versions_for_skill(namespace_id, name).await?;
         let vi = Self::parse_version_info(&resource);
+        let (front_matter, front_matter_truncated) = self
+            .front_matter_of(namespace_id, name, vi.editing_version.as_deref())
+            .await;
 
         Ok(Some(SkillMeta {
             namespace_id: resource.namespace_id.clone(),
@@ -320,6 +406,10 @@ impl SkillOperationService {
             reviewing_version: vi.reviewing_version,
             online_cnt: vi.online_cnt,
             download_count: resource.download_count,
+            owner: resource.owner.clone(),
+            front_matter,
+            front_matter_truncated,
+            writable: true,
             versions: versions.iter().map(Self::version_to_summary).collect(),
         }))
     }
@@ -367,10 +457,21 @@ impl SkillOperationService {
             }
         }
 
+        // Upstream `SkillOperationServiceImpl.getSkillVersion` derives the
+        // response description from the SKILL.md front matter, not the version
+        // row's `desc` (which holds `commitMsg`).
+        let (front_matter, _) = self
+            .front_matter_of(namespace_id, name, Some(version))
+            .await;
+        let description = front_matter
+            .as_ref()
+            .and_then(|fm| fm.get("description").cloned())
+            .or_else(|| ver.description.clone());
+
         Ok(Some(Skill {
             namespace_id: namespace_id.to_string(),
             name: name.to_string(),
-            description: ver.description.clone(),
+            description,
             skill_md,
             resource,
         }))
@@ -463,11 +564,20 @@ impl SkillOperationService {
             .ai_resource_list(namespace_id, SKILL_TYPE, &filter, page_no, page_size)
             .await?;
 
-        let items: Vec<SkillSummary> = page
-            .page_items
-            .iter()
-            .map(Self::resource_to_summary)
-            .collect();
+        let mut items: Vec<SkillSummary> = Vec::with_capacity(page.page_items.len());
+        for resource in &page.page_items {
+            let mut summary = Self::resource_to_summary(resource);
+            let vi = Self::parse_version_info(resource);
+            let front_version = vi
+                .editing_version
+                .or_else(|| vi.labels.get("latest").cloned());
+            let (front_matter, front_matter_truncated) = self
+                .front_matter_of(namespace_id, &summary.name, front_version.as_deref())
+                .await;
+            summary.front_matter = front_matter;
+            summary.front_matter_truncated = front_matter_truncated;
+            items.push(summary);
+        }
 
         Ok(Page::new(page.total_count, page_no, page_size, items))
     }
@@ -817,7 +927,14 @@ impl SkillOperationService {
                 .ok_or_else(|| anyhow::anyhow!("Base version '{}' not found", bv))?;
             base.storage.unwrap_or_default()
         } else if let Some(skill) = initial_content {
-            let storage = self.skill_to_storage(skill);
+            let mut storage = self.skill_to_storage(skill);
+            for file in &mut storage.files {
+                if file.name.eq_ignore_ascii_case("SKILL.md")
+                    && let Some(md) = file.content.as_mut()
+                {
+                    *md = Self::inject_skill_md_version(md, &version);
+                }
+            }
             serde_json::to_string(&storage)?
         } else {
             anyhow::bail!("Either basedOnVersion or skillCard is required");
@@ -866,16 +983,16 @@ impl SkillOperationService {
             self.persistence.ai_resource_insert(&info).await?;
         }
 
-        // Create draft version
+        // Upstream `SkillOperationServiceImpl.DEFAULT_AUTHOR` is "-" for a
+        // brand-new draft; the resource `owner` stays empty for an anonymous
+        // caller and the version `desc` mirrors `commitMsg` only.
+        let version_author = if author.is_empty() { "-" } else { author };
         let ver_info = AiResourceVersionInfo {
             id: 0,
             resource_type: SKILL_TYPE.to_string(),
-            author: Some(author.to_string()),
+            author: Some(version_author.to_string()),
             name: name.to_string(),
-            description: version_description(
-                commit_msg,
-                initial_content.and_then(|s| s.description.clone()),
-            ),
+            description: Some(commit_msg.unwrap_or_default().to_string()),
             status: VERSION_STATUS_DRAFT.to_string(),
             version: version.clone(),
             namespace_id: namespace_id.to_string(),

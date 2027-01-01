@@ -780,6 +780,14 @@ pub struct A2aAgentVersionDetail {
     pub latest: bool,
 }
 
+fn millis_to_rfc3339(millis: i64) -> String {
+    use time::format_description::well_known::Rfc3339;
+    time::OffsetDateTime::from_unix_timestamp(millis.div_euclid(1000))
+        .ok()
+        .and_then(|dt| dt.format(&Rfc3339).ok())
+        .unwrap_or_default()
+}
+
 impl A2aAgentVersionDetail {
     /// Project the paged ARD summaries onto the legacy GA array shape.
     ///
@@ -797,8 +805,8 @@ impl A2aAgentVersionDetail {
                 let is_latest = latest == Some(item.version.as_str());
                 Self {
                     version: item.version.clone(),
-                    created_at: item.create_time.map(|v| v.to_string()).unwrap_or_default(),
-                    updated_at: item.update_time.map(|v| v.to_string()).unwrap_or_default(),
+                    created_at: item.create_time.map(millis_to_rfc3339).unwrap_or_default(),
+                    updated_at: item.update_time.map(millis_to_rfc3339).unwrap_or_default(),
                     is_latest,
                     latest: is_latest,
                 }
@@ -810,8 +818,8 @@ impl A2aAgentVersionDetail {
     pub fn from_registered_agent(agent: &RegisteredAgent) -> Self {
         Self {
             version: agent.card.version.clone(),
-            created_at: agent.registered_at.to_string(),
-            updated_at: agent.updated_at.to_string(),
+            created_at: millis_to_rfc3339(agent.registered_at),
+            updated_at: millis_to_rfc3339(agent.updated_at),
             is_latest: false,
             latest: false,
         }
@@ -1117,6 +1125,53 @@ pub struct AgentCardVersionInfo {
 /// Mirrors Nacos 3.3.1 `com.alibaba.nacos.api.ai.model.a2a.AgentCardVersionInfo`
 /// (extends `AgentCardBasicInfo`): flat card fields plus `latestPublishedVersion`,
 /// `versionDetails` and `registrationType`. Distinct from the config-backed
+/// Upstream `io.a2a.spec.AgentCapabilities` console wire shape (all nullable).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleA2aCapabilities {
+    /// Extended agent card flag.
+    pub extended_agent_card: Option<serde_json::Value>,
+    /// Declared capability extensions.
+    pub extensions: Option<serde_json::Value>,
+    /// Push notification capability.
+    pub push_notifications: Option<serde_json::Value>,
+    /// State transition history capability.
+    pub state_transition_history: Option<serde_json::Value>,
+    /// Streaming capability.
+    pub streaming: Option<bool>,
+}
+
+/// Upstream GA `AgentVersionDetail` console wire shape.
+///
+/// Unlike `A2aAgentVersionDetail` (which carries the extra `isLatest` spelling
+/// consumed by the Rust maintainer client on admin endpoints), the console
+/// endpoint answers with `createdAt`, `updatedAt`, `latest`, and `version` only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleA2aAgentVersionDetail {
+    /// Version string.
+    pub version: String,
+    /// Creation timestamp in RFC3339 UTC.
+    #[serde(default)]
+    pub created_at: String,
+    /// Last update timestamp in RFC3339 UTC.
+    #[serde(default)]
+    pub updated_at: String,
+    /// Whether this is the latest online version.
+    pub latest: bool,
+}
+
+impl From<&A2aAgentVersionDetail> for ConsoleA2aAgentVersionDetail {
+    fn from(value: &A2aAgentVersionDetail) -> Self {
+        Self {
+            version: value.version.clone(),
+            created_at: value.created_at.clone(),
+            updated_at: value.updated_at.clone(),
+            latest: value.latest,
+        }
+    }
+}
+
 /// `AgentCardVersionInfo` index above so the console wire shape stays exact.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1133,21 +1188,21 @@ pub struct ConsoleAgentCardVersionInfo {
     /// Current card version.
     #[serde(default)]
     pub version: String,
-    /// Optional icon URL.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub icon_url: Option<String>,
-    /// Declared A2A agent capabilities.
+    /// Optional icon URL (upstream Java DTO emits `null` when unset).
     #[serde(default)]
-    pub capabilities: AgentCapabilities,
+    pub icon_url: Option<String>,
+    /// Declared A2A agent capabilities (upstream console shape).
+    #[serde(default)]
+    pub capabilities: ConsoleA2aCapabilities,
     /// Declared agent skills.
     #[serde(default)]
     pub skills: Vec<AgentSkill>,
     /// Latest published A2A version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_published_version: Option<String>,
-    /// Online version rows with `latest` / `isLatest` flags.
+    /// Online version rows with upstream `createdAt` / `updatedAt` / `latest`.
     #[serde(default)]
-    pub version_details: Vec<A2aAgentVersionDetail>,
+    pub version_details: Vec<ConsoleA2aAgentVersionDetail>,
     /// Upstream `URL` or `SERVICE`.
     #[serde(default = "default_a2a_registration_type")]
     pub registration_type: String,
@@ -1179,7 +1234,10 @@ impl ConsoleAgentCardVersionInfo {
             1,
             online.len().max(1) as u64,
             online.to_vec(),
-        ));
+        ))
+        .iter()
+        .map(ConsoleA2aAgentVersionDetail::from)
+        .collect();
         Self {
             name: summary.agent_name.clone(),
             description: summary.description.clone().unwrap_or_default(),
@@ -1412,6 +1470,7 @@ mod a2a_version_detail_tests {
     use crate::model::Page;
     use crate::model::ai::AgentSummary;
     use crate::model::ai::HealthStatus;
+    use crate::model::ai::a2a::ConsoleA2aAgentVersionDetail;
 
     fn summary(version: &str, status: &str) -> AgentVersionSummary {
         AgentVersionSummary {
@@ -1457,8 +1516,8 @@ mod a2a_version_detail_tests {
         assert!(json.is_array(), "GA expects Result.data to be an array");
         let entry = &json[0];
         assert_eq!(entry["version"], "1.0.0");
-        assert_eq!(entry["createdAt"], "123");
-        assert_eq!(entry["updatedAt"], "456");
+        assert_eq!(entry["createdAt"], "1970-01-01T00:00:00Z");
+        assert_eq!(entry["updatedAt"], "1970-01-01T00:00:00Z");
         for key in ["createdAt", "updatedAt", "isLatest", "latest"] {
             assert!(entry.get(key).is_some(), "missing GA field {key}: {entry}");
         }
@@ -1506,8 +1565,8 @@ mod a2a_version_detail_tests {
         };
         let detail = A2aAgentVersionDetail::from_registered_agent(&agent);
         assert_eq!(detail.version, "3.2.0");
-        assert_eq!(detail.created_at, "100");
-        assert_eq!(detail.updated_at, "200");
+        assert_eq!(detail.created_at, "1970-01-01T00:00:00Z");
+        assert_eq!(detail.updated_at, "1970-01-01T00:00:00Z");
         assert!(!detail.is_latest && !detail.latest);
         let json = serde_json::to_value(&detail).unwrap();
         assert_eq!(json["version"], "3.2.0");
@@ -1523,9 +1582,8 @@ mod a2a_version_detail_tests {
             version: "1.0.0".to_string(),
             latest_published_version: Some("1.0.0".to_string()),
             registration_type: "URL".to_string(),
-            version_details: vec![A2aAgentVersionDetail {
+            version_details: vec![ConsoleA2aAgentVersionDetail {
                 version: "1.0.0".to_string(),
-                is_latest: true,
                 latest: true,
                 ..Default::default()
             }],

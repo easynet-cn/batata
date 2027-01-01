@@ -91,7 +91,14 @@ impl AgentSpecResource {
     }
 }
 
-/// AgentSpec metadata with governance info + version summaries (admin detail view)
+fn default_writable() -> bool {
+    true
+}
+
+/// AgentSpec metadata with governance info + version summaries (admin detail view).
+///
+/// Upstream Java DTOs (`AgentSpecMeta` / `AgentSpecSummary`) serialize every
+/// declared field, emitting `null` for unset optional values.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSpecMeta {
@@ -99,37 +106,35 @@ pub struct AgentSpecMeta {
     pub namespace_id: String,
     /// The `name` field.
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `description` field.
     pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `update_time` field.
     pub update_time: Option<i64>,
     #[serde(default)]
     /// The `enable` field.
     pub enable: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `biz_tags` field.
     pub biz_tags: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `from` field.
     pub from: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `scope` field.
     pub scope: Option<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     /// The `labels` field.
     pub labels: HashMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `editing_version` field.
     pub editing_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `reviewing_version` field.
     pub reviewing_version: Option<String>,
     /// The `online_cnt` field.
     pub online_cnt: i64,
     /// The `download_count` field.
     pub download_count: i64,
+    /// The `owner` field (upstream `AgentSpecSummary.owner`).
+    #[serde(default)]
+    pub owner: String,
+    /// The `writable` field derived from visibility.
+    #[serde(default = "default_writable")]
+    pub writable: bool,
     #[serde(default)]
     /// The `versions` field.
     pub versions: Vec<AgentSpecVersionSummary>,
@@ -143,37 +148,35 @@ pub struct AgentSpecSummary {
     pub namespace_id: String,
     /// The `name` field.
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `description` field.
     pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `update_time` field.
     pub update_time: Option<i64>,
     #[serde(default)]
     /// The `enable` field.
     pub enable: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `biz_tags` field.
     pub biz_tags: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `from` field.
     pub from: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `scope` field.
     pub scope: Option<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     /// The `labels` field.
     pub labels: HashMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `editing_version` field.
     pub editing_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `reviewing_version` field.
     pub reviewing_version: Option<String>,
     /// The `online_cnt` field.
     pub online_cnt: i64,
     /// The `download_count` field.
     pub download_count: i64,
+    /// The `owner` field.
+    #[serde(default)]
+    pub owner: String,
+    /// The `writable` field derived from visibility.
+    #[serde(default = "default_writable")]
+    pub writable: bool,
 }
 
 /// Version summary
@@ -184,19 +187,14 @@ pub struct AgentSpecVersionSummary {
     pub version: String,
     /// The `status` field.
     pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `author` field.
     pub author: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `description` field.
     pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `create_time` field.
     pub create_time: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `update_time` field.
     pub update_time: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `publish_pipeline_info` field.
     pub publish_pipeline_info: Option<String>,
     /// The `download_count` field.

@@ -441,7 +441,59 @@ async fn console_a2a_version_list_returns_a_ga_array() {
     let items = body["data"].as_array().expect("data is an array");
     assert!(!items.is_empty(), "the registered version must be listed");
     assert_eq!(items[0]["version"], "1.0.0");
-    assert!(items[0].get("isLatest").is_some());
+    // Upstream GA console emits `latest` / `createdAt` / `updatedAt`; the extra
+    // `isLatest` spelling is only for the Rust maintainer client on admin routes.
+    assert_eq!(items[0]["latest"], true);
+    assert!(items[0].get("createdAt").is_some());
+    assert!(items[0].get("updatedAt").is_some());
+    assert!(items[0].get("isLatest").is_none());
+
+    store.clean(NAME).await;
+}
+
+/// Upstream's `/v3/console/ai/a2a/list` projects `versionDetails` from the
+/// version rows, so each online version carries RFC3339 `createdAt` /
+/// `updatedAt` rather than the empty timestamps of the denormalised
+/// `version_info.online_versions` index.
+#[actix_web::test]
+async fn console_a2a_list_versions_carry_timestamps() {
+    let (store, svc) = setup().await;
+    store.clean(NAME).await;
+    register(&svc).await;
+    let app = build_app(store.store(), svc.clone()).await;
+
+    let req = test::TestRequest::get()
+        .uri(&format!(
+            "/v3/console/ai/a2a/list?namespaceId=public&agentName={NAME}&search=blur&pageNo=1&pageSize=10"
+        ))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["code"], 0, "unexpected envelope: {body}");
+    let items = body["data"]["pageItems"].as_array().expect("pageItems");
+    assert_eq!(items.len(), 1, "unexpected pageItems: {body}");
+    let details = items[0]["versionDetails"]
+        .as_array()
+        .expect("versionDetails");
+    assert_eq!(details.len(), 1, "unexpected versionDetails: {body}");
+    assert_eq!(details[0]["version"], "1.0.0");
+    assert_eq!(details[0]["latest"], true);
+    assert!(
+        !details[0]["createdAt"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "createdAt must come from the version row: {body}"
+    );
+    assert!(
+        !details[0]["updatedAt"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "updatedAt must come from the version row: {body}"
+    );
+    assert!(details[0].get("isLatest").is_none());
 
     store.clean(NAME).await;
 }

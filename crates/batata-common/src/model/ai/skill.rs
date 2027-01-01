@@ -75,7 +75,7 @@ pub struct Skill {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skill_md: Option<String>,
     /// Resources: key = "type::name" (resource identifier)
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default)]
     pub resource: HashMap<String, SkillResource>,
 }
 
@@ -103,7 +103,15 @@ impl SkillResource {
     }
 }
 
-/// Skill metadata with governance info + version summaries (admin detail view)
+fn default_writable() -> bool {
+    true
+}
+
+/// Skill metadata with governance info + version summaries (admin detail view).
+///
+/// Upstream Java DTOs (`SkillMeta` / `SkillSummary`) serialize every declared
+/// field, emitting `null` for unset optional values; omitting those keys would
+/// make wire-level A/B comparison report false DTO drift.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillMeta {
@@ -111,37 +119,39 @@ pub struct SkillMeta {
     pub namespace_id: String,
     /// The `name` field.
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `description` field.
     pub description: Option<String>,
     /// Epoch millis (aligned with Nacos Java Long type)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub update_time: Option<i64>,
     #[serde(default)]
     /// The `enable` field.
     pub enable: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `biz_tags` field.
     pub biz_tags: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `from` field.
     pub from: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `scope` field.
     pub scope: Option<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     /// The `labels` field.
     pub labels: HashMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `editing_version` field.
     pub editing_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `reviewing_version` field.
     pub reviewing_version: Option<String>,
     /// The `online_cnt` field.
     pub online_cnt: i64,
     /// The `download_count` field.
     pub download_count: i64,
+    /// The `owner` field (upstream `SkillSummary.owner`).
+    #[serde(default)]
+    pub owner: String,
+    /// The `front_matter` field extracted from SKILL.md.
+    pub front_matter: Option<HashMap<String, String>>,
+    /// The `front_matter_truncated` field.
+    pub front_matter_truncated: Option<bool>,
+    /// The `writable` field derived from visibility.
+    #[serde(default = "default_writable")]
+    pub writable: bool,
     #[serde(default)]
     /// The `versions` field.
     pub versions: Vec<SkillVersionSummary>,
@@ -155,37 +165,39 @@ pub struct SkillSummary {
     pub namespace_id: String,
     /// The `name` field.
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `description` field.
     pub description: Option<String>,
     /// Epoch millis (aligned with Nacos Java Long type)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub update_time: Option<i64>,
     #[serde(default)]
     /// The `enable` field.
     pub enable: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `biz_tags` field.
     pub biz_tags: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `from` field.
     pub from: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `scope` field.
     pub scope: Option<String>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     /// The `labels` field.
     pub labels: HashMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `editing_version` field.
     pub editing_version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `reviewing_version` field.
     pub reviewing_version: Option<String>,
     /// The `online_cnt` field.
     pub online_cnt: i64,
     /// The `download_count` field.
     pub download_count: i64,
+    /// The `owner` field.
+    #[serde(default)]
+    pub owner: String,
+    /// The `front_matter` field extracted from SKILL.md.
+    pub front_matter: Option<HashMap<String, String>>,
+    /// The `front_matter_truncated` field.
+    pub front_matter_truncated: Option<bool>,
+    /// The `writable` field derived from visibility.
+    #[serde(default = "default_writable")]
+    pub writable: bool,
 }
 
 /// Version summary (nested in SkillMeta)
@@ -196,19 +208,14 @@ pub struct SkillVersionSummary {
     pub version: String,
     /// The `status` field.
     pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `author` field.
     pub author: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    /// The `description` field.
-    pub description: Option<String>,
+    /// Upstream `SkillMeta.SkillVersionSummary.commitMsg` mirrors version `desc`.
+    pub commit_msg: Option<String>,
     /// Epoch millis (aligned with Nacos Java Long type)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub create_time: Option<i64>,
     /// Epoch millis (aligned with Nacos Java Long type)
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub update_time: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     /// The `publish_pipeline_info` field.
     pub publish_pipeline_info: Option<String>,
     /// The `download_count` field.
@@ -885,6 +892,7 @@ mod tests {
             reviewing_version: None,
             online_cnt: 0,
             download_count: 0,
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&summary).unwrap();
@@ -893,8 +901,8 @@ mod tests {
         assert!(json.contains("\"name\":\"test-skill\""));
         assert!(json.contains("\"enable\":true"));
         assert!(json.contains("\"editingVersion\":\"0.0.1\""));
-        // reviewingVersion should be omitted (skip_serializing_if = "Option::is_none")
-        assert!(!json.contains("reviewingVersion"));
+        // Upstream Java DTOs emit null for unset optional governance fields.
+        assert!(json.contains("\"reviewingVersion\":null"));
     }
 
     #[test]

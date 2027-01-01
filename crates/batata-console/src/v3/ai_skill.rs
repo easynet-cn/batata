@@ -214,7 +214,7 @@ async fn delete_skill(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_internal_error(e),
     }
 }
@@ -388,7 +388,7 @@ async fn create_draft(
     req: HttpRequest,
     data: web::Data<AppState>,
     skill_service: web::Data<Arc<dyn SkillService>>,
-    body: web::Json<SkillDraftCreateForm>,
+    body: super::form_body::ConsoleFormOrJson<SkillDraftCreateForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/skills")
@@ -456,7 +456,7 @@ async fn update_draft(
     req: HttpRequest,
     data: web::Data<AppState>,
     skill_service: web::Data<Arc<dyn SkillService>>,
-    body: web::Json<SkillUpdateForm>,
+    body: super::form_body::ConsoleFormOrJson<SkillUpdateForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/skills")
@@ -529,7 +529,7 @@ async fn update_draft(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -576,7 +576,7 @@ async fn delete_draft(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -590,7 +590,7 @@ async fn submit_skill(
     req: HttpRequest,
     data: web::Data<AppState>,
     skill_service: web::Data<Arc<dyn SkillService>>,
-    body: web::Json<SkillSubmitForm>,
+    body: super::form_body::ConsoleFormOrJson<SkillSubmitForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/skills")
@@ -634,7 +634,7 @@ async fn publish_skill(
     req: HttpRequest,
     data: web::Data<AppState>,
     skill_service: web::Data<Arc<dyn SkillService>>,
-    body: web::Json<SkillPublishForm>,
+    body: super::form_body::ConsoleFormOrJson<SkillPublishForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/skills")
@@ -664,7 +664,7 @@ async fn publish_skill(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -678,7 +678,7 @@ async fn force_publish_skill(
     req: HttpRequest,
     data: web::Data<AppState>,
     skill_service: web::Data<Arc<dyn SkillService>>,
-    body: web::Json<SkillPublishForm>,
+    body: super::form_body::ConsoleFormOrJson<SkillPublishForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/skills")
@@ -708,7 +708,7 @@ async fn force_publish_skill(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -722,7 +722,7 @@ async fn redraft_skill(
     req: HttpRequest,
     data: web::Data<AppState>,
     skill_service: web::Data<Arc<dyn SkillService>>,
-    body: web::Json<SkillPublishForm>,
+    body: super::form_body::ConsoleFormOrJson<SkillPublishForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/skills")
@@ -752,7 +752,7 @@ async fn redraft_skill(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -842,7 +842,7 @@ async fn update_labels(
     req: HttpRequest,
     data: web::Data<AppState>,
     skill_service: web::Data<Arc<dyn SkillService>>,
-    body: web::Json<SkillLabelsUpdateForm>,
+    body: super::form_body::ConsoleFormOrJson<SkillLabelsUpdateForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/skills")
@@ -883,7 +883,7 @@ async fn update_labels(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -897,7 +897,7 @@ async fn update_biz_tags(
     req: HttpRequest,
     data: web::Data<AppState>,
     skill_service: web::Data<Arc<dyn SkillService>>,
-    body: web::Json<SkillBizTagsUpdateForm>,
+    body: super::form_body::ConsoleFormOrJson<SkillBizTagsUpdateForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/skills")
@@ -927,7 +927,7 @@ async fn update_biz_tags(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -941,7 +941,7 @@ async fn online_skill(
     req: HttpRequest,
     data: web::Data<AppState>,
     skill_service: web::Data<Arc<dyn SkillService>>,
-    body: web::Json<SkillOnlineForm>,
+    body: super::form_body::ConsoleFormOrJson<SkillOnlineForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/skills")
@@ -973,7 +973,7 @@ async fn online_skill(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -987,7 +987,7 @@ async fn offline_skill(
     req: HttpRequest,
     data: web::Data<AppState>,
     skill_service: web::Data<Arc<dyn SkillService>>,
-    body: web::Json<SkillOnlineForm>,
+    body: super::form_body::ConsoleFormOrJson<SkillOnlineForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/skills")
@@ -1019,7 +1019,7 @@ async fn offline_skill(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -1033,7 +1033,7 @@ async fn update_scope(
     req: HttpRequest,
     data: web::Data<AppState>,
     skill_service: web::Data<Arc<dyn SkillService>>,
-    body: web::Json<SkillScopeForm>,
+    body: super::form_body::ConsoleFormOrJson<SkillScopeForm>,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "console/ai/skills")
@@ -1063,7 +1063,7 @@ async fn update_scope(
         ai_trace::outcome_of(&result),
     );
     match result {
-        Ok(()) => HttpResponse::Ok().json(common_response::Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(common_response::Result::success("ok")),
         Err(e) => common_response::Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),

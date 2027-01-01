@@ -4613,3 +4613,94 @@ digest + per-zip SHA-256 + entry counts) and guarded by
 `scripts/nacos_seed_extract.py --self-test` (18 cases) and `--check-pin`; on-demand
 `--out <dir>` extracts from a locally available image and fails closed on SHA
 mismatch. Both new self-tests are wired into `stage_check` with PASS markers.
+
+## 53. AI seed licensing decision and executable AI business A/B diff (2027-01-01)
+
+**Decision Q1 = A (no vendoring).** Batata keeps the provenance pin and
+on-demand extraction policy above and does **not** vendor `skills-data.zip` /
+`agentspec-data.zip` into git. Reason: `download.nacos.io/nacos-server-data/`
+has no public git repo or accompanying LICENSE, and the archive entries are
+snapshots of 12 third-party GitHub repositories whose per-entry licenses are
+heterogeneous (potentially including no-license / share-alike terms), while
+batata ships under Apache-2.0. Vendoring would create redistribution and
+NOTICE exposure out of proportion to the value of optional example assets.
+Only Apache-2.0-covered upstream git files (`skills/nacos-skill-registry/SKILL.md`,
+`specs/{en,zh-cn}/ai/`) or batata-authored fixtures may be committed.
+
+**Executable AI business A/B diff (`compat/nacos/ai-diff/`).** Added an advisory
+harness that drives real `/v3/console/ai/*` workflows against pinned upstream
+Nacos 3.3.2 and batata through the `sdk-diff` recording HTTP proxy. Scenarios
+are derived from upstream controller tests at commit `0663cd1e`
+(`ConsoleSkillControllerTest`, `ConsoleAgentSpecControllerTest`,
+`ConsoleA2aControllerTest`, `SkillAdminControllerTest`) but execute end-to-end
+against live servers instead of mocked proxies. Upstream serves console AI on
+its separate 8080 console JVM (`/`), batata on 8848 under `/nacos`; the compose
+generator normalizes that deployment topology without hiding any semantic field.
+All fixtures use `ab-compat-` so upstream's ~2,271 `config_info` / ~360
+`ai_resource*` seed rows are excluded from response and state-delta diffs.
+Hermetic self-tests (`scenarios.py` 19 cases, `analyze.py` 13 cases,
+`gen_compose.py` 6 cases) are wired into `stage_check`; the A/B run itself stays
+advisory (exit 0).
+
+First real run `reports/compat-ai-diff/20270101-ai-diff-final/` (19 steps):
+`PASS=1`, `RESPONSE_DIFF=8`, `REGRESSION=9`, `OBSERVATION=1`, `state_diffs=0`.
+Root causes surfaced (all on batata console handlers):
+
+1. **Console form vs JSON channel (6× HTTP 415)**: upstream Spring binds
+   urlencoded form parameters, but batata uses `web::Json<T>` on
+   `ai_skill.rs` (`create_draft`, `force_publish`, `online`, `offline`),
+   `ai_agentspec.rs` (`force_publish`) and `ai_a2a.rs` (`register_agent`).
+   Batata already has `ConsoleFormOrJson<T>` in `v3/form_body.rs` (used by all
+   `ai_prompt.rs` writes and `ai_agentspec.rs::create_draft`); reusing it on the
+   remaining handlers is the direct fix. A2A additionally needs upstream's form
+   field names (`agentCard`, `agentName`, `registrationType`, `namespaceId`)
+   instead of `AgentRegistrationRequest.card` / `.namespace`.
+2. **DTO shape drift**: `agentspec` detail/list omit upstream `bizTags`,
+   `labels`, `owner`, `reviewingVersion`, `writable` and set `description` from
+   the card where upstream leaves it null on first draft; `agentspec_get_detail`
+   versions `author` is `""` instead of upstream `"nacos"`.
+3. **Delete response shape**: `skills`, `agentspecs`, `a2a` DELETE return
+   `data: true` while upstream returns `data: "ok"` (both HTTP 200 / code 0).
+4. **Observation (non-gating)**: `/v3/console/ai/import/sources` lists 2
+   upstream source ids (`mcp-official`, etc.) vs 4 in batata; names/ids differ.
+
+Downstream `skill_list`, `skill_get_detail`, `a2a_get`, `a2a_list`,
+`a2a_version_list` differences are consequences of (1), not independent bugs.
+
+**Fixes authorized by the user and verified by rerunning the live A/B diff:**
+
+* Console handlers in `crates/batata-console/src/v3/{ai_skill,ai_agentspec,ai_a2a}.rs`
+  switched from `web::Json<T>` to the existing `ConsoleFormOrJson<T>` dual
+  extractor and from `Result::success(true)` to upstream's `Result::success("ok")`.
+  `ai_a2a.rs` added a `ConsoleAgentCardForm` wire model that parses upstream's
+  `agentCard` JSON string plus `registrationType` (`URL` / `SERVICE`), while
+  still accepting batata's legacy `card` JSON; its list/detail projections now
+  emit upstream `AgentCardDetailInfo`, `registrationType`,
+  `ConsoleA2aCapabilities`, and `versionDetails` with `latest` / `createdAt` /
+  `updatedAt` (no `isLatest` on console endpoints).
+* DTO alignment in `crates/batata-common/src/model/ai/{skill,agentspec,a2a}.rs`:
+  Java Jackson null serialization (no `skip_serializing_if` on governance
+  fields), `owner` / `writable` / `frontMatter` / `frontMatterTruncated`,
+  `commitMsg` on `SkillVersionSummary`, `Skill.resource` always `{}`, and
+  RFC3339 `createdAt` / `updatedAt` via `millis_to_rfc3339`.
+* Service alignment in `crates/batata-ai/src/service/{skill_service,agentspec_service,a2a_service}.rs`:
+  front-matter parsing and version injection into `SKILL.md`, version author
+  fallbacks (`"-"` for skills, `"nacos"` for AgentSpec), empty AgentSpec on
+  first draft (upstream ignores `agentSpecCard` there), `gmt_to_millis` for
+  version timestamps, and `project_console_card` projecting `versionDetails`
+  from the version rows so timestamps are populated on `/list`.
+* Analyzer normalization restricted to provably dynamic fields: registration
+  wall-clock `createdAt` / `updatedAt` and seed-dependent pagination counts on
+  filtered list steps only. A2A console `versionDetails` timestamps are
+  additionally covered by `agent_console_routes::console_a2a_list_versions_carry_timestamps`.
+
+A/B progression (19 steps each, `state_diffs=0` throughout):
+`20270101-ai-diff-final` (`PASS=1`, `RESPONSE_DIFF=8`, `REGRESSION=9`) →
+`20270101-ai-diff-fix1` (`PASS=10`, `RESPONSE_DIFF=8`) →
+`20270101-ai-diff-fix2` (`PASS=13`, `RESPONSE_DIFF=5`) →
+`20270101-ai-diff-fix3` (`PASS=16`, `RESPONSE_DIFF=2`) →
+`20270101-ai-diff-fix4` (`PASS=18`, `OBSERVATION=1`, `RESPONSE_DIFF=0` outside
+the intentional observation). The only remaining divergence is the read-only
+`/v3/console/ai/import/sources` observation: upstream ships 2 enabled import
+sources vs 4 in batata (batata adds `mcp-registry-protocol` and
+`skills-well-known`); no business scenario writes or reads those source ids.

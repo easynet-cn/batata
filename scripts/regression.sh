@@ -607,6 +607,20 @@ stage_check() {
     fi
     python3 "${SCRIPT_DIR}/live_schema_diff.py" --advisory \
         >> "$LOG_DIR/check-live-db.log" 2>&1 || true
+    # Hermetic self-tests of the AI HTTP A/B diff harness (scenarios derived
+    # from upstream Nacos 3.3.2 controller tests; the live A/B run itself is
+    # advisory and is triggered separately by compat/nacos/ai-diff/scripts/run_ab.sh).
+    if ! { python3 "${ROOT}/compat/nacos/ai-diff/scripts/scenarios.py" --self-test \
+        >> "$LOG_DIR/check-ai-diff.log" 2>&1 \
+        && python3 "${ROOT}/compat/nacos/ai-diff/scripts/analyze.py" --self-test \
+        >> "$LOG_DIR/check-ai-diff.log" 2>&1 \
+        && python3 "${ROOT}/compat/nacos/ai-diff/scripts/gen_compose.py" --self-test \
+        >> "$LOG_DIR/check-ai-diff.log" 2>&1; }; then
+        record_failure check "AI diff harness self-tests failed"
+        guard_rc=1
+    else
+        echo 'AI DIFF HARNESS SELF-TEST PASS' >> "$LOG_DIR/check-ai-diff.log"
+    fi
     guard_sim_wiring || guard_rc=1
     guard_server_teardown || guard_rc=1
 
@@ -634,6 +648,7 @@ stage_check() {
         || ! grep -q 'SELF-TEST PASS: nacos takeover preflight' "$LOG_DIR/check-live-db.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS: nacos seed provenance' "$LOG_DIR/check-live-db.log" 2>/dev/null \
         || ! grep -q 'SEED PIN OK' "$LOG_DIR/check-live-db.log" 2>/dev/null \
+        || ! grep -q 'AI DIFF HARNESS SELF-TEST PASS' "$LOG_DIR/check-ai-diff.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-sim-wiring.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-server-teardown.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-crate-coverage.log" 2>/dev/null \

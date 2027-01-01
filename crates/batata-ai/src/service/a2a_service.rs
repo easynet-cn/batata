@@ -27,6 +27,18 @@ use crate::service::version_lifecycle;
 /// Origin recorded for locally registered agents.
 const AGENT_DEFAULT_FROM: &str = "local";
 
+/// Parse persisted `gmt_create` / `gmt_modified` strings into epoch millis.
+fn gmt_to_millis(raw: &Option<String>) -> Option<i64> {
+    let value = raw.as_deref()?;
+    if let Ok(ndt) = batata_common::datetime::parse_naive_str(value) {
+        return Some(ndt.as_utc().timestamp_millis());
+    }
+    if let Ok(dt) = batata_common::datetime::parse_rfc3339(value) {
+        return Some(dt.timestamp_millis());
+    }
+    value.parse::<i64>().ok()
+}
+
 /// Extra fields kept on the `ai_resource` row that have no dedicated column.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct A2aResourceExt {
@@ -698,28 +710,33 @@ impl A2aServerOperationService {
         let Some(version) = card.latest_published_version.clone() else {
             return card;
         };
-        let Ok(detail) = self
-            .version_row(&summary.namespace_id, &summary.agent_name, &version)
-            .await
+        let Ok(ver) = version_lifecycle::find_version(
+            self.persistence.as_ref(),
+            &summary.namespace_id,
+            &summary.agent_name,
+            resource_type::AGENT,
+            &version,
+        )
+        .await
         else {
             return card;
         };
-        let a2a_interface = detail.call_interfaces.as_ref().and_then(|interfaces| {
-            interfaces
-                .iter()
-                .find(|ci| ci.protocol.eq_ignore_ascii_case("a2a"))
-        });
-        let parsed: AgentCardDetailInfo = a2a_interface
-            .and_then(|ci| ci.native_descriptor.as_ref())
-            .and_then(|v| serde_json::from_value::<AgentCardDetailInfo>(v.clone()).ok())
+        let parsed: AgentCardDetailInfo = ver
+            .storage
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
             .unwrap_or_default();
         let source_card = parsed.agent_card.as_ref();
         card.protocol_version = source_card
             .map(|c| c.protocol_version.clone())
             .unwrap_or_default();
-        card.capabilities = source_card
-            .map(|c| c.capabilities.clone())
-            .unwrap_or_else(|| parsed.capabilities.clone());
+        card.capabilities = batata_common::model::ai::a2a::ConsoleA2aCapabilities {
+            streaming: source_card
+                .map(|c| c.capabilities.streaming)
+                .unwrap_or(false)
+                .then_some(true),
+            ..Default::default()
+        };
         card.skills = source_card
             .map(|c| c.skills.clone())
             .unwrap_or_else(|| parsed.skills.clone());
@@ -729,18 +746,41 @@ impl A2aServerOperationService {
         if card.description.is_empty() {
             card.description = parsed.description.clone();
         }
-        card.registration_type = a2a_interface
-            .and_then(|ci| ci.endpoint_source_order.as_ref())
-            .and_then(|order| order.first())
-            .map(|src| {
-                if *src == EndpointSource::Runtime {
-                    "SERVICE"
-                } else {
-                    "URL"
-                }
-                .to_string()
+        let resource_registration = self
+            .persistence
+            .ai_resource_find(
+                &summary.namespace_id,
+                &summary.agent_name,
+                resource_type::AGENT,
+            )
+            .await
+            .ok()
+            .flatten()
+            .and_then(|resource| Self::parse_ext(&resource))
+            .map(|ext| ext.registration_type);
+        card.registration_type = resource_registration
+            .filter(|rt| matches!(rt.as_str(), "URL" | "SERVICE"))
+            .or_else(|| {
+                matches!(parsed.registration_type.as_str(), "URL" | "SERVICE")
+                    .then(|| parsed.registration_type.clone())
             })
             .unwrap_or_else(|| "URL".to_string());
+        // Upstream's console list projects `versionDetails` from the version
+        // rows (with RFC3339 `createdAt` / `updatedAt`). The denormalised
+        // `version_info.online_versions` index carries no timestamps.
+        if let Ok(page) = self
+            .list_versions(&summary.namespace_id, &summary.agent_name)
+            .await
+        {
+            let details: Vec<batata_common::model::ai::a2a::ConsoleA2aAgentVersionDetail> =
+                batata_common::model::ai::a2a::A2aAgentVersionDetail::from_page(&page)
+                    .iter()
+                    .map(batata_common::model::ai::a2a::ConsoleA2aAgentVersionDetail::from)
+                    .collect();
+            if !details.is_empty() {
+                card.version_details = details;
+            }
+        }
         card
     }
 
@@ -779,8 +819,8 @@ impl A2aServerOperationService {
                 author: row.author.clone(),
                 change_description: row.description.clone(),
                 content_digest: None,
-                create_time: None,
-                update_time: None,
+                create_time: gmt_to_millis(&row.gmt_create),
+                update_time: gmt_to_millis(&row.gmt_modified),
             })
             .collect();
         summaries.sort_by(|a, b| {

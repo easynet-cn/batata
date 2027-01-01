@@ -198,6 +198,8 @@ impl AgentSpecOperationService {
             reviewing_version: vi.reviewing_version,
             online_cnt: vi.online_cnt,
             download_count: resource.download_count,
+            owner: resource.owner.clone(),
+            writable: true,
         }
     }
 
@@ -299,6 +301,8 @@ impl AgentSpecOperationService {
             reviewing_version: vi.reviewing_version,
             online_cnt: vi.online_cnt,
             download_count: resource.download_count,
+            owner: resource.owner.clone(),
+            writable: true,
             versions: versions.iter().map(Self::version_to_summary).collect(),
         }))
     }
@@ -523,9 +527,13 @@ impl AgentSpecOperationService {
                 .await?;
         }
 
+        // Upstream `AgentSpecOperationServiceImpl` substitutes `DEFAULT_AUTHOR`
+        // ("nacos") for the version author while leaving resource `owner` empty
+        // for an anonymous caller.
+        let version_author = if author.is_empty() { "nacos" } else { author };
         let ver = AiResourceVersionInfo {
             resource_type: AGENTSPEC_TYPE.to_string(),
-            author: Some(author.to_string()),
+            author: Some(version_author.to_string()),
             name: name.to_string(),
             description: spec.description.clone(),
             status: VERSION_STATUS_DRAFT.to_string(),
@@ -582,7 +590,14 @@ impl AgentSpecOperationService {
             let storage = self.spec_to_storage(spec);
             serde_json::to_string(&storage)?
         } else {
-            anyhow::bail!("Either basedOnVersion or agentSpecCard is required");
+            // Upstream `createDraft` ignores `agentSpecCard` and creates an
+            // empty draft for a brand-new AgentSpec.
+            let empty = AgentSpec {
+                namespace_id: namespace_id.to_string(),
+                name: name.to_string(),
+                ..Default::default()
+            };
+            serde_json::to_string(&self.spec_to_storage(&empty))?
         };
 
         if let Some(res) = existing {
@@ -616,9 +631,13 @@ impl AgentSpecOperationService {
             self.persistence.ai_resource_insert(&resource).await?;
         }
 
+        // Upstream `AgentSpecOperationServiceImpl` substitutes `DEFAULT_AUTHOR`
+        // ("nacos") for the version author while leaving resource `owner` empty
+        // for an anonymous caller.
+        let version_author = if author.is_empty() { "nacos" } else { author };
         let ver = AiResourceVersionInfo {
             resource_type: AGENTSPEC_TYPE.to_string(),
-            author: Some(author.to_string()),
+            author: Some(version_author.to_string()),
             name: name.to_string(),
             description: initial_content.and_then(|s| s.description.clone()),
             status: VERSION_STATUS_DRAFT.to_string(),

@@ -701,6 +701,15 @@ python3 scripts/nacos_seed_extract.py --out /tmp/nacos-seed
 # fails closed on SHA-256 mismatch; never pulls an image, never writes into the repo
 ```
 
+For live AI business-behaviour A/B evidence without vendoring those seed
+archives, `compat/nacos/ai-diff/scripts/run_ab.sh` drives deterministic
+`/v3/console/ai/*` workflows (derived from upstream Nacos 3.3.2 controller
+tests at `0663cd1e`) against upstream and batata through the recording proxy,
+comparing behaviour, normalized responses and `ab-compat-`-filtered state
+deltas. Its hermetic self-tests (`scenarios.py --self-test`,
+`analyze.py --self-test`) run in `stage_check`; the A/B run is advisory. See
+[`compat/nacos/ai-diff/README.md`](../compat/nacos/ai-diff/README.md).
+
 The comparison is strictly **advisory**: `--advisory` and `--compare` always
 exit 0, and `stage_check` runs the self-tests plus one advisory invocation
 without ever failing the gate on a divergence or a missing DB pair. Configure
