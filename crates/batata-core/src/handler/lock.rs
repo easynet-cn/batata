@@ -380,6 +380,8 @@ mod tests {
             lock_type: "mutex".to_string(),
             params: HashMap::new(),
             owner: owner.map(|o| o.to_string()),
+            wait_time: 0,
+            waiter_retry: false,
         }
     }
 
