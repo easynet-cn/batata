@@ -23,6 +23,7 @@ impl MigrationTrait for Migration {
                     .col(string_len_default(ApolloCluster::Name, 32, ""))
                     .col(string_len_default(ApolloCluster::AppId, 64, ""))
                     .col(unsigned_int(ApolloCluster::ParentClusterId, backend).default(0))
+                    .col(string_len_null(ApolloCluster::Comment, 64))
                     .col(bit(ApolloCluster::IsDeleted, None))
                     .col(unsigned_big_int(ApolloCluster::DeletedAt, backend).default(0))
                     .col(string_len_default(
@@ -31,7 +32,7 @@ impl MigrationTrait for Migration {
                         "default",
                     ))
                     .col(date_time(ApolloCluster::DataChangeCreatedTime))
-                    .col(string_len_null(ApolloCluster::DataChangeLastModifiedBy, 64))
+                    .col(string_len_null(ApolloCluster::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloCluster::DataChangeLastTime))
                     .to_owned(),
             )
@@ -90,6 +91,7 @@ enum ApolloCluster {
     Name,
     AppId,
     ParentClusterId,
+    Comment,
     IsDeleted,
     DeletedAt,
     DataChangeCreatedBy,

@@ -9,7 +9,6 @@ pub struct Migration;
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let backend = manager.get_database_backend();
-
         manager
             .create_table(
                 Table::create()
@@ -20,40 +19,35 @@ impl MigrationTrait for Migration {
                             .auto_increment()
                             .primary_key(),
                     )
-                    .col(unsigned_int(ApolloInstanceConfig::InstanceId, backend))
+                    .col(unsigned_int_null(ApolloInstanceConfig::InstanceId, backend))
                     .col(string_len_default(
                         ApolloInstanceConfig::ConfigAppId,
-                        128,
-                        "",
-                    ))
-                    .col(string_len_default(
-                        ApolloInstanceConfig::NamespaceName,
-                        128,
+                        64,
                         "default",
                     ))
                     .col(string_len_default(
-                        ApolloInstanceConfig::ClusterName,
+                        ApolloInstanceConfig::ConfigClusterName,
+                        32,
+                        "default",
+                    ))
+                    .col(string_len_default(
+                        ApolloInstanceConfig::ConfigNamespaceName,
                         32,
                         "default",
                     ))
                     .col(string_len_default(ApolloInstanceConfig::ReleaseKey, 64, ""))
-                    .col(long_text_null(
-                        ApolloInstanceConfig::Configurations,
-                        backend,
-                    ))
+                    .col(datetime_null(ApolloInstanceConfig::ReleaseDeliveryTime))
                     .col(string_len_default(
                         ApolloInstanceConfig::DataChangeCreatedBy,
                         64,
                         "default",
                     ))
                     .col(date_time(ApolloInstanceConfig::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloInstanceConfig::DataChangeLastModifiedBy,
-                        64,
-                    ))
-                    .col(date_time_on_update(
-                        ApolloInstanceConfig::DataChangeLastTime,
-                    ))
+                    .col(
+                        string_len_null(ApolloInstanceConfig::DataChangeLastModifiedBy, 64)
+                            .default(""),
+                    )
+                    .col(date_time(ApolloInstanceConfig::DataChangeLastTime))
                     .to_owned(),
             )
             .await?;
@@ -61,12 +55,11 @@ impl MigrationTrait for Migration {
         manager
             .create_index(
                 Index::create()
-                    .name("uk_apollo_instance_config_unique_key")
+                    .name("uk_apollo_instance_config_instanceid_configappid_config_1dcdbacf")
                     .table(ApolloInstanceConfig::Table)
                     .col(ApolloInstanceConfig::InstanceId)
                     .col(ApolloInstanceConfig::ConfigAppId)
-                    .col(ApolloInstanceConfig::NamespaceName)
-                    .col(ApolloInstanceConfig::ClusterName)
+                    .col(ApolloInstanceConfig::ConfigNamespaceName)
                     .unique()
                     .if_not_exists()
                     .to_owned(),
@@ -87,8 +80,22 @@ impl MigrationTrait for Migration {
         manager
             .create_index(
                 Index::create()
-                    .name("idx_apollo_instance_config_datachange_lasttime")
+                    .name("idx_apollo_instance_config_datachangelasttime")
                     .table(ApolloInstanceConfig::Table)
+                    .col(ApolloInstanceConfig::DataChangeLastTime)
+                    .if_not_exists()
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_index(
+                Index::create()
+                    .name("idx_apollo_instance_config_configappid_configclusternam_f078b9da")
+                    .table(ApolloInstanceConfig::Table)
+                    .col(ApolloInstanceConfig::ConfigAppId)
+                    .col(ApolloInstanceConfig::ConfigClusterName)
+                    .col(ApolloInstanceConfig::ConfigNamespaceName)
                     .col(ApolloInstanceConfig::DataChangeLastTime)
                     .if_not_exists()
                     .to_owned(),
@@ -111,10 +118,10 @@ enum ApolloInstanceConfig {
     Id,
     InstanceId,
     ConfigAppId,
-    NamespaceName,
-    ClusterName,
+    ConfigClusterName,
+    ConfigNamespaceName,
     ReleaseKey,
-    Configurations,
+    ReleaseDeliveryTime,
     DataChangeCreatedBy,
     DataChangeCreatedTime,
     DataChangeLastModifiedBy,

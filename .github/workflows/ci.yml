@@ -43,6 +43,16 @@ jobs:
   quality:
     name: fmt, clippy and workspace tests (ubuntu-x64)
     runs-on: ubuntu-24.04
+    # GitHub-hosted ubuntu runners guarantee only ~14 GB of SSD, and this
+    # workspace (~140 members) with `incremental = true` +
+    # `split-debuginfo = "unpacked"` + full debuginfo overflows it on
+    # `clippy --all-targets` + `cargo test --workspace` (run 53034766381:
+    # "No space left on device"). Both knobs below are CI-only and shrink
+    # target/ without touching local dev builds: incremental caches are
+    # never reused on a fresh runner, and tests don't need full debuginfo.
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
     steps:
       - name: Checkout
         uses: actions/checkout@v5

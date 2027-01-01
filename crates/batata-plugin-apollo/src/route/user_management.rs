@@ -77,7 +77,7 @@ pub async fn is_rbac_super_admin(
         return Ok(true);
     }
     Ok(
-        ServerConfigPersistence::get_server_config(&**persistence, "superAdmin")
+        ServerConfigPersistence::get_server_config(&**persistence, "superAdmin", "default")
             .await?
             .is_some_and(|config| config.value == username),
     )
@@ -213,21 +213,16 @@ pub async fn init_role_permissions(
     let existing = PermissionPersistence::list_permission_by_target(&**persistence, target_id)
         .await?
         .into_iter()
-        .filter_map(|row| {
-            crate::auth::permission::permission_type_name(row.permission_type)
-                .map(|name| (name.to_string(), row.id))
-        })
+        .map(|row| (row.permission_type.clone(), row.id))
         .collect::<std::collections::HashMap<_, _>>();
     let attached = RolePersistence::list_role_permissions(&**persistence, role_id).await?;
     for permission in permissions {
         let permission_id = match existing.get(*permission) {
             Some(id) => *id,
             None => {
-                let type_id = crate::auth::permission::permission_type_id(permission)
-                    .ok_or_else(|| anyhow::anyhow!("unknown permission type: {}", permission))?;
                 PermissionPersistence::create_permission(
                     &**persistence,
-                    type_id,
+                    permission,
                     target_id,
                     operator,
                 )
@@ -285,7 +280,7 @@ pub async fn user_view(
         "name": user.username,
         "email": user.email,
         "realName": user.username,
-        "enabled": user.enabled,
+        "enabled": user.enabled.unwrap_or(true),
         "roles": authorities,
     })))
 }

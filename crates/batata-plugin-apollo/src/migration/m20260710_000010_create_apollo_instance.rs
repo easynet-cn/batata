@@ -33,7 +33,7 @@ impl MigrationTrait for Migration {
                     ))
                     .col(string_len_default(ApolloInstance::Ip, 32, ""))
                     .col(date_time(ApolloInstance::DataChangeCreatedTime))
-                    .col(date_time_on_update(ApolloInstance::DataChangeLastTime))
+                    .col(date_time(ApolloInstance::DataChangeLastTime))
                     .to_owned(),
             )
             .await?;

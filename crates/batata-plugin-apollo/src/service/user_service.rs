@@ -124,7 +124,9 @@ impl UserService {
             let _ = Sha256::digest(password.as_bytes());
             return Ok(None);
         };
-        if !model.enabled || !Self::verify_password_async(&model.password, password).await {
+        if !model.enabled.unwrap_or(true)
+            || !Self::verify_password_async(&model.password, password).await
+        {
             return Ok(None);
         }
         Ok(Some(Self::model_to_dto(&model)))
@@ -165,7 +167,7 @@ impl UserService {
             username: model.username.clone(),
             password: String::new(),
             email: Some(model.email.clone()),
-            enabled: model.enabled,
+            enabled: model.enabled.unwrap_or(true),
             data_change_created_by: Some(model.data_change_created_by.clone()),
             data_change_created_time: Some(
                 model

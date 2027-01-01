@@ -174,6 +174,20 @@ pub fn bit<T: IntoIden>(col: T, _length: Option<u32>) -> ColumnDef {
     def.take()
 }
 
+/// Nullable boolean flag with an explicit `DEFAULT b'0'` / `false`, matching
+/// upstream tables that declare `bit(1) DEFAULT b'0'` without `NOT NULL`.
+pub fn bit_null<T: IntoIden>(col: T, _length: Option<u32>) -> ColumnDef {
+    let mut def = ColumnDef::new(col);
+    def.boolean().null().default(false);
+    def.take()
+}
+
+/// Nullable MySQL `TEXT` (PostgreSQL `TEXT`), matching upstream `text` columns
+/// that are stored as `TEXT` rather than `LONGTEXT`.
+pub fn text_null<T: IntoIden>(col: T) -> ColumnDef {
+    ColumnDef::new(col).text().null().take()
+}
+
 /// Performs the `string_len` operation.
 pub fn string_len<T: IntoIden>(col: T, len: u32) -> ColumnDef {
     let mut def = ColumnDef::new(col);

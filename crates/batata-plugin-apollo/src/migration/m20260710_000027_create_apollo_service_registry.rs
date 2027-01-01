@@ -29,9 +29,7 @@ impl MigrationTrait for Migration {
                         "{}",
                     ))
                     .col(date_time(ApolloServiceRegistry::DataChangeCreatedTime))
-                    .col(date_time_on_update(
-                        ApolloServiceRegistry::DataChangeLastTime,
-                    ))
+                    .col(date_time(ApolloServiceRegistry::DataChangeLastTime))
                     .to_owned(),
             )
             .await?;

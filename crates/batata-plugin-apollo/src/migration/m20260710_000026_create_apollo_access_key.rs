@@ -32,12 +32,8 @@ impl MigrationTrait for Migration {
                         "default",
                     ))
                     .col(date_time(ApolloAccessKey::DataChangeCreatedTime))
-                    .col(string_len_default(
-                        ApolloAccessKey::DataChangeLastModifiedBy,
-                        64,
-                        "",
-                    ))
-                    .col(date_time_on_update(ApolloAccessKey::DataChangeLastTime))
+                    .col(string_len_null(ApolloAccessKey::DataChangeLastModifiedBy, 64).default(""))
+                    .col(date_time(ApolloAccessKey::DataChangeLastTime))
                     .to_owned(),
             )
             .await?;

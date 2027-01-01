@@ -310,7 +310,7 @@ pub trait PermissionPersistence {
     /// Creates a new resource.
     async fn create_permission(
         &self,
-        permission_type: i32,
+        permission_type: &str,
         target_id: &str,
         created_by: &str,
     ) -> anyhow::Result<apollo_permission::Model>;
@@ -321,7 +321,7 @@ pub trait PermissionPersistence {
     /// failing on the unique index.
     async fn ensure_permission(
         &self,
-        permission_type: i32,
+        permission_type: &str,
         target_id: &str,
         created_by: &str,
     ) -> anyhow::Result<apollo_permission::Model> {
@@ -344,7 +344,7 @@ pub trait PermissionPersistence {
     /// Returns the requested value.
     async fn list_permission_by_type(
         &self,
-        permission_type: i32,
+        permission_type: &str,
     ) -> anyhow::Result<Vec<apollo_permission::Model>>;
     /// Looks up a single permission by its primary key.
     async fn get_permission_by_id(
@@ -480,6 +480,7 @@ pub trait ServerConfigPersistence {
     async fn get_server_config(
         &self,
         key: &str,
+        cluster: &str,
     ) -> anyhow::Result<Option<apollo_server_config::Model>>;
     /// Returns the requested value.
     async fn list_server_config(&self) -> anyhow::Result<Vec<apollo_server_config::Model>>;
@@ -492,6 +493,7 @@ pub trait ServerConfigPersistence {
     async fn update_server_config(
         &self,
         key: &str,
+        cluster: &str,
         value: &str,
         operator: &str,
     ) -> anyhow::Result<()>;
@@ -501,7 +503,12 @@ pub trait ServerConfigPersistence {
         dto: ServerConfigDTO,
     ) -> anyhow::Result<apollo_server_config::Model>;
     /// Deletes the specified resource.
-    async fn delete_server_config(&self, key: &str, operator: &str) -> anyhow::Result<()>;
+    async fn delete_server_config(
+        &self,
+        key: &str,
+        cluster: &str,
+        operator: &str,
+    ) -> anyhow::Result<()>;
 }
 
 #[async_trait]
@@ -757,7 +764,7 @@ impl<T: ApolloPersistenceService + ?Sized> ConsumerRolePersistence for Arc<T> {
 impl<T: ApolloPersistenceService + ?Sized> PermissionPersistence for Arc<T> {
     async fn create_permission(
         &self,
-        permission_type: i32,
+        permission_type: &str,
         target_id: &str,
         created_by: &str,
     ) -> anyhow::Result<apollo_permission::Model> {
@@ -766,7 +773,7 @@ impl<T: ApolloPersistenceService + ?Sized> PermissionPersistence for Arc<T> {
     }
     async fn ensure_permission(
         &self,
-        permission_type: i32,
+        permission_type: &str,
         target_id: &str,
         created_by: &str,
     ) -> anyhow::Result<apollo_permission::Model> {
@@ -781,7 +788,7 @@ impl<T: ApolloPersistenceService + ?Sized> PermissionPersistence for Arc<T> {
     }
     async fn list_permission_by_type(
         &self,
-        permission_type: i32,
+        permission_type: &str,
     ) -> anyhow::Result<Vec<apollo_permission::Model>> {
         PermissionPersistence::list_permission_by_type(&**self, permission_type).await
     }
@@ -895,8 +902,9 @@ impl<T: ApolloPersistenceService + ?Sized> ServerConfigPersistence for Arc<T> {
     async fn get_server_config(
         &self,
         key: &str,
+        cluster: &str,
     ) -> anyhow::Result<Option<apollo_server_config::Model>> {
-        ServerConfigPersistence::get_server_config(&**self, key).await
+        ServerConfigPersistence::get_server_config(&**self, key, cluster).await
     }
     async fn list_server_config(&self) -> anyhow::Result<Vec<apollo_server_config::Model>> {
         ServerConfigPersistence::list_server_config(&**self).await
@@ -910,10 +918,11 @@ impl<T: ApolloPersistenceService + ?Sized> ServerConfigPersistence for Arc<T> {
     async fn update_server_config(
         &self,
         key: &str,
+        cluster: &str,
         value: &str,
         operator: &str,
     ) -> anyhow::Result<()> {
-        ServerConfigPersistence::update_server_config(&**self, key, value, operator).await
+        ServerConfigPersistence::update_server_config(&**self, key, cluster, value, operator).await
     }
     async fn create_or_update_server_config(
         &self,
@@ -921,8 +930,13 @@ impl<T: ApolloPersistenceService + ?Sized> ServerConfigPersistence for Arc<T> {
     ) -> anyhow::Result<apollo_server_config::Model> {
         ServerConfigPersistence::create_or_update_server_config(&**self, dto).await
     }
-    async fn delete_server_config(&self, key: &str, operator: &str) -> anyhow::Result<()> {
-        ServerConfigPersistence::delete_server_config(&**self, key, operator).await
+    async fn delete_server_config(
+        &self,
+        key: &str,
+        cluster: &str,
+        operator: &str,
+    ) -> anyhow::Result<()> {
+        ServerConfigPersistence::delete_server_config(&**self, key, cluster, operator).await
     }
 }
 

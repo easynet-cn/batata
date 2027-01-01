@@ -22,16 +22,18 @@ impl MigrationTrait for Migration {
                     )
                     .col(unsigned_int_null(ApolloConsumerRole::ConsumerId, backend))
                     .col(unsigned_int_null(ApolloConsumerRole::RoleId, backend))
+                    .col(bit(ApolloConsumerRole::IsDeleted, None))
+                    .col(unsigned_big_int(ApolloConsumerRole::DeletedAt, backend).default(0))
                     .col(string_len_default(
                         ApolloConsumerRole::DataChangeCreatedBy,
                         64,
                         "default",
                     ))
                     .col(date_time(ApolloConsumerRole::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloConsumerRole::DataChangeLastModifiedBy,
-                        64,
-                    ))
+                    .col(
+                        string_len_null(ApolloConsumerRole::DataChangeLastModifiedBy, 64)
+                            .default(""),
+                    )
                     .col(date_time_on_update(ApolloConsumerRole::DataChangeLastTime))
                     .to_owned(),
             )
@@ -45,6 +47,7 @@ impl MigrationTrait for Migration {
                     .col(ApolloConsumerRole::ConsumerId)
                     .col(ApolloConsumerRole::RoleId)
                     .unique()
+                    .col(ApolloConsumerRole::DeletedAt)
                     .if_not_exists()
                     .to_owned(),
             )
@@ -86,6 +89,8 @@ impl MigrationTrait for Migration {
 enum ApolloConsumerRole {
     Table,
     Id,
+    IsDeleted,
+    DeletedAt,
     ConsumerId,
     RoleId,
     DataChangeCreatedBy,

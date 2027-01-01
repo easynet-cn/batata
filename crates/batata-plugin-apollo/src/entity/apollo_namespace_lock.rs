@@ -8,17 +8,15 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = true)]
     /// The `id` field.
     pub id: i64,
-    /// The `app_id` field.
-    pub app_id: String,
-    /// The `cluster_name` field.
-    pub cluster_name: String,
-    /// The `namespace_name` field.
-    pub namespace_name: String,
-    /// The `locked_by` field.
-    pub locked_by: String,
-    /// The `locked_at` field.
-    #[serde(with = "batata_common::datetime::naive_serde")]
-    pub locked_at: TimeDateTime,
+    /// The `namespace_id` field.
+    #[serde(default)]
+    pub namespace_id: i64,
+    /// The `is_deleted` field.
+    #[serde(default)]
+    pub is_deleted: bool,
+    /// The `deleted_at` field.
+    #[serde(default)]
+    pub deleted_at: i64,
     /// The `data_change_created_by` field.
     pub data_change_created_by: String,
     /// The `data_change_created_time` field.

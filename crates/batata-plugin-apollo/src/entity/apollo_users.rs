@@ -15,7 +15,11 @@ pub struct Model {
     /// The `email` field.
     pub email: String,
     /// The `enabled` field.
-    pub enabled: bool,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// The `user_display_name` field.
+    #[serde(default)]
+    pub user_display_name: String,
     /// The `data_change_created_by` field.
     pub data_change_created_by: String,
     /// The `data_change_created_time` field.

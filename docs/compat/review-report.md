@@ -4506,9 +4506,9 @@ MySQL DDL (commit `a8eeeb61`, 19 ConfigDB + 20 PortalDB tables, 34 mapped tables
 including 2 expected upstream-only Spring Session tables) is pinned by commit and
 SHA-256 in `docs/compat/apollo/conf/UPSTREAM_PIN.txt`. PascalCase table/column
 and `IX_*`/`UK_*` index names are mapped to Batata's snake_case `apollo_*` schema;
-10 documented equivalence rules accept systematic differences (id widening,
-timestamp→datetime, bit→bool, portal soft-delete simplification, etc.) while
-every other structural divergence is surfaced as `UNLEDGERED_ADVISORY`.
+9 narrow documented equivalence rules accept representation equivalences and
+explicitly enumerated additive Batata extensions while every other structural
+divergence is surfaced as `UNLEDGERED_ADVISORY`.
 
 Added `compat/nacos/yudao/scripts/gen_baseline_db_compose.py` to generate a
 lightweight upstream Nacos 3.3.2 + MySQL 8.4 / PostgreSQL 18 stack seeded from
@@ -4541,6 +4541,33 @@ End-to-end evidence (reports under `reports/compat/live-db/`):
   prefixes instead of upstream's full 32-char columns, and structural redesigns
   of `apollo_audit`, `apollo_consumer_audit`, `apollo_instance_config` and
   `apollo_namespace_lock`.
+- Alignment-first remediation (in-place Apollo migrations, no new migrations;
+  entity/DTO/service/route/SQL/RocksDB synced in parallel) re-ran the live
+  comparison as `20270101-053252`: **0 `UNLEDGERED_ADVISORY`**, 194 accepted
+  divergences across the 9 narrow rules, 3 expected prefix-index introspection
+  gaps, 1 `EXPECTED_BATATA_RBAC_SEED_EXTENSION`. All 81 previously reported
+  divergences were resolved by aligning columns/indexes/types/defaults to
+  upstream (including `apollo_instance_config`, `apollo_namespace_lock`,
+  `apollo_audit`, `apollo_consumer_audit`, `apollo_users`,
+  `apollo_consumer_token`, `apollo_favorite`, `apollo_permission`,
+  `apollo_server_config`, `apollo_release_message`) or ledgered as exact
+  zero-wire-impact additive Batata extensions (audit enrichment, namespace
+  metadata, role scoping, release id cache, authorities username index, admin
+  RBAC authority seed). Revoked rules: `name_widening`,
+  `empty_string_default`, `soft_delete_simplification`.
+
+RocksDB / Raft state compatibility was preserved throughout: no `Stored*`
+shared struct layout changed (`StoredNamespaceLock` kept its original
+postcard/bincode field order), `apollo_permission.permission_type` accepts legacy
+numeric ids, `apollo_audit.entity_id` accepts legacy string ids,
+`apollo_instance_config` accepts legacy `cluster_name`/`namespace_name`/
+nullable `data_change_last_time` rows, `apollo_namespace_lock` defaults
+`namespace_id`, and embedded `apollo_server_config` uses cluster-aware keys
+with a `"default"` fallback for legacy rows. SQL writes into upstream `NOT NULL`
+`data_change_last_time` columns (`AccessKey`, `Instance`) fall back to the
+creation timestamp, and PostgreSQL bootstrap `ON CONFLICT` columns match the
+aligned unique indexes (`(key, cluster, deleted_at)`,
+`(target_id, permission_type, deleted_at)`, etc.).
 
 The AI seed skew reproduces the known upstream image bootstrap from
 `/home/nacos/data-seed/{skills-data.zip,agentspec-data.zip}`: ~2,271

@@ -36,11 +36,7 @@ impl MigrationTrait for Migration {
                     .col(unsigned_big_int(ApolloAuditLog::DeletedAt, backend).default(0))
                     .col(string_len_null(ApolloAuditLog::DataChangeCreatedBy, 64))
                     .col(date_time(ApolloAuditLog::DataChangeCreatedTime))
-                    .col(string_len_default(
-                        ApolloAuditLog::DataChangeLastModifiedBy,
-                        64,
-                        "",
-                    ))
+                    .col(string_len_null(ApolloAuditLog::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloAuditLog::DataChangeLastTime))
                     .to_owned(),
             )

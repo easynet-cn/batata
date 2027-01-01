@@ -20,7 +20,9 @@ impl MigrationTrait for Migration {
                             .auto_increment()
                             .primary_key(),
                     )
-                    .col(unsigned_int(ApolloConsumerAudit::ConsumerId, backend))
+                    .col(unsigned_int_null(ApolloConsumerAudit::ConsumerId, backend))
+                    .col(string_len_default(ApolloConsumerAudit::Method, 16, ""))
+                    .col(string_len_default(ApolloConsumerAudit::Uri, 1024, ""))
                     .col(string_len_default(
                         ApolloConsumerAudit::OpName,
                         50,
@@ -34,10 +36,10 @@ impl MigrationTrait for Migration {
                         "default",
                     ))
                     .col(date_time(ApolloConsumerAudit::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloConsumerAudit::DataChangeLastModifiedBy,
-                        64,
-                    ))
+                    .col(
+                        string_len_null(ApolloConsumerAudit::DataChangeLastModifiedBy, 64)
+                            .default(""),
+                    )
                     .col(date_time_on_update(ApolloConsumerAudit::DataChangeLastTime))
                     .to_owned(),
             )
@@ -80,6 +82,8 @@ enum ApolloConsumerAudit {
     Table,
     Id,
     ConsumerId,
+    Method,
+    Uri,
     OpName,
     OpTime,
     OpBy,

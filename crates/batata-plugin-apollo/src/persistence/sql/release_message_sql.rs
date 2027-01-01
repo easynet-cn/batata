@@ -28,7 +28,7 @@ impl From<StoredReleaseMessage> for apollo_release_message::ActiveModel {
                 sea_orm::Set(message.id)
             },
             message: Set(message.message),
-            data_change_created_time: Set(batata_common::datetime::from_millis(
+            data_change_last_time: Set(batata_common::datetime::from_millis(
                 message.data_change_created_time,
             )
             .unwrap_or_else(batata_common::datetime::default_utc)
@@ -42,7 +42,7 @@ impl From<apollo_release_message::Model> for StoredReleaseMessage {
         Self {
             id: model.id,
             message: model.message,
-            data_change_created_time: model.data_change_created_time.and_utc().timestamp_millis(),
+            data_change_created_time: model.data_change_last_time.and_utc().timestamp_millis(),
         }
     }
 }

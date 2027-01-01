@@ -22,19 +22,22 @@ impl MigrationTrait for Migration {
                     )
                     .col(string_len_default(ApolloAudit::AuditKey, 64, "default"))
                     .col(string_len_default(ApolloAudit::EntityName, 50, "default"))
-                    .col(string_len_default(ApolloAudit::EntityId, 50, "default"))
+                    .col(unsigned_int_null(ApolloAudit::EntityId, backend))
+                    .col(string_len_null(ApolloAudit::Comment, 500))
                     .col(string_len_default(ApolloAudit::OpName, 50, "default"))
                     .col(date_time(ApolloAudit::OpTime))
                     .col(string_len_default(ApolloAudit::OpBy, 64, "default"))
                     .col(string_len_default(ApolloAudit::OpClientIp, 64, "default"))
                     .col(long_text_null(ApolloAudit::Detail, backend))
+                    .col(bit(ApolloAudit::IsDeleted, None))
+                    .col(unsigned_big_int(ApolloAudit::DeletedAt, backend).default(0))
                     .col(string_len_default(
                         ApolloAudit::DataChangeCreatedBy,
                         64,
                         "default",
                     ))
                     .col(date_time(ApolloAudit::DataChangeCreatedTime))
-                    .col(string_len_null(ApolloAudit::DataChangeLastModifiedBy, 64))
+                    .col(string_len_null(ApolloAudit::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloAudit::DataChangeLastTime))
                     .to_owned(),
             )
@@ -65,9 +68,12 @@ impl MigrationTrait for Migration {
 enum ApolloAudit {
     Table,
     Id,
+    IsDeleted,
+    DeletedAt,
     AuditKey,
     EntityName,
     EntityId,
+    Comment,
     OpName,
     OpTime,
     OpBy,

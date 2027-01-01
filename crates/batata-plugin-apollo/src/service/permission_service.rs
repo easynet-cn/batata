@@ -19,7 +19,7 @@ impl PermissionService {
     /// Performs the `create` operation.
     pub async fn create(
         &self,
-        permission_type: i32,
+        permission_type: &str,
         target_id: &str,
         created_by: &str,
     ) -> Result<PermissionDTO, anyhow::Error> {
@@ -45,7 +45,7 @@ impl PermissionService {
     /// Returns the requested value.
     pub async fn list_by_type(
         &self,
-        permission_type: i32,
+        permission_type: &str,
     ) -> Result<Vec<PermissionDTO>, anyhow::Error> {
         let models = self
             .persistence
@@ -57,7 +57,7 @@ impl PermissionService {
     fn model_to_dto(&self, model: &apollo_permission::Model) -> PermissionDTO {
         PermissionDTO {
             id: Some(model.id),
-            permission_type: model.permission_type,
+            permission_type: model.permission_type.clone(),
             target_id: model.target_id.clone(),
             data_change_created_by: Some(model.data_change_created_by.clone()),
             data_change_created_time: Some(model.data_change_created_time.format_apollo()),

@@ -210,9 +210,7 @@ fn multipart_pairs(content_type: &str, body: &[u8]) -> Option<Vec<(String, Strin
     }
     let delimiter = format!("--{boundary}");
     let delim = delimiter.as_bytes();
-    let Some(start) = body.windows(delim.len()).position(|w| w == delim) else {
-        return None;
-    };
+    let start = body.windows(delim.len()).position(|w| w == delim)?;
     let mut rest = &body[start + delim.len()..];
     let mut pairs = Vec::new();
     // Scan bytes rather than str: a binary file part in the same multipart

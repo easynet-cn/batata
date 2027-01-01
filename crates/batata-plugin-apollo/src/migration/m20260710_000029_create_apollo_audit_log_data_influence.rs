@@ -57,11 +57,10 @@ impl MigrationTrait for Migration {
                     .col(date_time(
                         ApolloAuditLogDataInfluence::DataChangeCreatedTime,
                     ))
-                    .col(string_len_default(
-                        ApolloAuditLogDataInfluence::DataChangeLastModifiedBy,
-                        64,
-                        "",
-                    ))
+                    .col(
+                        string_len_null(ApolloAuditLogDataInfluence::DataChangeLastModifiedBy, 64)
+                            .default(""),
+                    )
                     .col(date_time_on_update(
                         ApolloAuditLogDataInfluence::DataChangeLastTime,
                     ))

@@ -40,16 +40,9 @@ impl MigrationTrait for Migration {
                         32,
                         "default",
                     ))
-                    .col(string_len_default(
-                        ApolloGrayReleaseRule::Rules,
-                        16000,
-                        "[]",
-                    ))
+                    .col(text_null(ApolloGrayReleaseRule::Rules))
                     .col(unsigned_int(ApolloGrayReleaseRule::ReleaseId, backend).default(0))
-                    .col(signed_int_null(
-                        ApolloGrayReleaseRule::BranchStatus,
-                        backend,
-                    ))
+                    .col(signed_int_null(ApolloGrayReleaseRule::BranchStatus, backend).default(1))
                     .col(bit(ApolloGrayReleaseRule::IsDeleted, None))
                     .col(unsigned_big_int(ApolloGrayReleaseRule::DeletedAt, backend).default(0))
                     .col(string_len_default(
@@ -58,10 +51,10 @@ impl MigrationTrait for Migration {
                         "default",
                     ))
                     .col(date_time(ApolloGrayReleaseRule::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloGrayReleaseRule::DataChangeLastModifiedBy,
-                        64,
-                    ))
+                    .col(
+                        string_len_null(ApolloGrayReleaseRule::DataChangeLastModifiedBy, 64)
+                            .default(""),
+                    )
                     .col(date_time_on_update(
                         ApolloGrayReleaseRule::DataChangeLastTime,
                     ))
@@ -75,6 +68,19 @@ impl MigrationTrait for Migration {
                     .name("idx_apollo_gray_release_rule_datachange_lasttime")
                     .table(ApolloGrayReleaseRule::Table)
                     .col(ApolloGrayReleaseRule::DataChangeLastTime)
+                    .if_not_exists()
+                    .to_owned(),
+            )
+            .await?;
+
+        manager
+            .create_index(
+                Index::create()
+                    .name("idx_apollo_gray_release_rule_releaseid_branchstatus_isdeleted")
+                    .table(ApolloGrayReleaseRule::Table)
+                    .col(ApolloGrayReleaseRule::ReleaseId)
+                    .col(ApolloGrayReleaseRule::BranchStatus)
+                    .col(ApolloGrayReleaseRule::IsDeleted)
                     .if_not_exists()
                     .to_owned(),
             )

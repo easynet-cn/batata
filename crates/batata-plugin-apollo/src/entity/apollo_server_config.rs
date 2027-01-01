@@ -8,6 +8,15 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = true)]
     /// The `id` field.
     pub id: i64,
+    /// The `is_deleted` field.
+    #[serde(default)]
+    pub is_deleted: bool,
+    /// The `deleted_at` field.
+    #[serde(default)]
+    pub deleted_at: i64,
+    /// The `cluster` field.
+    #[serde(default = "default_server_config_cluster")]
+    pub cluster: String,
     /// The `key` field.
     pub key: String,
     /// The `value` field.
@@ -31,3 +40,7 @@ pub struct Model {
 pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}
+
+fn default_server_config_cluster() -> String {
+    "default".to_string()
+}

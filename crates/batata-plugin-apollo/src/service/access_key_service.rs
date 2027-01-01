@@ -38,7 +38,8 @@ impl AccessKeyService {
             // Upstream sets `dataChangeLastModifiedBy` to the creator on
             // create, and the column is NOT NULL — never leave it empty here.
             data_change_last_modified_by: Some(operator.to_string()),
-            data_change_last_time: None,
+            // Upstream `AccessKey.DataChange_LastTime` is NOT NULL.
+            data_change_last_time: Some(now),
         };
 
         let created = self.persistence.create(stored).await?;

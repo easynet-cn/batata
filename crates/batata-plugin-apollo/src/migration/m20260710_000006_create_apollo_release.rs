@@ -20,18 +20,18 @@ impl MigrationTrait for Migration {
                             .auto_increment()
                             .primary_key(),
                     )
-                    .col(string_len_default(ApolloRelease::ReleaseKey, 256, ""))
+                    .col(string_len_default(ApolloRelease::ReleaseKey, 64, ""))
                     .col(string_len_default(ApolloRelease::Name, 64, "default"))
                     .col(string_len_null(ApolloRelease::Comment, 256))
                     .col(string_len_default(ApolloRelease::AppId, 64, "default"))
                     .col(string_len_default(
                         ApolloRelease::ClusterName,
-                        500,
+                        32,
                         "default",
                     ))
                     .col(string_len_default(
                         ApolloRelease::NamespaceName,
-                        500,
+                        32,
                         "default",
                     ))
                     .col(long_text(ApolloRelease::Configurations, backend))
@@ -45,7 +45,7 @@ impl MigrationTrait for Migration {
                         "default",
                     ))
                     .col(date_time(ApolloRelease::DataChangeCreatedTime))
-                    .col(string_len_null(ApolloRelease::DataChangeLastModifiedBy, 64))
+                    .col(string_len_null(ApolloRelease::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloRelease::DataChangeLastTime))
                     .to_owned(),
             )
@@ -54,9 +54,10 @@ impl MigrationTrait for Migration {
         manager
             .create_index(
                 Index::create()
-                    .name("uk_apollo_release_releasekey")
+                    .name("uk_apollo_release_releasekey_deletedat")
                     .table(ApolloRelease::Table)
                     .col(ApolloRelease::ReleaseKey)
+                    .col(ApolloRelease::DeletedAt)
                     .unique()
                     .if_not_exists()
                     .to_owned(),
@@ -77,9 +78,11 @@ impl MigrationTrait for Migration {
         manager
             .create_index(
                 Index::create()
-                    .name("idx_apollo_release_appid")
+                    .name("idx_apollo_release_appid_clustername_namespacename")
                     .table(ApolloRelease::Table)
                     .col(ApolloRelease::AppId)
+                    .col(ApolloRelease::ClusterName)
+                    .col(ApolloRelease::NamespaceName)
                     .if_not_exists()
                     .to_owned(),
             )

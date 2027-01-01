@@ -157,7 +157,8 @@ impl AuditPersistence for SqlApolloPersistence {
         let active_model = apollo_audit::ActiveModel {
             audit_key: Set(dto.audit_key),
             entity_name: Set(dto.entity_name),
-            entity_id: Set(dto.entity_id),
+            entity_id: Set(dto.entity_id.parse::<i64>().ok()),
+            comment: Set(dto.comment),
             op_name: Set(dto.op_name),
             op_time: Set(now),
             op_by: Set(dto.op_by),
@@ -202,7 +203,7 @@ impl AuditPersistence for SqlApolloPersistence {
         let db = &self.db;
         Ok(apollo_audit::Entity::find()
             .filter(apollo_audit::Column::EntityName.eq(entity_name))
-            .filter(apollo_audit::Column::EntityId.eq(entity_id))
+            .filter(apollo_audit::Column::EntityId.eq(entity_id.parse::<i64>().ok()))
             .order_by_desc(apollo_audit::Column::OpTime)
             .all(db)
             .await?)
@@ -262,14 +263,14 @@ impl ConsumerPersistence for SqlApolloPersistence {
 impl PermissionPersistence for SqlApolloPersistence {
     async fn create_permission(
         &self,
-        permission_type: i32,
+        permission_type: &str,
         target_id: &str,
         created_by: &str,
     ) -> anyhow::Result<apollo_permission::Model> {
         let db = &self.db;
         let now = Utc::now().naive_utc();
         let active_model = apollo_permission::ActiveModel {
-            permission_type: Set(permission_type),
+            permission_type: Set(permission_type.to_string()),
             target_id: Set(target_id.to_string()),
             data_change_created_by: Set(created_by.to_string()),
             data_change_created_time: Set(now),
@@ -282,14 +283,14 @@ impl PermissionPersistence for SqlApolloPersistence {
 
     async fn ensure_permission(
         &self,
-        permission_type: i32,
+        permission_type: &str,
         target_id: &str,
         created_by: &str,
     ) -> anyhow::Result<apollo_permission::Model> {
         let db = &self.db;
         let now = Utc::now().naive_utc();
         let active_model = apollo_permission::ActiveModel {
-            permission_type: Set(permission_type),
+            permission_type: Set(permission_type.to_string()),
             target_id: Set(target_id.to_string()),
             data_change_created_by: Set(created_by.to_string()),
             data_change_created_time: Set(now),
@@ -306,6 +307,7 @@ impl PermissionPersistence for SqlApolloPersistence {
             [
                 apollo_permission::Column::TargetId,
                 apollo_permission::Column::PermissionType,
+                apollo_permission::Column::DeletedAt,
             ],
         )
         .exec_without_returning(db)
@@ -329,7 +331,7 @@ impl PermissionPersistence for SqlApolloPersistence {
 
     async fn list_permission_by_type(
         &self,
-        permission_type: i32,
+        permission_type: &str,
     ) -> anyhow::Result<Vec<apollo_permission::Model>> {
         Ok(apollo_permission::Entity::find()
             .filter(apollo_permission::Column::PermissionType.eq(permission_type))
@@ -500,6 +502,7 @@ impl RolePersistence for SqlApolloPersistence {
             [
                 apollo_role_permission::Column::RoleId,
                 apollo_role_permission::Column::PermissionId,
+                apollo_role_permission::Column::DeletedAt,
             ],
         )
         .exec_without_returning(db)
@@ -569,6 +572,7 @@ impl RolePersistence for SqlApolloPersistence {
             [
                 apollo_user_role::Column::UserId,
                 apollo_user_role::Column::RoleId,
+                apollo_user_role::Column::DeletedAt,
             ],
         )
         .exec_without_returning(db)
@@ -648,7 +652,8 @@ impl UserPersistence for SqlApolloPersistence {
             username: Set(dto.username),
             password: Set(dto.password),
             email: Set(dto.email.unwrap_or_default()),
-            enabled: Set(dto.enabled),
+            enabled: Set(Some(dto.enabled)),
+            user_display_name: Set(String::new()),
             data_change_created_by: Set(created_by),
             data_change_created_time: Set(now),
             data_change_last_modified_by: Set(None),
@@ -673,7 +678,8 @@ impl UserPersistence for SqlApolloPersistence {
             username: Set(dto.username),
             password: Set(dto.password),
             email: Set(dto.email.unwrap_or_default()),
-            enabled: Set(dto.enabled),
+            enabled: Set(Some(dto.enabled)),
+            user_display_name: Set(String::new()),
             data_change_created_by: Set(created_by),
             data_change_created_time: Set(now),
             data_change_last_modified_by: Set(None),
@@ -718,7 +724,7 @@ impl UserPersistence for SqlApolloPersistence {
         if let Some(email) = dto.email {
             active_model.email = Set(email);
         }
-        active_model.enabled = Set(dto.enabled);
+        active_model.enabled = Set(Some(dto.enabled));
         active_model.data_change_last_modified_by = Set(dto.data_change_created_by);
         active_model.data_change_last_time = Set(Some(Utc::now().naive_utc()));
 
@@ -861,6 +867,7 @@ impl FavoritePersistence for SqlApolloPersistence {
         let active_model = apollo_favorite::ActiveModel {
             user_id: Set(dto.user_id),
             app_id: Set(dto.app_id),
+            position: Set(dto.position.unwrap_or(10000)),
             data_change_created_by: Set(created_by),
             data_change_created_time: Set(now),
             data_change_last_modified_by: Set(None),
@@ -899,15 +906,19 @@ impl ServerConfigPersistence for SqlApolloPersistence {
     async fn get_server_config(
         &self,
         key: &str,
+        cluster: &str,
     ) -> anyhow::Result<Option<apollo_server_config::Model>> {
         Ok(apollo_server_config::Entity::find()
             .filter(apollo_server_config::Column::Key.eq(key))
+            .filter(apollo_server_config::Column::Cluster.eq(cluster))
+            .filter(apollo_server_config::Column::IsDeleted.eq(false))
             .one(&self.db)
             .await?)
     }
 
     async fn list_server_config(&self) -> anyhow::Result<Vec<apollo_server_config::Model>> {
         Ok(apollo_server_config::Entity::find()
+            .filter(apollo_server_config::Column::IsDeleted.eq(false))
             .order_by_asc(apollo_server_config::Column::Key)
             .all(&self.db)
             .await?)
@@ -920,6 +931,7 @@ impl ServerConfigPersistence for SqlApolloPersistence {
         let db = &self.db;
         let existing = apollo_server_config::Entity::find()
             .filter(apollo_server_config::Column::Key.eq(&dto.key))
+            .filter(apollo_server_config::Column::Cluster.eq(&dto.cluster))
             .one(db)
             .await?;
         if existing.is_some() {
@@ -929,6 +941,7 @@ impl ServerConfigPersistence for SqlApolloPersistence {
         let created_by = dto.data_change_created_by.clone().unwrap_or_default();
         let active_model = apollo_server_config::ActiveModel {
             key: Set(dto.key),
+            cluster: Set(dto.cluster),
             value: Set(dto.value),
             comment: Set(dto.comment),
             data_change_created_by: Set(created_by),
@@ -941,12 +954,15 @@ impl ServerConfigPersistence for SqlApolloPersistence {
     async fn update_server_config(
         &self,
         key: &str,
+        cluster: &str,
         value: &str,
         operator: &str,
     ) -> anyhow::Result<()> {
         let db = &self.db;
         let model = apollo_server_config::Entity::find()
             .filter(apollo_server_config::Column::Key.eq(key))
+            .filter(apollo_server_config::Column::Cluster.eq(cluster))
+            .filter(apollo_server_config::Column::IsDeleted.eq(false))
             .one(db)
             .await?
             .ok_or_else(|| anyhow::anyhow!("ServerConfig not found: {}", key))?;
@@ -959,15 +975,24 @@ impl ServerConfigPersistence for SqlApolloPersistence {
         Ok(())
     }
 
-    async fn delete_server_config(&self, key: &str, _operator: &str) -> anyhow::Result<()> {
+    async fn delete_server_config(
+        &self,
+        key: &str,
+        cluster: &str,
+        _operator: &str,
+    ) -> anyhow::Result<()> {
         let db = &self.db;
         let model = apollo_server_config::Entity::find()
             .filter(apollo_server_config::Column::Key.eq(key))
+            .filter(apollo_server_config::Column::Cluster.eq(cluster))
+            .filter(apollo_server_config::Column::IsDeleted.eq(false))
             .one(db)
             .await?
             .ok_or_else(|| anyhow::anyhow!("ServerConfig not found: {}", key))?;
-        let active_model: apollo_server_config::ActiveModel = model.into();
-        active_model.delete(db).await?;
+        let mut active_model: apollo_server_config::ActiveModel = model.into();
+        active_model.is_deleted = Set(true);
+        active_model.deleted_at = Set(Utc::now().timestamp_millis());
+        active_model.update(db).await?;
         Ok(())
     }
 
@@ -979,8 +1004,10 @@ impl ServerConfigPersistence for SqlApolloPersistence {
         let now = Utc::now().naive_utc();
         let operator = dto.data_change_created_by.clone().unwrap_or_default();
         let key = dto.key.clone();
+        let cluster = dto.cluster.clone();
         let active_model = apollo_server_config::ActiveModel {
             key: Set(key.clone()),
+            cluster: Set(cluster.clone()),
             value: Set(dto.value),
             comment: Set(dto.comment),
             data_change_created_by: Set(operator.clone()),
@@ -994,14 +1021,18 @@ impl ServerConfigPersistence for SqlApolloPersistence {
         // on the unique key.
         apollo_server_config::Entity::insert(active_model)
             .on_conflict(
-                OnConflict::column(apollo_server_config::Column::Key)
-                    .update_columns([
-                        apollo_server_config::Column::Value,
-                        apollo_server_config::Column::Comment,
-                        apollo_server_config::Column::DataChangeLastModifiedBy,
-                        apollo_server_config::Column::DataChangeLastTime,
-                    ])
-                    .to_owned(),
+                OnConflict::columns([
+                    apollo_server_config::Column::Key,
+                    apollo_server_config::Column::Cluster,
+                    apollo_server_config::Column::DeletedAt,
+                ])
+                .update_columns([
+                    apollo_server_config::Column::Value,
+                    apollo_server_config::Column::Comment,
+                    apollo_server_config::Column::DataChangeLastModifiedBy,
+                    apollo_server_config::Column::DataChangeLastTime,
+                ])
+                .to_owned(),
             )
             // MySQL returns 0 affected rows for a no-op `ON DUPLICATE KEY
             // UPDATE`, which SeaORM's `exec()` maps to `RecordNotInserted`.
@@ -1010,7 +1041,7 @@ impl ServerConfigPersistence for SqlApolloPersistence {
             // returns `Ok(0)` for that no-op.
             .exec_without_returning(db)
             .await?;
-        self.get_server_config(&key)
+        self.get_server_config(&key, &cluster)
             .await?
             .ok_or_else(|| anyhow::anyhow!("server config not found after upsert: {}", key))
     }
@@ -1023,38 +1054,52 @@ impl InstanceConfigPersistence for SqlApolloPersistence {
         dto: crate::api::dto::InstanceConfigDTO,
     ) -> anyhow::Result<apollo_instance_config::Model> {
         let db = &self.db;
-        let config_app_id = dto.config_app_id.clone().unwrap_or_default();
-        let existing = apollo_instance_config::Entity::find()
-            .filter(apollo_instance_config::Column::InstanceId.eq(dto.instance_id))
-            .filter(apollo_instance_config::Column::ConfigAppId.eq(&config_app_id))
-            .filter(apollo_instance_config::Column::NamespaceName.eq(&dto.namespace_name))
-            .filter(apollo_instance_config::Column::ClusterName.eq(&dto.cluster_name))
-            .one(db)
-            .await?;
+        let config_app_id = dto
+            .config_app_id
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
         let now = Utc::now().naive_utc();
         let created_by = dto
             .data_change_created_by
             .clone()
             .unwrap_or_else(|| "system".to_string());
+        let release_delivery_time = dto
+            .release_delivery_time
+            .as_deref()
+            .and_then(batata_common::datetime::parse_naive);
+        let mut query = apollo_instance_config::Entity::find()
+            .filter(apollo_instance_config::Column::ConfigAppId.eq(&config_app_id))
+            .filter(
+                apollo_instance_config::Column::ConfigNamespaceName.eq(&dto.config_namespace_name),
+            );
+        match dto.instance_id {
+            Some(instance_id) => {
+                query = query.filter(apollo_instance_config::Column::InstanceId.eq(instance_id));
+            }
+            None => {
+                query = query.filter(apollo_instance_config::Column::InstanceId.is_null());
+            }
+        }
+        let existing = query.one(db).await?;
         if let Some(model) = existing {
             let mut active_model: apollo_instance_config::ActiveModel = model.into();
             active_model.release_key = Set(dto.release_key);
-            active_model.configurations = Set(dto.configurations);
+            active_model.release_delivery_time = Set(release_delivery_time);
             active_model.data_change_last_modified_by = Set(Some(created_by));
-            active_model.data_change_last_time = Set(Some(now));
+            active_model.data_change_last_time = Set(now);
             return Ok(active_model.update(db).await?);
         }
         let active_model = apollo_instance_config::ActiveModel {
             instance_id: Set(dto.instance_id),
             config_app_id: Set(config_app_id),
-            namespace_name: Set(dto.namespace_name),
-            cluster_name: Set(dto.cluster_name),
+            config_cluster_name: Set(dto.config_cluster_name),
+            config_namespace_name: Set(dto.config_namespace_name),
             release_key: Set(dto.release_key),
-            configurations: Set(dto.configurations),
+            release_delivery_time: Set(release_delivery_time),
             data_change_created_by: Set(created_by),
             data_change_created_time: Set(now),
             data_change_last_modified_by: Set(None),
-            data_change_last_time: Set(Some(now)),
+            data_change_last_time: Set(now),
             ..Default::default()
         };
         Ok(active_model.insert(db).await?)
@@ -1073,12 +1118,14 @@ impl InstanceConfigPersistence for SqlApolloPersistence {
 
     async fn list_instance_config_by_app_cluster(
         &self,
-        _app_id: &str,
+        app_id: &str,
         cluster_name: &str,
-        _namespace_name: &str,
+        namespace_name: &str,
     ) -> anyhow::Result<Vec<apollo_instance_config::Model>> {
         Ok(apollo_instance_config::Entity::find()
-            .filter(apollo_instance_config::Column::ClusterName.eq(cluster_name))
+            .filter(apollo_instance_config::Column::ConfigAppId.eq(app_id))
+            .filter(apollo_instance_config::Column::ConfigClusterName.eq(cluster_name))
+            .filter(apollo_instance_config::Column::ConfigNamespaceName.eq(namespace_name))
             .order_by_desc(apollo_instance_config::Column::DataChangeLastTime)
             .all(&self.db)
             .await?)
@@ -1103,8 +1150,8 @@ impl InstanceConfigPersistence for SqlApolloPersistence {
     ) -> anyhow::Result<(Vec<apollo_instance_config::Model>, u64)> {
         let mut query = apollo_instance_config::Entity::find()
             .filter(apollo_instance_config::Column::ConfigAppId.eq(app_id))
-            .filter(apollo_instance_config::Column::ClusterName.eq(cluster_name))
-            .filter(apollo_instance_config::Column::NamespaceName.eq(namespace_name));
+            .filter(apollo_instance_config::Column::ConfigClusterName.eq(cluster_name))
+            .filter(apollo_instance_config::Column::ConfigNamespaceName.eq(namespace_name));
         if let Some(config_app_id) = config_app_id {
             query = query.filter(apollo_instance_config::Column::ConfigAppId.eq(config_app_id));
         }
@@ -1126,8 +1173,8 @@ impl InstanceConfigPersistence for SqlApolloPersistence {
     ) -> anyhow::Result<u64> {
         Ok(apollo_instance_config::Entity::find()
             .filter(apollo_instance_config::Column::ConfigAppId.eq(app_id))
-            .filter(apollo_instance_config::Column::ClusterName.eq(cluster_name))
-            .filter(apollo_instance_config::Column::NamespaceName.eq(namespace_name))
+            .filter(apollo_instance_config::Column::ConfigClusterName.eq(cluster_name))
+            .filter(apollo_instance_config::Column::ConfigNamespaceName.eq(namespace_name))
             .count(&self.db)
             .await?)
     }
@@ -1152,8 +1199,8 @@ impl InstanceConfigPersistence for SqlApolloPersistence {
     ) -> anyhow::Result<Vec<apollo_instance_config::Model>> {
         Ok(apollo_instance_config::Entity::find()
             .filter(apollo_instance_config::Column::ConfigAppId.eq(app_id))
-            .filter(apollo_instance_config::Column::ClusterName.eq(cluster_name))
-            .filter(apollo_instance_config::Column::NamespaceName.eq(namespace_name))
+            .filter(apollo_instance_config::Column::ConfigClusterName.eq(cluster_name))
+            .filter(apollo_instance_config::Column::ConfigNamespaceName.eq(namespace_name))
             .filter(
                 apollo_instance_config::Column::ReleaseKey
                     .is_in(release_keys.iter().cloned())
@@ -1245,6 +1292,8 @@ impl ConsumerTokenPersistence for SqlApolloPersistence {
         let active_model = apollo_consumer_token::ActiveModel {
             consumer_id: Set(consumer_id),
             token: Set(token),
+            expires: Set(None),
+            rate_limit: Set(0),
             data_change_created_by: Set(created_by.to_string()),
             data_change_created_time: Set(now),
             data_change_last_modified_by: Set(None),
@@ -1587,7 +1636,9 @@ impl ConsumerAuditPersistence for SqlApolloPersistence {
             dto.op_by.clone()
         };
         Ok(apollo_consumer_audit::ActiveModel {
-            consumer_id: Set(dto.consumer_id),
+            consumer_id: Set(Some(dto.consumer_id)),
+            method: Set("POST".to_string()),
+            uri: Set(String::new()),
             op_name: Set(dto.op_name),
             op_time: Set(now),
             op_by: Set(dto.op_by),
@@ -1606,7 +1657,7 @@ impl ConsumerAuditPersistence for SqlApolloPersistence {
         consumer_id: i64,
     ) -> anyhow::Result<Vec<apollo_consumer_audit::Model>> {
         Ok(apollo_consumer_audit::Entity::find()
-            .filter(apollo_consumer_audit::Column::ConsumerId.eq(consumer_id))
+            .filter(apollo_consumer_audit::Column::ConsumerId.eq(Some(consumer_id)))
             .order_by_desc(apollo_consumer_audit::Column::OpTime)
             .all(&self.db)
             .await?)
@@ -1674,6 +1725,7 @@ mod tests {
             [
                 apollo_role_permission::Column::RoleId,
                 apollo_role_permission::Column::PermissionId,
+                apollo_role_permission::Column::DeletedAt,
             ],
         )
         .build(DbBackend::MySql)
@@ -1697,12 +1749,15 @@ mod tests {
             [
                 apollo_role_permission::Column::RoleId,
                 apollo_role_permission::Column::PermissionId,
+                apollo_role_permission::Column::DeletedAt,
             ],
         )
         .build(DbBackend::Postgres)
         .to_string();
         assert!(
-            statement.contains("ON CONFLICT (\"role_id\", \"permission_id\") DO NOTHING"),
+            statement.contains(
+                "ON CONFLICT (\"role_id\", \"permission_id\", \"deleted_at\") DO NOTHING",
+            ),
             "unexpected Postgres bootstrap upsert: {statement}"
         );
     }

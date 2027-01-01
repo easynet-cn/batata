@@ -6,9 +6,7 @@ use batata_plugin_apollo::api::dto::{
     ConsumerDTO, NewAuditLog, NewAuditLogDataInfluence, NewConsumerAudit, NewUserTokenAudit,
     RoleDTO, UserDTO,
 };
-use batata_plugin_apollo::auth::permission::{
-    Identity, PermissionResolver, permission_type, permission_type_id, permission_type_ids,
-};
+use batata_plugin_apollo::auth::permission::{Identity, PermissionResolver, permission_type};
 use batata_plugin_apollo::persistence::traits::{
     ApolloPersistenceService, AuditLogPersistence, AuthorityPersistence, ConsumerAuditPersistence,
     ConsumerPersistence, ConsumerRolePersistence, PermissionPersistence, RolePersistence,
@@ -273,10 +271,6 @@ async fn bootstrap_seeds_admin_identity_and_rbac() {
             .await
             .unwrap()
     );
-    assert_eq!(
-        permission_type_id(permission_type::MANAGE_USERS),
-        Some(permission_type_ids::MANAGE_USERS)
-    );
 }
 
 #[tokio::test]
@@ -365,7 +359,7 @@ async fn consumer_roles_grant_permissions_to_consumer_identity() {
     .unwrap();
     let permission = PermissionPersistence::create_permission(
         &p,
-        permission_type_ids::MODIFY_NAMESPACE,
+        permission_type::MODIFY_NAMESPACE,
         "app-a+application",
         "system",
     )

@@ -39,6 +39,7 @@ impl FavoriteService {
             id: Some(model.id),
             user_id: model.user_id.clone(),
             app_id: model.app_id.clone(),
+            position: Some(model.position),
             data_change_created_by: Some(model.data_change_created_by.clone()),
             data_change_created_time: Some(model.data_change_created_time.format_apollo()),
         }

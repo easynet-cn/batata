@@ -151,10 +151,13 @@ impl AuditPersistence for EmbeddedApolloPersistence {
             .clone()
             .unwrap_or_else(|| "system".to_string());
         let model = apollo_audit::Model {
+            is_deleted: false,
+            deleted_at: 0,
             id: self.next_id(),
             audit_key: dto.audit_key,
             entity_name: dto.entity_name,
-            entity_id: dto.entity_id,
+            entity_id: dto.entity_id.parse::<i64>().ok(),
+            comment: dto.comment,
             op_name: dto.op_name,
             op_time: now,
             op_by: dto.op_by,
@@ -197,7 +200,10 @@ impl AuditPersistence for EmbeddedApolloPersistence {
     ) -> anyhow::Result<Vec<apollo_audit::Model>> {
         let store = self.store(CF_APOLLO_AUDIT);
         let mut all: Vec<apollo_audit::Model> = store.ascan_all().await?;
-        all.retain(|m| m.entity_name == entity_name && m.entity_id == entity_id);
+        all.retain(|m| {
+            m.entity_name == entity_name
+                && m.entity_id.map(|id| id.to_string()).as_deref() == Some(entity_id)
+        });
         all.sort_by(|a, b| b.op_time.cmp(&a.op_time));
         Ok(all)
     }
@@ -213,6 +219,8 @@ impl ConsumerPersistence for EmbeddedApolloPersistence {
             .clone()
             .unwrap_or_else(|| "admin".to_string());
         let model = apollo_consumer::Model {
+            is_deleted: false,
+            deleted_at: 0,
             id: self.next_id(),
             app_id: dto.app_id,
             name: dto.name,
@@ -256,15 +264,17 @@ impl ConsumerPersistence for EmbeddedApolloPersistence {
 impl PermissionPersistence for EmbeddedApolloPersistence {
     async fn create_permission(
         &self,
-        permission_type: i32,
+        permission_type: &str,
         target_id: &str,
         created_by: &str,
     ) -> anyhow::Result<apollo_permission::Model> {
         let store = self.store(CF_APOLLO_PERMISSION);
         let now = Utc::now().naive_utc();
         let model = apollo_permission::Model {
+            is_deleted: false,
+            deleted_at: 0,
             id: self.next_id(),
-            permission_type,
+            permission_type: permission_type.to_string(),
             target_id: target_id.to_string(),
             data_change_created_by: created_by.to_string(),
             data_change_created_time: now,
@@ -288,7 +298,7 @@ impl PermissionPersistence for EmbeddedApolloPersistence {
 
     async fn list_permission_by_type(
         &self,
-        permission_type: i32,
+        permission_type: &str,
     ) -> anyhow::Result<Vec<apollo_permission::Model>> {
         let store = self.store(CF_APOLLO_PERMISSION);
         let mut all: Vec<apollo_permission::Model> = store.ascan_all().await?;
@@ -385,6 +395,8 @@ impl RolePersistence for EmbeddedApolloPersistence {
         let store = self.store(CF_APOLLO_ROLE_PERMISSION);
         let now = Utc::now().naive_utc();
         let model = apollo_role_permission::Model {
+            is_deleted: false,
+            deleted_at: 0,
             id: self.next_id(),
             role_id,
             permission_id,
@@ -430,6 +442,8 @@ impl RolePersistence for EmbeddedApolloPersistence {
         let store = self.store(CF_APOLLO_USER_ROLE);
         let now = Utc::now().naive_utc();
         let model = apollo_user_role::Model {
+            is_deleted: false,
+            deleted_at: 0,
             id: self.next_id(),
             user_id: user_id.to_string(),
             role_id,
@@ -522,7 +536,8 @@ impl UserPersistence for EmbeddedApolloPersistence {
             username: dto.username,
             password: dto.password,
             email: dto.email.unwrap_or_default(),
-            enabled: dto.enabled,
+            enabled: Some(dto.enabled),
+            user_display_name: String::new(),
             data_change_created_by: created_by,
             data_change_created_time: now,
             data_change_last_modified_by: None,
@@ -563,7 +578,7 @@ impl UserPersistence for EmbeddedApolloPersistence {
         if let Some(email) = dto.email {
             model.email = email;
         }
-        model.enabled = dto.enabled;
+        model.enabled = Some(dto.enabled);
         model.data_change_last_modified_by = dto.data_change_created_by.clone();
         model.data_change_last_time = Some(Utc::now().naive_utc());
 
@@ -609,6 +624,8 @@ impl ConsumerRolePersistence for EmbeddedApolloPersistence {
         }
         let now = Utc::now().naive_utc();
         let model = apollo_consumer_role::Model {
+            is_deleted: false,
+            deleted_at: 0,
             id: self.next_id(),
             consumer_id,
             role_id,
@@ -681,6 +698,8 @@ impl ConsumerRolePersistence for EmbeddedApolloPersistence {
             .clone()
             .unwrap_or_else(|| "admin".to_string());
         let model = apollo_consumer_role::Model {
+            is_deleted: false,
+            deleted_at: 0,
             id: self.next_id(),
             consumer_id: dto.consumer_id,
             role_id: dto.role_id,
@@ -716,9 +735,12 @@ impl FavoritePersistence for EmbeddedApolloPersistence {
             .clone()
             .unwrap_or_else(|| dto.user_id.clone());
         let model = apollo_favorite::Model {
+            is_deleted: false,
+            deleted_at: 0,
             id: self.next_id(),
             user_id: dto.user_id,
             app_id: dto.app_id,
+            position: dto.position.unwrap_or(10000),
             data_change_created_by: created_by,
             data_change_created_time: now,
             data_change_last_modified_by: None,
@@ -756,22 +778,53 @@ impl FavoritePersistence for EmbeddedApolloPersistence {
     }
 }
 
+/// RocksDB key for a server config row. Upstream's natural key is
+/// `(key, cluster, deleted_at)`; legacy batata rows were keyed by `key` alone
+/// and are read through the `"default"` cluster fallback below.
+fn server_config_row_key(cluster: &str, key: &str) -> Vec<u8> {
+    format!("{}|{}", cluster, key).into_bytes()
+}
+
 #[async_trait]
 impl ServerConfigPersistence for EmbeddedApolloPersistence {
     async fn get_server_config(
         &self,
         key: &str,
+        cluster: &str,
     ) -> anyhow::Result<Option<apollo_server_config::Model>> {
         let store = self.store(CF_APOLLO_SERVER_CONFIG);
-        Ok(store
-            .aget::<apollo_server_config::Model>(key.as_bytes().to_vec())
-            .await?)
+        if let Some(model) = store
+            .aget::<apollo_server_config::Model>(server_config_row_key(cluster, key))
+            .await?
+            && !model.is_deleted
+        {
+            return Ok(Some(model));
+        }
+        // Backward compatibility for RocksDB rows written before `cluster` existed.
+        if cluster == "default"
+            && let Some(mut model) = store
+                .aget::<apollo_server_config::Model>(key.as_bytes().to_vec())
+                .await?
+            && !model.is_deleted
+        {
+            if model.cluster.is_empty() {
+                model.cluster = "default".to_string();
+            }
+            return Ok(Some(model));
+        }
+        Ok(None)
     }
 
     async fn list_server_config(&self) -> anyhow::Result<Vec<apollo_server_config::Model>> {
         let store = self.store(CF_APOLLO_SERVER_CONFIG);
         let mut all: Vec<apollo_server_config::Model> = store.ascan_all().await?;
-        all.sort_by(|a, b| a.key.cmp(&b.key));
+        all.retain(|m| !m.is_deleted);
+        for m in &mut all {
+            if m.cluster.is_empty() {
+                m.cluster = "default".to_string();
+            }
+        }
+        all.sort_by(|a, b| a.key.cmp(&b.key).then(a.cluster.cmp(&b.cluster)));
         Ok(all)
     }
 
@@ -780,8 +833,9 @@ impl ServerConfigPersistence for EmbeddedApolloPersistence {
         dto: ServerConfigDTO,
     ) -> anyhow::Result<apollo_server_config::Model> {
         let store = self.store(CF_APOLLO_SERVER_CONFIG);
+        let row_key = server_config_row_key(&dto.cluster, &dto.key);
         if store
-            .aget::<apollo_server_config::Model>(dto.key.as_bytes().to_vec())
+            .aget::<apollo_server_config::Model>(row_key.clone())
             .await?
             .is_some()
         {
@@ -790,7 +844,10 @@ impl ServerConfigPersistence for EmbeddedApolloPersistence {
         let now = Utc::now().naive_utc();
         let created_by = dto.data_change_created_by.clone().unwrap_or_default();
         let model = apollo_server_config::Model {
+            is_deleted: false,
+            deleted_at: 0,
             id: self.next_id(),
+            cluster: dto.cluster.clone(),
             key: dto.key.clone(),
             value: dto.value,
             comment: dto.comment,
@@ -799,41 +856,46 @@ impl ServerConfigPersistence for EmbeddedApolloPersistence {
             data_change_last_modified_by: None,
             data_change_last_time: Some(now),
         };
-        store
-            .aput(dto.key.as_bytes().to_vec(), model.clone())
-            .await?;
+        store.aput(row_key, model.clone()).await?;
         Ok(model)
     }
 
     async fn update_server_config(
         &self,
         key: &str,
+        cluster: &str,
         value: &str,
         operator: &str,
     ) -> anyhow::Result<()> {
         let store = self.store(CF_APOLLO_SERVER_CONFIG);
-        let mut model = store
-            .aget::<apollo_server_config::Model>(key.as_bytes().to_vec())
+        let row_key = server_config_row_key(cluster, key);
+        let mut model = self
+            .get_server_config(key, cluster)
             .await?
             .ok_or_else(|| anyhow::anyhow!("ServerConfig not found: {}", key))?;
         let now = Utc::now().naive_utc();
         model.value = value.to_string();
         model.data_change_last_modified_by = Some(operator.to_string());
         model.data_change_last_time = Some(now);
-        store.aput(key.as_bytes().to_vec(), model.clone()).await?;
+        store.aput(row_key, model).await?;
         Ok(())
     }
 
-    async fn delete_server_config(&self, key: &str, _operator: &str) -> anyhow::Result<()> {
+    async fn delete_server_config(
+        &self,
+        key: &str,
+        cluster: &str,
+        _operator: &str,
+    ) -> anyhow::Result<()> {
         let store = self.store(CF_APOLLO_SERVER_CONFIG);
-        if store
-            .aget::<apollo_server_config::Model>(key.as_bytes().to_vec())
+        let row_key = server_config_row_key(cluster, key);
+        let mut model = self
+            .get_server_config(key, cluster)
             .await?
-            .is_none()
-        {
-            anyhow::bail!("ServerConfig not found: {}", key);
-        }
-        store.adelete(key.as_bytes().to_vec()).await?;
+            .ok_or_else(|| anyhow::anyhow!("ServerConfig not found: {}", key))?;
+        model.is_deleted = true;
+        model.deleted_at = Utc::now().timestamp_millis();
+        store.aput(row_key, model).await?;
         Ok(())
     }
 
@@ -842,23 +904,22 @@ impl ServerConfigPersistence for EmbeddedApolloPersistence {
         dto: ServerConfigDTO,
     ) -> anyhow::Result<apollo_server_config::Model> {
         let store = self.store(CF_APOLLO_SERVER_CONFIG);
+        let row_key = server_config_row_key(&dto.cluster, &dto.key);
         let now = Utc::now().naive_utc();
         let operator = dto.data_change_created_by.clone().unwrap_or_default();
-        if let Some(mut model) = store
-            .aget::<apollo_server_config::Model>(dto.key.as_bytes().to_vec())
-            .await?
-        {
+        if let Some(mut model) = self.get_server_config(&dto.key, &dto.cluster).await? {
             model.value = dto.value;
             model.comment = dto.comment;
             model.data_change_last_modified_by = Some(operator);
             model.data_change_last_time = Some(now);
-            store
-                .aput(dto.key.as_bytes().to_vec(), model.clone())
-                .await?;
+            store.aput(row_key, model.clone()).await?;
             Ok(model)
         } else {
             let model = apollo_server_config::Model {
+                is_deleted: false,
+                deleted_at: 0,
                 id: self.next_id(),
+                cluster: dto.cluster.clone(),
                 key: dto.key.clone(),
                 value: dto.value,
                 comment: dto.comment,
@@ -867,9 +928,7 @@ impl ServerConfigPersistence for EmbeddedApolloPersistence {
                 data_change_last_modified_by: None,
                 data_change_last_time: Some(now),
             };
-            store
-                .aput(dto.key.as_bytes().to_vec(), model.clone())
-                .await?;
+            store.aput(row_key, model.clone()).await?;
             Ok(model)
         }
     }
@@ -887,18 +946,24 @@ impl InstanceConfigPersistence for EmbeddedApolloPersistence {
             .data_change_created_by
             .clone()
             .unwrap_or_else(|| "system".to_string());
+        let config_app_id = dto
+            .config_app_id
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        let release_delivery_time = dto
+            .release_delivery_time
+            .as_deref()
+            .and_then(batata_common::datetime::parse_naive);
         let all: Vec<apollo_instance_config::Model> = store.ascan_all().await?;
-        let config_app_id = dto.config_app_id.clone().unwrap_or_default();
         if let Some(mut model) = all.into_iter().find(|m| {
             m.instance_id == dto.instance_id
-                && m.namespace_name == dto.namespace_name
-                && m.cluster_name == dto.cluster_name
+                && m.config_namespace_name == dto.config_namespace_name
                 && m.config_app_id == config_app_id
         }) {
             model.release_key = dto.release_key;
-            model.configurations = dto.configurations;
+            model.release_delivery_time = release_delivery_time;
             model.data_change_last_modified_by = Some(created_by);
-            model.data_change_last_time = Some(now);
+            model.data_change_last_time = now;
             let key = format!("id:{}", model.id);
             store.aput(key.as_bytes().to_vec(), model.clone()).await?;
             return Ok(model);
@@ -907,14 +972,14 @@ impl InstanceConfigPersistence for EmbeddedApolloPersistence {
             id: self.next_id(),
             instance_id: dto.instance_id,
             config_app_id,
-            namespace_name: dto.namespace_name,
-            cluster_name: dto.cluster_name,
+            config_cluster_name: dto.config_cluster_name,
+            config_namespace_name: dto.config_namespace_name,
             release_key: dto.release_key,
-            configurations: dto.configurations,
+            release_delivery_time,
             data_change_created_by: created_by,
             data_change_created_time: now,
             data_change_last_modified_by: None,
-            data_change_last_time: Some(now),
+            data_change_last_time: now,
         };
         let key = format!("id:{}", model.id);
         store.aput(key.as_bytes().to_vec(), model.clone()).await?;
@@ -927,20 +992,24 @@ impl InstanceConfigPersistence for EmbeddedApolloPersistence {
     ) -> anyhow::Result<Vec<apollo_instance_config::Model>> {
         let store = self.store(CF_APOLLO_INSTANCE_CONFIG);
         let mut all: Vec<apollo_instance_config::Model> = store.ascan_all().await?;
-        all.retain(|m| m.instance_id == instance_id);
+        all.retain(|m| m.instance_id == Some(instance_id));
         all.sort_by(|a, b| b.data_change_last_time.cmp(&a.data_change_last_time));
         Ok(all)
     }
 
     async fn list_instance_config_by_app_cluster(
         &self,
-        _app_id: &str,
+        app_id: &str,
         cluster_name: &str,
-        _namespace_name: &str,
+        namespace_name: &str,
     ) -> anyhow::Result<Vec<apollo_instance_config::Model>> {
         let store = self.store(CF_APOLLO_INSTANCE_CONFIG);
         let mut all: Vec<apollo_instance_config::Model> = store.ascan_all().await?;
-        all.retain(|m| m.cluster_name == cluster_name);
+        all.retain(|m| {
+            m.config_app_id == app_id
+                && m.config_cluster_name == cluster_name
+                && m.config_namespace_name == namespace_name
+        });
         all.sort_by(|a, b| b.data_change_last_time.cmp(&a.data_change_last_time));
         Ok(all)
     }
@@ -949,7 +1018,7 @@ impl InstanceConfigPersistence for EmbeddedApolloPersistence {
         let store = self.store(CF_APOLLO_INSTANCE_CONFIG);
         let all: Vec<apollo_instance_config::Model> = store.ascan_all().await?;
         for m in all {
-            if m.instance_id == instance_id {
+            if m.instance_id == Some(instance_id) {
                 store
                     .adelete(format!("id:{}", m.id).as_bytes().to_vec())
                     .await?;
@@ -971,8 +1040,8 @@ impl InstanceConfigPersistence for EmbeddedApolloPersistence {
         let mut all: Vec<apollo_instance_config::Model> = store.ascan_all().await?;
         all.retain(|m| {
             m.config_app_id == app_id
-                && m.cluster_name == cluster_name
-                && m.namespace_name == namespace_name
+                && m.config_cluster_name == cluster_name
+                && m.config_namespace_name == namespace_name
                 && config_app_id.is_none_or(|c| m.config_app_id == c)
         });
         all.sort_by(|a, b| b.data_change_last_time.cmp(&a.data_change_last_time));
@@ -1000,8 +1069,8 @@ impl InstanceConfigPersistence for EmbeddedApolloPersistence {
             .into_iter()
             .filter(|m| {
                 m.config_app_id == app_id
-                    && m.cluster_name == cluster_name
-                    && m.namespace_name == namespace_name
+                    && m.config_cluster_name == cluster_name
+                    && m.config_namespace_name == namespace_name
             })
             .count() as u64)
     }
@@ -1030,8 +1099,8 @@ impl InstanceConfigPersistence for EmbeddedApolloPersistence {
             store.scan_all::<apollo_instance_config::Model>()?;
         all.retain(|m| {
             m.config_app_id == app_id
-                && m.cluster_name == cluster_name
-                && m.namespace_name == namespace_name
+                && m.config_cluster_name == cluster_name
+                && m.config_namespace_name == namespace_name
                 && !release_keys.iter().any(|r| r == &m.release_key)
         });
         all.sort_by(|a, b| b.data_change_last_time.cmp(&a.data_change_last_time));
@@ -1119,9 +1188,13 @@ impl ConsumerTokenPersistence for EmbeddedApolloPersistence {
         // Upstream ConsumerTokenService.createToken: "{consumerId}-{uuid}".
         let token = crate::auth::consumer_auth::generate_consumer_token(consumer_id);
         let model = apollo_consumer_token::Model {
+            is_deleted: false,
+            deleted_at: 0,
             id: self.next_id(),
             consumer_id,
             token,
+            expires: None,
+            rate_limit: 0,
             data_change_created_by: created_by.to_string(),
             data_change_created_time: now,
             data_change_last_modified_by: None,
@@ -1500,7 +1573,9 @@ impl ConsumerAuditPersistence for EmbeddedApolloPersistence {
         };
         let model = apollo_consumer_audit::Model {
             id,
-            consumer_id: dto.consumer_id,
+            consumer_id: Some(dto.consumer_id),
+            method: "POST".to_string(),
+            uri: String::new(),
             op_name: dto.op_name,
             op_time: now,
             op_by: dto.op_by,
@@ -1521,7 +1596,7 @@ impl ConsumerAuditPersistence for EmbeddedApolloPersistence {
     ) -> anyhow::Result<Vec<apollo_consumer_audit::Model>> {
         let store = self.store(CF_APOLLO_CONSUMER_AUDIT);
         let mut all: Vec<apollo_consumer_audit::Model> = store.ascan_all().await?;
-        all.retain(|m| m.consumer_id == consumer_id);
+        all.retain(|m| m.consumer_id == Some(consumer_id));
         all.sort_by(|a, b| b.op_time.cmp(&a.op_time));
         Ok(all)
     }

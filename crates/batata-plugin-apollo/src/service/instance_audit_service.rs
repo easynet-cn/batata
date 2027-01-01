@@ -205,12 +205,12 @@ impl InstanceAuditService {
         self.persistence
             .create_or_update_instance_config(InstanceConfigDTO {
                 id: None,
-                instance_id,
+                instance_id: Some(instance_id),
                 config_app_id: Some(config_app_id.to_string()),
-                namespace_name: config_namespace_name.to_string(),
-                cluster_name: cluster_name.to_string(),
+                config_cluster_name: cluster_name.to_string(),
+                config_namespace_name: config_namespace_name.to_string(),
                 release_key: release_key.clone(),
-                configurations: None,
+                release_delivery_time: None,
                 data_change_created_by: Some("apollo-client".to_string()),
                 data_change_created_time: None,
                 data_change_last_time: None,

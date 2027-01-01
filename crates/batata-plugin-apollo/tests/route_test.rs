@@ -43,6 +43,7 @@ async fn tier2_server_config_crud_via_http() {
     .await;
 
     let dto = ServerConfigDTO {
+        cluster: "default".into(),
         key: "sc1".into(),
         value: "v1".into(),
         comment: Some("c".into()),

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::api::dto::{ServerConfigDTO, UserDTO};
-use crate::auth::permission::{permission_type, permission_type_ids};
+use crate::auth::permission::permission_type;
 use crate::persistence::traits::{
     ApolloPersistenceService, AuthorityPersistence, PermissionPersistence, RolePersistence,
     ServerConfigPersistence, UserPersistence,
@@ -62,13 +62,14 @@ impl PortalBootstrapService {
             ),
         ];
         for (key, value, comment) in configs {
-            if ServerConfigPersistence::get_server_config(&self.persistence, key)
+            if ServerConfigPersistence::get_server_config(&self.persistence, key, "default")
                 .await?
                 .is_none()
             {
                 ServerConfigPersistence::create_or_update_server_config(
                     &self.persistence,
                     ServerConfigDTO {
+                        cluster: "default".to_string(),
                         key: key.to_string(),
                         value: value.to_string(),
                         comment: Some(comment.to_string()),
@@ -128,7 +129,7 @@ impl PortalBootstrapService {
                     permission_type::CREATE_APPLICATION,
                     SYSTEM_PERMISSION_TARGET_ID
                 ),
-                permission_type_ids::CREATE_APPLICATION,
+                permission_type::CREATE_APPLICATION,
             ),
             (
                 format!(
@@ -136,7 +137,7 @@ impl PortalBootstrapService {
                     permission_type::MANAGE_USERS,
                     SYSTEM_PERMISSION_TARGET_ID
                 ),
-                permission_type_ids::MANAGE_USERS,
+                permission_type::MANAGE_USERS,
             ),
             (
                 format!(
@@ -144,7 +145,7 @@ impl PortalBootstrapService {
                     permission_type::MANAGE_CONSUMER,
                     SYSTEM_PERMISSION_TARGET_ID
                 ),
-                permission_type_ids::MANAGE_CONSUMER,
+                permission_type::MANAGE_CONSUMER,
             ),
             (
                 format!(
@@ -152,11 +153,11 @@ impl PortalBootstrapService {
                     permission_type::MANAGE_APP_MASTER,
                     SYSTEM_PERMISSION_TARGET_ID
                 ),
-                permission_type_ids::MANAGE_APP_MASTER,
+                permission_type::MANAGE_APP_MASTER,
             ),
         ];
 
-        for (role_name, permission_id) in definitions {
+        for (role_name, permission_name) in definitions {
             let role_name = role_name.replace('|', crate::auth::role::ROLE_NAME_SEPARATOR);
             let role = RolePersistence::ensure_role(
                 &self.persistence,
@@ -173,7 +174,7 @@ impl PortalBootstrapService {
 
             let permission = PermissionPersistence::ensure_permission(
                 &self.persistence,
-                permission_id,
+                permission_name,
                 SYSTEM_PERMISSION_TARGET_ID,
                 "system",
             )

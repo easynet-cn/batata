@@ -24,6 +24,8 @@ use actix_web::{Error, HttpMessage, web};
 use futures::future::LocalBoxFuture;
 
 use crate::api::dto::{NewUserTokenAudit, UserDTO};
+use batata_common::datetime::{DateTimeExt, NaiveDateTimeExt};
+
 use crate::auth::permission::Identity;
 use crate::auth::token_rate_limiter::LIMITER;
 use crate::auth::token_scope::{TokenScope, scope_allows_request};
@@ -246,7 +248,7 @@ where
                     // Upstream `UserTokenService.authenticate` rejects tokens whose
                     // owner was disabled, so a disabled account cannot keep acting
                     // through a previously issued PAT.
-                    if !user.enabled {
+                    if !user.enabled.unwrap_or(true) {
                         return Err(actix_web::error::ErrorUnauthorized(
                             "User token owner is disabled",
                         ));
@@ -342,6 +344,19 @@ where
 
             match stored {
                 Some(token_model) => {
+                    if let Some(expires) = token_model.expires
+                        && expires.and_utc().timestamp_millis()
+                            <= batata_common::datetime::Utc::now().timestamp_millis()
+                    {
+                        return Err(actix_web::error::ErrorUnauthorized(
+                            "Consumer token expired",
+                        ));
+                    }
+                    if !LIMITER.try_acquire(&presented, token_model.rate_limit) {
+                        return Err(actix_web::error::ErrorTooManyRequests(
+                            "Too Many Requests, the flow is limited",
+                        ));
+                    }
                     let consumer = svc_ref
                         .get_consumer(token_model.consumer_id)
                         .await
@@ -429,7 +444,7 @@ async fn compat_admin_identity(
 ) -> Result<Identity, Error> {
     let username = match persistence {
         Some(persistence) => {
-            ServerConfigPersistence::get_server_config(&**persistence, "superAdmin")
+            ServerConfigPersistence::get_server_config(&**persistence, "superAdmin", "default")
                 .await
                 .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?
                 .map(|config| config.value)

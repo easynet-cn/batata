@@ -25,16 +25,18 @@ impl MigrationTrait for Migration {
                         ApolloRolePermission::PermissionId,
                         backend,
                     ))
+                    .col(bit(ApolloRolePermission::IsDeleted, None))
+                    .col(unsigned_big_int(ApolloRolePermission::DeletedAt, backend).default(0))
                     .col(string_len_default(
                         ApolloRolePermission::DataChangeCreatedBy,
                         64,
                         "default",
                     ))
                     .col(date_time(ApolloRolePermission::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloRolePermission::DataChangeLastModifiedBy,
-                        64,
-                    ))
+                    .col(
+                        string_len_null(ApolloRolePermission::DataChangeLastModifiedBy, 64)
+                            .default(""),
+                    )
                     .col(date_time_on_update(
                         ApolloRolePermission::DataChangeLastTime,
                     ))
@@ -50,6 +52,7 @@ impl MigrationTrait for Migration {
                     .col(ApolloRolePermission::RoleId)
                     .col(ApolloRolePermission::PermissionId)
                     .unique()
+                    .col(ApolloRolePermission::DeletedAt)
                     .if_not_exists()
                     .to_owned(),
             )
@@ -91,6 +94,8 @@ impl MigrationTrait for Migration {
 enum ApolloRolePermission {
     Table,
     Id,
+    IsDeleted,
+    DeletedAt,
     RoleId,
     PermissionId,
     DataChangeCreatedBy,

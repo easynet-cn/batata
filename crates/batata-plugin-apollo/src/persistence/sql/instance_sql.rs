@@ -23,6 +23,9 @@ impl InstanceSqlPersistence {
 
 impl From<StoredInstance> for apollo_instance::ActiveModel {
     fn from(instance: StoredInstance) -> Self {
+        let created_time = batata_common::datetime::from_millis(instance.data_change_created_time)
+            .unwrap_or_else(batata_common::datetime::default_utc)
+            .naive_utc();
         Self {
             id: if instance.id == 0 {
                 sea_orm::ActiveValue::NotSet
@@ -33,14 +36,15 @@ impl From<StoredInstance> for apollo_instance::ActiveModel {
             cluster_name: Set(instance.cluster_name),
             data_center: Set(instance.data_center),
             ip: Set(instance.ip),
-            data_change_created_time: Set(batata_common::datetime::from_millis(
-                instance.data_change_created_time,
-            )
-            .unwrap_or_else(batata_common::datetime::default_utc)
-            .naive_utc()),
-            data_change_last_time: Set(instance
-                .data_change_last_time
-                .and_then(|t| batata_common::datetime::from_millis(t).map(|dt| dt.naive_utc()))),
+            data_change_created_time: Set(created_time),
+            // Upstream `Instance.DataChange_LastTime` is NOT NULL; fall back
+            // to the creation timestamp for legacy stored records.
+            data_change_last_time: Set(Some(
+                instance
+                    .data_change_last_time
+                    .and_then(|t| batata_common::datetime::from_millis(t).map(|dt| dt.naive_utc()))
+                    .unwrap_or(created_time),
+            )),
         }
     }
 }

@@ -24,8 +24,8 @@ impl MigrationTrait for Migration {
                     .col(string_len_default(ApolloItem::Key, 128, "default"))
                     .col(signed_int(ApolloItem::Type, backend).default(0))
                     .col(long_text(ApolloItem::Value, backend))
-                    .col(string_len_null(ApolloItem::Comment, 1024))
-                    .col(signed_int(ApolloItem::LineNum, backend).default(0))
+                    .col(string_len_null(ApolloItem::Comment, 1024).default(""))
+                    .col(signed_int_null(ApolloItem::LineNum, backend).default(0))
                     .col(bit(ApolloItem::IsDeleted, None))
                     .col(unsigned_big_int(ApolloItem::DeletedAt, backend).default(0))
                     .col(string_len_default(
@@ -34,7 +34,7 @@ impl MigrationTrait for Migration {
                         "default",
                     ))
                     .col(date_time(ApolloItem::DataChangeCreatedTime))
-                    .col(string_len_null(ApolloItem::DataChangeLastModifiedBy, 64))
+                    .col(string_len_null(ApolloItem::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloItem::DataChangeLastTime))
                     .to_owned(),
             )

@@ -88,7 +88,7 @@ impl ConsumerAuditService {
     fn to_dto(model: &crate::entity::apollo_consumer_audit::Model) -> ConsumerAuditDTO {
         ConsumerAuditDTO {
             id: Some(model.id),
-            consumer_id: model.consumer_id,
+            consumer_id: model.consumer_id.unwrap_or(0),
             op_name: model.op_name.clone(),
             op_by: model.op_by.clone(),
             op_time: model.op_time.and_utc().to_rfc3339(),

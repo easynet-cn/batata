@@ -60,99 +60,6 @@ pub mod permission_type {
     pub const RELEASE_NAMESPACES_IN_CLUSTER: &str = "ReleaseNamespacesInCluster";
 }
 
-/// Numeric ids used by batata's `apollo_permission.permission_type` column.
-///
-/// Upstream stores the string directly; batata stores a stable id and maps it
-/// here, so every wire/application comparison goes through these helpers.
-pub mod permission_type_ids {
-    /// Create an application.
-    pub const CREATE_APPLICATION: i32 = 1;
-    /// Manage portal users.
-    pub const MANAGE_USERS: i32 = 2;
-    /// Manage application masters.
-    pub const MANAGE_APP_MASTER: i32 = 3;
-    /// Create a namespace.
-    pub const CREATE_NAMESPACE: i32 = 4;
-    /// Create a cluster.
-    pub const CREATE_CLUSTER: i32 = 5;
-    /// Assign a role.
-    pub const ASSIGN_ROLE: i32 = 6;
-    /// Modify one namespace.
-    pub const MODIFY_NAMESPACE: i32 = 7;
-    /// Release one namespace.
-    pub const RELEASE_NAMESPACE: i32 = 8;
-    /// Modify every namespace in a cluster.
-    pub const MODIFY_NAMESPACES_IN_CLUSTER: i32 = 9;
-    /// Release every namespace in a cluster.
-    pub const RELEASE_NAMESPACES_IN_CLUSTER: i32 = 10;
-    /// Delete a namespace.
-    pub const DELETE_NAMESPACE: i32 = 11;
-    /// Delete a cluster.
-    pub const DELETE_CLUSTER: i32 = 12;
-    /// Delete an application.
-    pub const DELETE_APPLICATION: i32 = 13;
-    /// Create a gray release branch.
-    pub const CREATE_GRAY_RELEASE: i32 = 14;
-    /// Merge a gray release branch.
-    pub const MERGE_GRAY_RELEASE: i32 = 15;
-    /// Delete a gray release branch.
-    pub const DELETE_GRAY_RELEASE: i32 = 16;
-    /// Manage open-platform consumers.
-    pub const MANAGE_CONSUMER: i32 = 17;
-}
-
-/// Maps an upstream permission name to its batata numeric id.
-pub fn permission_type_id(name: &str) -> Option<i32> {
-    use permission_type as p;
-    use permission_type_ids as id;
-    Some(match name {
-        p::CREATE_APPLICATION => id::CREATE_APPLICATION,
-        p::MANAGE_USERS => id::MANAGE_USERS,
-        p::MANAGE_APP_MASTER => id::MANAGE_APP_MASTER,
-        p::CREATE_NAMESPACE => id::CREATE_NAMESPACE,
-        p::CREATE_CLUSTER => id::CREATE_CLUSTER,
-        p::ASSIGN_ROLE => id::ASSIGN_ROLE,
-        p::MODIFY_NAMESPACE => id::MODIFY_NAMESPACE,
-        p::RELEASE_NAMESPACE => id::RELEASE_NAMESPACE,
-        p::MODIFY_NAMESPACES_IN_CLUSTER => id::MODIFY_NAMESPACES_IN_CLUSTER,
-        p::RELEASE_NAMESPACES_IN_CLUSTER => id::RELEASE_NAMESPACES_IN_CLUSTER,
-        p::DELETE_NAMESPACE => id::DELETE_NAMESPACE,
-        p::DELETE_CLUSTER => id::DELETE_CLUSTER,
-        p::DELETE_APPLICATION => id::DELETE_APPLICATION,
-        p::CREATE_GRAY_RELEASE => id::CREATE_GRAY_RELEASE,
-        p::MERGE_GRAY_RELEASE => id::MERGE_GRAY_RELEASE,
-        p::DELETE_GRAY_RELEASE => id::DELETE_GRAY_RELEASE,
-        p::MANAGE_CONSUMER => id::MANAGE_CONSUMER,
-        _ => return None,
-    })
-}
-
-/// Maps a batata numeric permission id back to its upstream name.
-pub fn permission_type_name(id: i32) -> Option<&'static str> {
-    use permission_type as p;
-    use permission_type_ids as type_id;
-    Some(match id {
-        type_id::CREATE_APPLICATION => p::CREATE_APPLICATION,
-        type_id::MANAGE_USERS => p::MANAGE_USERS,
-        type_id::MANAGE_APP_MASTER => p::MANAGE_APP_MASTER,
-        type_id::CREATE_NAMESPACE => p::CREATE_NAMESPACE,
-        type_id::CREATE_CLUSTER => p::CREATE_CLUSTER,
-        type_id::ASSIGN_ROLE => p::ASSIGN_ROLE,
-        type_id::MODIFY_NAMESPACE => p::MODIFY_NAMESPACE,
-        type_id::RELEASE_NAMESPACE => p::RELEASE_NAMESPACE,
-        type_id::MODIFY_NAMESPACES_IN_CLUSTER => p::MODIFY_NAMESPACES_IN_CLUSTER,
-        type_id::RELEASE_NAMESPACES_IN_CLUSTER => p::RELEASE_NAMESPACES_IN_CLUSTER,
-        type_id::DELETE_NAMESPACE => p::DELETE_NAMESPACE,
-        type_id::DELETE_CLUSTER => p::DELETE_CLUSTER,
-        type_id::DELETE_APPLICATION => p::DELETE_APPLICATION,
-        type_id::CREATE_GRAY_RELEASE => p::CREATE_GRAY_RELEASE,
-        type_id::MERGE_GRAY_RELEASE => p::MERGE_GRAY_RELEASE,
-        type_id::DELETE_GRAY_RELEASE => p::DELETE_GRAY_RELEASE,
-        type_id::MANAGE_CONSUMER => p::MANAGE_CONSUMER,
-        _ => return None,
-    })
-}
-
 /// The principal a request runs as.
 ///
 /// Upstream distinguishes two authenticated principals: a portal user (session
@@ -285,7 +192,7 @@ impl PermissionResolver {
                     continue;
                 };
 
-                if permission_type_name(permission.permission_type) != Some(permission_type) {
+                if permission.permission_type != permission_type {
                     continue;
                 }
 

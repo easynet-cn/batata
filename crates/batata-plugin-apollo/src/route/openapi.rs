@@ -2778,7 +2778,7 @@ async fn require_enabled_operator(
     operator: &str,
 ) -> Result<(), String> {
     match UserPersistence::get_user(data.get_ref(), operator).await {
-        Ok(Some(user)) if user.enabled => Ok(()),
+        Ok(Some(user)) if user.enabled.unwrap_or(true) => Ok(()),
         Ok(Some(_)) => Err("User is disabled".to_string()),
         Ok(None) => Err(format!("User not found: {operator}")),
         Err(error) => Err(error.to_string()),
@@ -3270,7 +3270,6 @@ async fn openapi_delete_admin_user_token(
 #[derive(Debug, Deserialize)]
 struct OpenServerConfigDeleteQuery {
     key: String,
-    #[allow(dead_code)]
     cluster: Option<String>,
     operator: Option<String>,
 }
@@ -3320,7 +3319,8 @@ async fn openapi_server_config_delete(
 ) -> impl Responder {
     let operator = query.operator.as_deref().unwrap_or("apollo");
     let service = ServerConfigService::new(data.get_ref().clone());
-    match service.delete(&query.key, operator).await {
+    let cluster = query.cluster.as_deref().unwrap_or("default");
+    match service.delete(&query.key, cluster, operator).await {
         Ok(_) => HttpResponse::Ok().finish(),
         Err(e) => HttpResponse::NotFound().json(ErrorResponse {
             status: 404,

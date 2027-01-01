@@ -20,18 +20,17 @@ impl MigrationTrait for Migration {
                             .auto_increment()
                             .primary_key(),
                     )
-                    .col(string_len_default(ApolloUserRole::UserId, 128, "default"))
+                    .col(string_len_null(ApolloUserRole::UserId, 128).default(""))
                     .col(unsigned_int_null(ApolloUserRole::RoleId, backend))
+                    .col(bit(ApolloUserRole::IsDeleted, None))
+                    .col(unsigned_big_int(ApolloUserRole::DeletedAt, backend).default(0))
                     .col(string_len_default(
                         ApolloUserRole::DataChangeCreatedBy,
                         64,
                         "default",
                     ))
                     .col(date_time(ApolloUserRole::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloUserRole::DataChangeLastModifiedBy,
-                        64,
-                    ))
+                    .col(string_len_null(ApolloUserRole::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloUserRole::DataChangeLastTime))
                     .to_owned(),
             )
@@ -45,6 +44,7 @@ impl MigrationTrait for Migration {
                     .col(ApolloUserRole::UserId)
                     .col(ApolloUserRole::RoleId)
                     .unique()
+                    .col(ApolloUserRole::DeletedAt)
                     .if_not_exists()
                     .to_owned(),
             )
@@ -86,6 +86,8 @@ impl MigrationTrait for Migration {
 enum ApolloUserRole {
     Table,
     Id,
+    IsDeleted,
+    DeletedAt,
     UserId,
     RoleId,
     DataChangeCreatedBy,

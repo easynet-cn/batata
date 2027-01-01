@@ -421,6 +421,9 @@ pub struct InstanceDTO {
 #[serde(rename_all = "camelCase")]
 /// Represents the `ServerConfigDTO` entity.
 pub struct ServerConfigDTO {
+    #[serde(default = "default_server_config_cluster")]
+    /// The `cluster` field.
+    pub cluster: String,
     /// The `key` field.
     pub key: String,
     /// The `value` field.
@@ -598,20 +601,23 @@ pub struct InstanceConfigDTO {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// The `id` field.
     pub id: Option<i64>,
+    #[serde(default)]
     /// The `instance_id` field.
-    pub instance_id: i64,
+    pub instance_id: Option<i64>,
     #[serde(default)]
     /// The `config_app_id` field.
     pub config_app_id: Option<String>,
-    /// The `namespace_name` field.
-    pub namespace_name: String,
-    /// The `cluster_name` field.
-    pub cluster_name: String,
+    #[serde(default = "default_config_cluster_name", alias = "clusterName")]
+    /// The `config_cluster_name` field.
+    pub config_cluster_name: String,
+    #[serde(default = "default_config_namespace_name", alias = "namespaceName")]
+    /// The `config_namespace_name` field.
+    pub config_namespace_name: String,
     /// The `release_key` field.
     pub release_key: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    /// The `configurations` field.
-    pub configurations: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The `release_delivery_time` field.
+    pub release_delivery_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// The `data_change_created_by` field.
     pub data_change_created_by: Option<String>,
@@ -642,6 +648,9 @@ pub struct AuditDTO {
     pub entity_name: String,
     /// The `entity_id` field.
     pub entity_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The `comment` field.
+    pub comment: Option<String>,
     /// The `op_name` field.
     pub op_name: String,
     /// The `op_time` field.
@@ -712,7 +721,7 @@ pub struct PermissionDTO {
     /// The `id` field.
     pub id: Option<i64>,
     /// The `permission_type` field.
-    pub permission_type: i32,
+    pub permission_type: String,
     /// The `target_id` field.
     pub target_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -827,6 +836,9 @@ pub struct FavoriteDTO {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// The `id` field.
     pub id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The `position` field.
+    pub position: Option<i32>,
     /// The `user_id` field.
     pub user_id: String,
     /// The `app_id` field.
@@ -1232,6 +1244,18 @@ pub struct ConsumerAuditDTO {
 /// Apollo uses Gson with `FieldNamingPolicy.IDENTITY`, so the wire key is the
 /// Java field name verbatim. Note that boolean fields keep their `is` prefix
 /// (`isPublic`), unlike Jackson bean properties.
+fn default_server_config_cluster() -> String {
+    "default".to_string()
+}
+
+fn default_config_cluster_name() -> String {
+    "default".to_string()
+}
+
+fn default_config_namespace_name() -> String {
+    "default".to_string()
+}
+
 #[cfg(test)]
 mod serde_naming_contract {
     use super::*;
@@ -1440,7 +1464,7 @@ mod serde_naming_contract {
             ),
             (
                 "PermissionDTO",
-                json!({"permissionType":1,"targetId":"t"}),
+                json!({"permissionType":"CreateApplication","targetId":"t"}),
                 true,
                 false,
             ),

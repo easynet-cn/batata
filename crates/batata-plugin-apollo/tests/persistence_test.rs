@@ -75,6 +75,7 @@ async fn suite(p: Arc<dyn ApolloPersistenceService>) {
             audit_key: "k1".into(),
             entity_name: "app".into(),
             entity_id: "1".into(),
+            comment: None,
             op_name: "create".into(),
             op_time: "2026-01-01T00:00:00".into(),
             op_by: "tester".into(),
@@ -173,9 +174,14 @@ async fn suite(p: Arc<dyn ApolloPersistenceService>) {
         "target1-{}",
         batata_common::datetime::Utc::now().timestamp_millis()
     );
-    let perm = PermissionPersistence::create_permission(&p, 1, &perm_target, "tester")
-        .await
-        .unwrap();
+    let perm = PermissionPersistence::create_permission(
+        &p,
+        batata_plugin_apollo::auth::permission::permission_type::CREATE_APPLICATION,
+        &perm_target,
+        "tester",
+    )
+    .await
+    .unwrap();
     assert!(perm.id > 0);
     assert!(
         !PermissionPersistence::list_permission_by_target(&p, &perm_target)
@@ -184,10 +190,13 @@ async fn suite(p: Arc<dyn ApolloPersistenceService>) {
             .is_empty()
     );
     assert!(
-        !PermissionPersistence::list_permission_by_type(&p, 1)
-            .await
-            .unwrap()
-            .is_empty()
+        !PermissionPersistence::list_permission_by_type(
+            &p,
+            batata_plugin_apollo::auth::permission::permission_type::CREATE_APPLICATION,
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
 
     let role = RolePersistence::create_role(
@@ -252,6 +261,7 @@ async fn suite(p: Arc<dyn ApolloPersistenceService>) {
     let fav = FavoritePersistence::create_favorite(
         &p,
         FavoriteDTO {
+            position: Some(10000),
             id: None,
             user_id: "u1".into(),
             app_id: "app1".into(),
@@ -276,6 +286,7 @@ async fn suite(p: Arc<dyn ApolloPersistenceService>) {
     let sc = ServerConfigPersistence::create_server_config(
         &p,
         ServerConfigDTO {
+            cluster: "default".into(),
             key: "sc1".into(),
             value: "v1".into(),
             comment: Some("c".into()),
@@ -287,7 +298,7 @@ async fn suite(p: Arc<dyn ApolloPersistenceService>) {
     .unwrap();
     assert!(sc.id > 0);
     assert!(
-        ServerConfigPersistence::get_server_config(&p, "sc1")
+        ServerConfigPersistence::get_server_config(&p, "sc1", "default")
             .await
             .unwrap()
             .is_some()
@@ -298,22 +309,22 @@ async fn suite(p: Arc<dyn ApolloPersistenceService>) {
             .unwrap()
             .is_empty()
     );
-    ServerConfigPersistence::update_server_config(&p, "sc1", "v2", "tester")
+    ServerConfigPersistence::update_server_config(&p, "sc1", "default", "v2", "tester")
         .await
         .unwrap();
     assert_eq!(
-        ServerConfigPersistence::get_server_config(&p, "sc1")
+        ServerConfigPersistence::get_server_config(&p, "sc1", "default")
             .await
             .unwrap()
             .unwrap()
             .value,
         "v2"
     );
-    ServerConfigPersistence::delete_server_config(&p, "sc1", "tester")
+    ServerConfigPersistence::delete_server_config(&p, "sc1", "default", "tester")
         .await
         .unwrap();
     assert!(
-        ServerConfigPersistence::get_server_config(&p, "sc1")
+        ServerConfigPersistence::get_server_config(&p, "sc1", "default")
             .await
             .unwrap()
             .is_none()
@@ -368,12 +379,12 @@ async fn suite(p: Arc<dyn ApolloPersistenceService>) {
         &p,
         InstanceConfigDTO {
             id: None,
-            config_app_id: None,
-            instance_id: 1,
-            namespace_name: "ns".into(),
-            cluster_name: "default".into(),
+            config_app_id: Some("x".into()),
+            instance_id: Some(1),
+            config_cluster_name: "default".into(),
+            config_namespace_name: "x".into(),
             release_key: "rk".into(),
-            configurations: Some("{}".into()),
+            release_delivery_time: None,
             data_change_created_by: Some("tester".into()),
             data_change_created_time: None,
             data_change_last_time: None,

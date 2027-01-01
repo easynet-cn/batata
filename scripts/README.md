@@ -656,7 +656,7 @@ seed rows. Scope follows protocol support, not DB naming:
 | Domain | Dialects | Structure | Seed / init data |
 |---|---|---|---|
 | `nacos` | `mysql`, `postgresql` | Nacos-domain tables, reusing `nacos_schema_diff`'s normalizer and 52-row ledger | `config_info` AI/internal groups, `ai_resource*`, `users`/`roles` key sets |
-| `apollo` | `mysql` only | `apollo_*` mapped to upstream PascalCase `ApolloConfigDB`+`ApolloPortalDB` via `apollo_schema_diff.py` (10 documented equivalence rules; other divergences surfaced for review) | upstream `ApolloConfigDB`+`ApolloPortalDB` keys mapped to `apollo_*` keys |
+| `apollo` | `mysql` only | `apollo_*` mapped to upstream PascalCase `ApolloConfigDB`+`ApolloPortalDB` via `apollo_schema_diff.py` (9 documented equivalence rules; other divergences surfaced for review) | upstream `ApolloConfigDB`+`ApolloPortalDB` keys mapped to `apollo_*` keys |
 | `consul` | none | skipped (in-memory/embedded store) | skipped |
 
 `apollo_schema_diff.py` pins both upstream MySQL DDL files by commit + SHA-256
@@ -664,9 +664,10 @@ in `docs/compat/apollo/conf/UPSTREAM_PIN.txt` (`--check-pinned` in `stage_check`
 `--check-upstream` for manual review, `--sync --commit <rev> --apollo-src <path>`
 for re-sync). It normalizes upstream PascalCase tables/columns/index columns to
 snake_case `apollo_*`, reuses `nacos_schema_diff`'s canonical type/default rules,
-and accepts only explicitly documented systematic differences (id widening,
-timestamp→datetime, bit→bool, portal soft-delete simplification, etc.); every
-other difference is reported as `UNLEDGERED_ADVISORY`. See
+and accepts only explicitly documented representation equivalences (id widening,
+timestamp→datetime, bit→bool, additive audit columns, prefix-index equivalence)
+plus exact enumerated additive Batata extensions; every other difference is
+reported as `UNLEDGERED_ADVISORY`. See
 [`docs/compat/apollo/schema-baseline.md`](../docs/compat/apollo/schema-baseline.md).
 
 The comparison is strictly **advisory**: `--advisory` and `--compare` always

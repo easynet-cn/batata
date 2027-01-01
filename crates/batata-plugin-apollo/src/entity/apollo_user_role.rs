@@ -8,6 +8,12 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = true)]
     /// The `id` field.
     pub id: i64,
+    /// The `is_deleted` field.
+    #[serde(default)]
+    pub is_deleted: bool,
+    /// The `deleted_at` field.
+    #[serde(default)]
+    pub deleted_at: i64,
     /// The `user_id` field.
     pub user_id: String,
     /// The `role_id` field.

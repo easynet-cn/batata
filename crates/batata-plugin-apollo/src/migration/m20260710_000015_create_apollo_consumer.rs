@@ -34,16 +34,15 @@ impl MigrationTrait for Migration {
                         500,
                         "default",
                     ))
+                    .col(bit(ApolloConsumer::IsDeleted, None))
+                    .col(unsigned_big_int(ApolloConsumer::DeletedAt, backend).default(0))
                     .col(string_len_default(
                         ApolloConsumer::DataChangeCreatedBy,
                         64,
                         "default",
                     ))
                     .col(date_time(ApolloConsumer::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloConsumer::DataChangeLastModifiedBy,
-                        64,
-                    ))
+                    .col(string_len_null(ApolloConsumer::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloConsumer::DataChangeLastTime))
                     .to_owned(),
             )
@@ -56,6 +55,7 @@ impl MigrationTrait for Migration {
                     .table(ApolloConsumer::Table)
                     .col(ApolloConsumer::AppId)
                     .unique()
+                    .col(ApolloConsumer::DeletedAt)
                     .if_not_exists()
                     .to_owned(),
             )
@@ -86,6 +86,8 @@ impl MigrationTrait for Migration {
 enum ApolloConsumer {
     Table,
     Id,
+    IsDeleted,
+    DeletedAt,
     AppId,
     Name,
     OrgId,

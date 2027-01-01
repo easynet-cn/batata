@@ -1,4 +1,3 @@
-use sea_orm::DatabaseBackend;
 use sea_orm_migration::prelude::*;
 
 use crate::migration::column_helper::{
@@ -27,12 +26,12 @@ impl MigrationTrait for Migration {
                     .col(string_len_default(ApolloNamespace::AppId, 64, "default"))
                     .col(string_len_default(
                         ApolloNamespace::ClusterName,
-                        500,
+                        32,
                         "default",
                     ))
                     .col(string_len_default(
                         ApolloNamespace::NamespaceName,
-                        500,
+                        32,
                         "default",
                     ))
                     .col(bit(ApolloNamespace::IsDeleted, None))
@@ -43,41 +42,26 @@ impl MigrationTrait for Migration {
                         "default",
                     ))
                     .col(date_time(ApolloNamespace::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloNamespace::DataChangeLastModifiedBy,
-                        64,
-                    ))
+                    .col(string_len_null(ApolloNamespace::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloNamespace::DataChangeLastTime))
                     .to_owned(),
             )
             .await?;
 
-        // Composite unique index: MySQL requires a prefix length (cluster_name(128)) to keep the
-        // index within the 3072-byte limit.
-        // PostgreSQL/SQLite do not support prefix-length syntax, so the full columns are used.
-        match backend {
-            DatabaseBackend::MySql => {
-                manager.get_connection().execute_unprepared(
-                    "CREATE UNIQUE INDEX uk_apollo_ns_appid_clustername_namespacename_deletedat ON apollo_namespace (app_id, cluster_name(128), namespace_name(128), deleted_at)"
-                ).await?;
-            }
-            _ => {
-                manager
-                    .create_index(
-                        Index::create()
-                            .name("uk_apollo_ns_appid_clustername_namespacename_deletedat")
-                            .table(ApolloNamespace::Table)
-                            .col(ApolloNamespace::AppId)
-                            .col(ApolloNamespace::ClusterName)
-                            .col(ApolloNamespace::NamespaceName)
-                            .col(ApolloNamespace::DeletedAt)
-                            .unique()
-                            .if_not_exists()
-                            .to_owned(),
-                    )
-                    .await?;
-            }
-        }
+        manager
+            .create_index(
+                Index::create()
+                    .name("uk_apollo_namespace_appid_clustername_namespacename_deletedat")
+                    .table(ApolloNamespace::Table)
+                    .col(ApolloNamespace::AppId)
+                    .col(ApolloNamespace::ClusterName)
+                    .col(ApolloNamespace::NamespaceName)
+                    .col(ApolloNamespace::DeletedAt)
+                    .unique()
+                    .if_not_exists()
+                    .to_owned(),
+            )
+            .await?;
 
         manager
             .create_index(

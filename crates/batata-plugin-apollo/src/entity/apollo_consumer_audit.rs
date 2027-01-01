@@ -9,7 +9,15 @@ pub struct Model {
     /// The `id` field.
     pub id: i64,
     /// The `consumer_id` field.
-    pub consumer_id: i64,
+    /// The `consumer_id` field.
+    #[serde(default)]
+    pub consumer_id: Option<i64>,
+    /// The `method` field.
+    #[serde(default)]
+    pub method: String,
+    /// The `uri` field.
+    #[serde(default)]
+    pub uri: String,
     /// The `op_name` field.
     pub op_name: String,
     /// The `op_time` field.

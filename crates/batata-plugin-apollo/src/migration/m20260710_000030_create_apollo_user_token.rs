@@ -49,10 +49,7 @@ impl MigrationTrait for Migration {
                         "default",
                     ))
                     .col(date_time(ApolloUserToken::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloUserToken::DataChangeLastModifiedBy,
-                        64,
-                    ))
+                    .col(string_len_null(ApolloUserToken::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloUserToken::DataChangeLastTime))
                     .to_owned(),
             )

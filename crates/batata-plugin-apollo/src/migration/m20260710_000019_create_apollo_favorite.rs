@@ -22,16 +22,21 @@ impl MigrationTrait for Migration {
                     )
                     .col(string_len_default(ApolloFavorite::UserId, 32, "default"))
                     .col(string_len_default(ApolloFavorite::AppId, 64, "default"))
+                    .col(
+                        ColumnDef::new(ApolloFavorite::Position)
+                            .integer()
+                            .not_null()
+                            .default(10000),
+                    )
+                    .col(bit(ApolloFavorite::IsDeleted, None))
+                    .col(unsigned_big_int(ApolloFavorite::DeletedAt, backend).default(0))
                     .col(string_len_default(
                         ApolloFavorite::DataChangeCreatedBy,
                         64,
                         "default",
                     ))
                     .col(date_time(ApolloFavorite::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloFavorite::DataChangeLastModifiedBy,
-                        64,
-                    ))
+                    .col(string_len_null(ApolloFavorite::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloFavorite::DataChangeLastTime))
                     .to_owned(),
             )
@@ -45,6 +50,7 @@ impl MigrationTrait for Migration {
                     .col(ApolloFavorite::UserId)
                     .col(ApolloFavorite::AppId)
                     .unique()
+                    .col(ApolloFavorite::DeletedAt)
                     .if_not_exists()
                     .to_owned(),
             )
@@ -86,8 +92,11 @@ impl MigrationTrait for Migration {
 enum ApolloFavorite {
     Table,
     Id,
+    IsDeleted,
+    DeletedAt,
     UserId,
     AppId,
+    Position,
     DataChangeCreatedBy,
     DataChangeCreatedTime,
     DataChangeLastModifiedBy,

@@ -67,13 +67,13 @@ impl InstanceConfigService {
             id: Some(model.id),
             instance_id: model.instance_id,
             config_app_id: Some(model.config_app_id.clone()),
-            namespace_name: model.namespace_name.clone(),
-            cluster_name: model.cluster_name.clone(),
+            config_cluster_name: model.config_cluster_name.clone(),
+            config_namespace_name: model.config_namespace_name.clone(),
             release_key: model.release_key.clone(),
-            configurations: model.configurations.clone(),
+            release_delivery_time: model.release_delivery_time.map(|t| t.format_apollo()),
             data_change_created_by: Some(model.data_change_created_by.clone()),
             data_change_created_time: Some(model.data_change_created_time.format_apollo()),
-            data_change_last_time: model.data_change_last_time.map(|t| t.format_apollo()),
+            data_change_last_time: Some(model.data_change_last_time.format_apollo()),
         }
     }
 }

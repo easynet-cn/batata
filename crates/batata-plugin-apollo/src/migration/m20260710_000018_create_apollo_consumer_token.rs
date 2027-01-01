@@ -22,16 +22,30 @@ impl MigrationTrait for Migration {
                     )
                     .col(unsigned_int_null(ApolloConsumerToken::ConsumerId, backend))
                     .col(string_len_default(ApolloConsumerToken::Token, 128, ""))
+                    .col(
+                        ColumnDef::new(ApolloConsumerToken::Expires)
+                            .date_time()
+                            .not_null()
+                            .default("2099-01-01 00:00:00"),
+                    )
+                    .col(
+                        ColumnDef::new(ApolloConsumerToken::RateLimit)
+                            .integer()
+                            .not_null()
+                            .default(0),
+                    )
+                    .col(bit(ApolloConsumerToken::IsDeleted, None))
+                    .col(unsigned_big_int(ApolloConsumerToken::DeletedAt, backend).default(0))
                     .col(string_len_default(
                         ApolloConsumerToken::DataChangeCreatedBy,
                         64,
                         "default",
                     ))
                     .col(date_time(ApolloConsumerToken::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloConsumerToken::DataChangeLastModifiedBy,
-                        64,
-                    ))
+                    .col(
+                        string_len_null(ApolloConsumerToken::DataChangeLastModifiedBy, 64)
+                            .default(""),
+                    )
                     .col(date_time_on_update(ApolloConsumerToken::DataChangeLastTime))
                     .to_owned(),
             )
@@ -44,6 +58,7 @@ impl MigrationTrait for Migration {
                     .table(ApolloConsumerToken::Table)
                     .col(ApolloConsumerToken::Token)
                     .unique()
+                    .col(ApolloConsumerToken::DeletedAt)
                     .if_not_exists()
                     .to_owned(),
             )
@@ -74,8 +89,12 @@ impl MigrationTrait for Migration {
 enum ApolloConsumerToken {
     Table,
     Id,
+    IsDeleted,
+    DeletedAt,
     ConsumerId,
     Token,
+    Expires,
+    RateLimit,
     DataChangeCreatedBy,
     DataChangeCreatedTime,
     DataChangeLastModifiedBy,

@@ -22,14 +22,10 @@ impl MigrationTrait for Migration {
                     )
                     .col(long_text(ApolloCommit::ChangeSets, backend))
                     .col(string_len_default(ApolloCommit::AppId, 64, "default"))
-                    .col(string_len_default(
-                        ApolloCommit::ClusterName,
-                        500,
-                        "default",
-                    ))
+                    .col(string_len_default(ApolloCommit::ClusterName, 32, "default"))
                     .col(string_len_default(
                         ApolloCommit::NamespaceName,
-                        500,
+                        32,
                         "default",
                     ))
                     .col(string_len_null(ApolloCommit::Comment, 500))
@@ -41,7 +37,7 @@ impl MigrationTrait for Migration {
                         "default",
                     ))
                     .col(date_time(ApolloCommit::DataChangeCreatedTime))
-                    .col(string_len_null(ApolloCommit::DataChangeLastModifiedBy, 64))
+                    .col(string_len_null(ApolloCommit::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloCommit::DataChangeLastTime))
                     .to_owned(),
             )

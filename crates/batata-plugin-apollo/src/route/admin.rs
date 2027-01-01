@@ -1187,7 +1187,7 @@ async fn delete_server_config(
         .clone()
         .unwrap_or_else(|| "admin".to_string());
     let service = ServerConfigService::new(data.get_ref().clone());
-    match service.delete(&query.key, &operator).await {
+    match service.delete(&query.key, &query.cluster, &operator).await {
         Ok(_) => HttpResponse::Ok().finish(),
         Err(e) => HttpResponse::NotFound().json(ErrorResponse {
             status: 404,
@@ -1201,7 +1201,7 @@ async fn delete_server_config(
 #[derive(Debug, serde::Deserialize)]
 struct DeleteServerConfigQuery {
     key: String,
-    #[allow(dead_code)]
+    #[serde(default = "default_server_config_cluster")]
     cluster: String,
     operator: Option<String>,
 }
@@ -1563,7 +1563,7 @@ async fn instances_by_namespace_count(
     };
     let count = all
         .iter()
-        .map(|c| c.instance_id)
+        .filter_map(|c| c.instance_id)
         .collect::<std::collections::HashSet<_>>()
         .len();
     HttpResponse::Ok().json(serde_json::json!({ "count": count }))
@@ -1625,7 +1625,7 @@ async fn with_instances(
             .collect();
     let mut out = Vec::with_capacity(configs.len());
     for c in configs {
-        let instance = instance_map.get(&c.instance_id);
+        let instance = c.instance_id.and_then(|id| instance_map.get(&id));
         out.push(serde_json::json!({
             "instance": instance.as_ref().map(|i| serde_json::json!({
                 "appId": i.app_id,
@@ -1633,10 +1633,11 @@ async fn with_instances(
                 "dataCenter": i.data_center,
                 "ip": i.ip,
             })),
-            "configAppId": c.config_app_id.clone().unwrap_or_default(),
-            "namespaceName": c.namespace_name,
-            "clusterName": c.cluster_name,
+            "configAppId": c.config_app_id.clone().unwrap_or_else(|| "default".to_string()),
+            "configClusterName": c.config_cluster_name,
+            "configNamespaceName": c.config_namespace_name,
             "releaseKey": c.release_key,
+            "releaseDeliveryTime": c.release_delivery_time.clone(),
             "fetchTime": c.data_change_last_time.clone(),
         }));
     }
@@ -2740,13 +2741,13 @@ async fn update_user_enabled(
 
     match UserPersistence::get_user(data.get_ref(), username).await {
         Ok(Some(mut user)) => {
-            user.enabled = enabled;
+            user.enabled = Some(enabled);
             let dto = UserDTO {
                 id: Some(user.id),
                 username: user.username.clone(),
                 password: String::new(),
                 email: Some(user.email.clone()),
-                enabled: user.enabled,
+                enabled: user.enabled.unwrap_or(true),
                 data_change_created_by: None,
                 data_change_created_time: None,
             };
@@ -2784,10 +2785,10 @@ async fn init_app_permission(
     // Upstream initializes CreateNamespace/CreateCluster/AssignRole for the app.
     // Keep the legacy `App+<appId>` target as well for older batata clients.
     let types = [
-        crate::auth::permission::permission_type_ids::CREATE_NAMESPACE,
-        crate::auth::permission::permission_type_ids::CREATE_CLUSTER,
-        crate::auth::permission::permission_type_ids::ASSIGN_ROLE,
-        crate::auth::permission::permission_type_ids::MANAGE_APP_MASTER,
+        crate::auth::permission::permission_type::CREATE_NAMESPACE,
+        crate::auth::permission::permission_type::CREATE_CLUSTER,
+        crate::auth::permission::permission_type::ASSIGN_ROLE,
+        crate::auth::permission::permission_type::MANAGE_APP_MASTER,
     ];
     for target_id in [app_id.clone(), format!("App+{}", app_id)] {
         for pt in types {
@@ -2803,14 +2804,14 @@ async fn get_app_permissions(
     path: web::Path<(String, String)>,
 ) -> impl Responder {
     let (app_id, permission_type) = path.into_inner();
-    let pt = permission_type.parse::<i32>().unwrap_or(0);
+
     let service = PermissionService::new(data.get_ref().clone());
     let target_id = format!("App+{}", app_id);
     match service.list_by_target(&target_id).await {
         Ok(perms) => {
             let filtered: Vec<_> = perms
                 .into_iter()
-                .filter(|p| p.permission_type == pt)
+                .filter(|p| p.permission_type == permission_type)
                 .collect();
             HttpResponse::Ok().json(filtered)
         }
@@ -3230,4 +3231,8 @@ pub fn configure_admin_routes(cfg: &mut actix_web::web::ServiceConfig) {
         web::resource("/apps/{app_id}/permissions/{permission_type}").wrap(crate::middleware::auth::AdminAuthMiddleware::new())
             .route(web::get().to(get_app_permissions))
     );
+}
+
+fn default_server_config_cluster() -> String {
+    "default".to_string()
 }

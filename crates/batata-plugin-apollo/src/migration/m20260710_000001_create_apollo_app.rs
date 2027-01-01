@@ -34,7 +34,7 @@ impl MigrationTrait for Migration {
                         "default",
                     ))
                     .col(date_time(ApolloApp::DataChangeCreatedTime))
-                    .col(string_len_null(ApolloApp::DataChangeLastModifiedBy, 64))
+                    .col(string_len_null(ApolloApp::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloApp::DataChangeLastTime))
                     .to_owned(),
             )

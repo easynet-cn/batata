@@ -20,8 +20,8 @@ impl MigrationTrait for Migration {
                             .auto_increment()
                             .primary_key(),
                     )
-                    .col(string_len_default(ApolloReleaseMessage::Message, 256, ""))
-                    .col(date_time(ApolloReleaseMessage::DataChangeCreatedTime))
+                    .col(string_len_default(ApolloReleaseMessage::Message, 1024, ""))
+                    .col(date_time(ApolloReleaseMessage::DataChangeLastTime))
                     .to_owned(),
             )
             .await?;
@@ -29,13 +29,35 @@ impl MigrationTrait for Migration {
         manager
             .create_index(
                 Index::create()
-                    .name("idx_apollo_release_message_createdtime")
+                    .name("idx_apollo_release_message_datachangelasttime")
                     .table(ApolloReleaseMessage::Table)
-                    .col(ApolloReleaseMessage::DataChangeCreatedTime)
+                    .col(ApolloReleaseMessage::DataChangeLastTime)
                     .if_not_exists()
                     .to_owned(),
             )
             .await?;
+
+        // Upstream `ReleaseMessage` indexes `Message(191)` to stay inside the
+        // MySQL 3072-byte key limit on varchar(1024); PG/SQLite use the full column.
+        match backend {
+            sea_orm::DatabaseBackend::MySql => {
+                manager.get_connection().execute_unprepared(
+                    "CREATE INDEX idx_apollo_release_message_message ON apollo_release_message (message(191))"
+                ).await?;
+            }
+            _ => {
+                manager
+                    .create_index(
+                        Index::create()
+                            .name("idx_apollo_release_message_message")
+                            .table(ApolloReleaseMessage::Table)
+                            .col(ApolloReleaseMessage::Message)
+                            .if_not_exists()
+                            .to_owned(),
+                    )
+                    .await?;
+            }
+        }
 
         Ok(())
     }
@@ -52,5 +74,5 @@ enum ApolloReleaseMessage {
     Table,
     Id,
     Message,
-    DataChangeCreatedTime,
+    DataChangeLastTime,
 }

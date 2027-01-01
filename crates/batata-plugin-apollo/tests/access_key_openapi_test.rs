@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use actix_web::{App, http::StatusCode, test, web};
 use batata_plugin_apollo::api::dto::{AccessKeyDTO, ConsumerDTO, RoleDTO, UserDTO};
-use batata_plugin_apollo::auth::permission::permission_type_ids;
+use batata_plugin_apollo::auth::permission::permission_type;
 use batata_plugin_apollo::model::config::AuthConfig;
 use batata_plugin_apollo::persistence::traits::{
     AccessKeyPersistence, ApolloPersistenceService, ConsumerPersistence, ConsumerRolePersistence,
@@ -64,7 +64,7 @@ async fn make_consumer_with_app_admin(
     .unwrap();
     let permission = PermissionPersistence::create_permission(
         &p,
-        permission_type_ids::ASSIGN_ROLE,
+        permission_type::ASSIGN_ROLE,
         app_id,
         "tester",
     )

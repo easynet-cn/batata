@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use actix_web::{App, http::StatusCode, test, web};
 use batata_plugin_apollo::api::dto::{AppDTO, AppNamespaceDTO, ConsumerDTO, RoleDTO};
-use batata_plugin_apollo::auth::permission::permission_type_ids;
+use batata_plugin_apollo::auth::permission::permission_type;
 use batata_plugin_apollo::model::config::AuthConfig;
 use batata_plugin_apollo::persistence::traits::{
     ApolloPersistenceService, AppNamespacePersistence, ConsumerPersistence,
@@ -291,7 +291,7 @@ async fn consumer_create_namespace_role_controls_missing_namespaces_post() {
     .unwrap();
     let permission = PermissionPersistence::create_permission(
         &p,
-        permission_type_ids::CREATE_NAMESPACE,
+        permission_type::CREATE_NAMESPACE,
         &app_id,
         "tester",
     )

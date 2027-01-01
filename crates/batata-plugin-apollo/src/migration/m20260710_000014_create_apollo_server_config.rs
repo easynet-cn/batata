@@ -22,21 +22,28 @@ impl MigrationTrait for Migration {
                     )
                     .col(string_len_default(ApolloServerConfig::Key, 64, "default"))
                     .col(string_len_default(
+                        ApolloServerConfig::Cluster,
+                        32,
+                        "default",
+                    ))
+                    .col(string_len_default(
                         ApolloServerConfig::Value,
                         2048,
                         "default",
                     ))
-                    .col(string_len_null(ApolloServerConfig::Comment, 1024))
+                    .col(string_len_null(ApolloServerConfig::Comment, 1024).default(""))
+                    .col(bit(ApolloServerConfig::IsDeleted, None))
+                    .col(unsigned_big_int(ApolloServerConfig::DeletedAt, backend).default(0))
                     .col(string_len_default(
                         ApolloServerConfig::DataChangeCreatedBy,
                         64,
                         "default",
                     ))
                     .col(date_time(ApolloServerConfig::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloServerConfig::DataChangeLastModifiedBy,
-                        64,
-                    ))
+                    .col(
+                        string_len_null(ApolloServerConfig::DataChangeLastModifiedBy, 64)
+                            .default(""),
+                    )
                     .col(date_time_on_update(ApolloServerConfig::DataChangeLastTime))
                     .to_owned(),
             )
@@ -45,9 +52,11 @@ impl MigrationTrait for Migration {
         manager
             .create_index(
                 Index::create()
-                    .name("uk_apollo_server_config_key_deletedat")
+                    .name("uk_apollo_server_config_key_cluster_deletedat")
                     .table(ApolloServerConfig::Table)
                     .col(ApolloServerConfig::Key)
+                    .col(ApolloServerConfig::Cluster)
+                    .col(ApolloServerConfig::DeletedAt)
                     .unique()
                     .if_not_exists()
                     .to_owned(),
@@ -79,7 +88,10 @@ impl MigrationTrait for Migration {
 enum ApolloServerConfig {
     Table,
     Id,
+    IsDeleted,
+    DeletedAt,
     Key,
+    Cluster,
     Value,
     Comment,
     DataChangeCreatedBy,

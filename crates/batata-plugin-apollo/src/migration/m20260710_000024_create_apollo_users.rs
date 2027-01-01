@@ -21,16 +21,21 @@ impl MigrationTrait for Migration {
                             .primary_key(),
                     )
                     .col(string_len_default(ApolloUsers::Username, 64, "default"))
-                    .col(string_len_default(ApolloUsers::Password, 64, "default"))
-                    .col(string_len_default(ApolloUsers::Email, 256, "default"))
-                    .col(bit(ApolloUsers::Enabled, None))
+                    .col(string_len_default(ApolloUsers::Password, 512, "default"))
+                    .col(string_len_default(ApolloUsers::Email, 64, "default"))
+                    .col(ColumnDef::new(ApolloUsers::Enabled).boolean().null())
+                    .col(string_len_default(
+                        ApolloUsers::UserDisplayName,
+                        512,
+                        "default",
+                    ))
                     .col(string_len_default(
                         ApolloUsers::DataChangeCreatedBy,
                         64,
                         "default",
                     ))
                     .col(date_time(ApolloUsers::DataChangeCreatedTime))
-                    .col(string_len_null(ApolloUsers::DataChangeLastModifiedBy, 64))
+                    .col(string_len_null(ApolloUsers::DataChangeLastModifiedBy, 64).default(""))
                     .col(date_time_on_update(ApolloUsers::DataChangeLastTime))
                     .to_owned(),
             )
@@ -39,21 +44,10 @@ impl MigrationTrait for Migration {
         manager
             .create_index(
                 Index::create()
-                    .name("uk_apollo_users_username_deletedat")
+                    .name("uk_apollo_users_username")
                     .table(ApolloUsers::Table)
                     .col(ApolloUsers::Username)
                     .unique()
-                    .if_not_exists()
-                    .to_owned(),
-            )
-            .await?;
-
-        manager
-            .create_index(
-                Index::create()
-                    .name("idx_apollo_users_datachange_lasttime")
-                    .table(ApolloUsers::Table)
-                    .col(ApolloUsers::DataChangeLastTime)
                     .if_not_exists()
                     .to_owned(),
             )
@@ -77,6 +71,7 @@ enum ApolloUsers {
     Password,
     Email,
     Enabled,
+    UserDisplayName,
     DataChangeCreatedBy,
     DataChangeCreatedTime,
     DataChangeLastModifiedBy,

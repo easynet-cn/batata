@@ -110,7 +110,10 @@ impl InstanceService {
     /// (`appId`, `instanceAppId`, `clusterName`, `namespaceName`, `dataCenter`,
     /// `ip`, `releaseKey`, `releaseId`).
     async fn to_open_instance(&self, cfg: apollo_instance_config::Model) -> OpenInstanceDTO {
-        let instance = self.resolve_instance(cfg.instance_id).await;
+        let instance = match cfg.instance_id {
+            Some(id) => self.resolve_instance(id).await,
+            None => None,
+        };
         let (ip, data_center, instance_app_id) = match instance {
             Some(i) => (i.ip, i.data_center, i.app_id),
             None => (String::new(), String::new(), cfg.config_app_id.clone()),
@@ -118,15 +121,15 @@ impl InstanceService {
         OpenInstanceDTO {
             app_id: cfg.config_app_id.clone(),
             instance_app_id,
-            cluster_name: cfg.cluster_name.clone(),
-            namespace_name: cfg.namespace_name.clone(),
+            cluster_name: cfg.config_cluster_name.clone(),
+            namespace_name: cfg.config_namespace_name.clone(),
             data_center: Some(data_center),
             ip,
             release_key: Some(cfg.release_key.clone()),
             release_id: None,
-            last_modified_time: cfg
-                .data_change_last_time
-                .map(|ts| format_timestamp(batata_common::datetime::utc(ts))),
+            last_modified_time: Some(format_timestamp(batata_common::datetime::utc(
+                cfg.data_change_last_time,
+            ))),
         }
     }
 

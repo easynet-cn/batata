@@ -52,10 +52,10 @@ impl MigrationTrait for Migration {
                         "default",
                     ))
                     .col(date_time(ApolloReleaseHistory::DataChangeCreatedTime))
-                    .col(string_len_null(
-                        ApolloReleaseHistory::DataChangeLastModifiedBy,
-                        64,
-                    ))
+                    .col(
+                        string_len_null(ApolloReleaseHistory::DataChangeLastModifiedBy, 64)
+                            .default(""),
+                    )
                     .col(date_time_on_update(
                         ApolloReleaseHistory::DataChangeLastTime,
                     ))

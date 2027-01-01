@@ -8,10 +8,22 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = true)]
     /// The `id` field.
     pub id: i64,
+    /// The `is_deleted` field.
+    #[serde(default)]
+    pub is_deleted: bool,
+    /// The `deleted_at` field.
+    #[serde(default)]
+    pub deleted_at: i64,
     /// The `consumer_id` field.
     pub consumer_id: i64,
     /// The `token` field.
     pub token: String,
+    /// The `expires` field.
+    #[serde(default, with = "batata_common::datetime::naive_serde::option")]
+    pub expires: Option<TimeDateTime>,
+    /// The `rate_limit` field.
+    #[serde(default)]
+    pub rate_limit: i32,
     /// The `data_change_created_by` field.
     pub data_change_created_by: String,
     /// The `data_change_created_time` field.

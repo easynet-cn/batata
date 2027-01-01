@@ -47,6 +47,7 @@ async fn audit_logs_returns_paged_envelope() {
             audit_key: "k1".into(),
             entity_name: "app".into(),
             entity_id: "1".into(),
+            comment: None,
             op_name: "create".into(),
             op_time: "2026-01-01T00:00:00".into(),
             op_by: "tester".into(),

@@ -557,7 +557,8 @@ def compare(domain: str, dialect: str, upstream: dict, batata: dict,
         result["rule_counts"] = apollo["rule_counts"]
         result["schema_scope"] = (
             "mapped apollo_* structure (upstream ConfigDB+PortalDB -> snake_case; "
-            "10 documented equivalence rules; other divergences listed as UNLEDGERED_ADVISORY)"
+            f"{len(asd.ACCEPTED_RULES)} documented equivalence rules; "
+            "other divergences listed as UNLEDGERED_ADVISORY)"
         )
         result["seed_findings"] = _compare_apollo_seed(dialect, upstream, batata)
     return result
@@ -629,12 +630,24 @@ def _compare_apollo_seed(dialect: str, upstream: dict, batata: dict) -> list[dic
         u = set(uk.get(key, [])) if bt_table != "apollo_server_config" else (up_cfg | up_portal)
         b = set(bk.get(f"{bt_table}.{bt_col}", []))
         if u != b:
+            classification = "SEED_SKEW_NEEDS_REVIEW"
+            if (up_table == "Authorities" and bt_table == "apollo_authorities"
+                    and bt_col == "authority"):
+                # Batata's portal RBAC seeds ROLE_USER/ROLE_ADMIN/
+                # ROLE_SUPER_ADMIN in addition to upstream's ROLE_user
+                # (CI-matched on MySQL). Only those exact extra authorities
+                # are accepted; any missing upstream authority is a review item.
+                b_lower = {x.lower() for x in b}
+                extra = b - u
+                if ({x.lower() for x in u} <= b_lower and
+                        extra <= {"ROLE_USER", "ROLE_ADMIN", "ROLE_SUPER_ADMIN"}):
+                    classification = "EXPECTED_BATATA_RBAC_SEED_EXTENSION"
             out.append({
                 "kind": "apollo_seed_key_set",
                 "subject": f"{up_db}.{up_table}.{up_col} -> {bt_table}.{bt_col}",
                 "detail": f"upstream-only {sorted(u - b)[:8]} ({len(u - b)}); "
                           f"batata-only {sorted(b - u)[:8]} ({len(b - u)})",
-                "classification": "SEED_SKEW_NEEDS_REVIEW",
+                "classification": classification,
             })
     return out
 
@@ -900,6 +913,20 @@ def self_test() -> int:
     _record(results, "mutant: Apollo width narrowing is unledgered",
             any(f["kind"] == "type" and f["subject"] == "apollo_app.app_id"
                 for f in apollo_bad_rep["schema_findings"]))
+    auth_seed = {"ApolloPortalDB.Authorities.Authority": ["ROLE_user"]}
+    auth_ok = _compare_apollo_seed("mysql", {"key_sets": auth_seed},
+                                   {"key_sets": {"apollo_authorities.authority":
+                                                 ["ROLE_USER", "ROLE_ADMIN",
+                                                  "ROLE_SUPER_ADMIN"]}})
+    _record(results, "Apollo additive admin authorities are an expected seed extension",
+            len(auth_ok) == 1
+            and auth_ok[0]["classification"] == "EXPECTED_BATATA_RBAC_SEED_EXTENSION")
+    auth_bad = _compare_apollo_seed("mysql", {"key_sets": auth_seed},
+                                    {"key_sets": {"apollo_authorities.authority":
+                                                  ["ROLE_ADMIN"]}})
+    _record(results, "mutant: missing upstream authority stays NEEDS_REVIEW",
+            len(auth_bad) == 1
+            and auth_bad[0]["classification"] == "SEED_SKEW_NEEDS_REVIEW")
     merged = _merge_snapshots([
         {"tables": {"App": {"cols": {}, "idx": []},
                     "ServerConfig": {"cols": {"Cluster": {}}, "idx": []}},

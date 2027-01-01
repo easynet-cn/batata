@@ -23,6 +23,10 @@ impl AccessKeySqlPersistence {
 
 impl From<StoredAccessKey> for apollo_access_key::ActiveModel {
     fn from(access_key: StoredAccessKey) -> Self {
+        let created_time =
+            batata_common::datetime::from_millis(access_key.data_change_created_time)
+                .unwrap_or_else(batata_common::datetime::default_utc)
+                .naive_utc();
         Self {
             id: if access_key.id == 0 {
                 sea_orm::ActiveValue::NotSet
@@ -36,15 +40,16 @@ impl From<StoredAccessKey> for apollo_access_key::ActiveModel {
             is_deleted: Set(access_key.is_deleted),
             deleted_at: Set(access_key.deleted_at),
             data_change_created_by: Set(access_key.data_change_created_by),
-            data_change_created_time: Set(batata_common::datetime::from_millis(
-                access_key.data_change_created_time,
-            )
-            .unwrap_or_else(batata_common::datetime::default_utc)
-            .naive_utc()),
+            data_change_created_time: Set(created_time),
             data_change_last_modified_by: Set(access_key.data_change_last_modified_by),
-            data_change_last_time: Set(access_key
-                .data_change_last_time
-                .and_then(|t| batata_common::datetime::from_millis(t).map(|dt| dt.naive_utc()))),
+            // Upstream `AccessKey.DataChange_LastTime` is NOT NULL; fall back
+            // to the creation timestamp for legacy stored records.
+            data_change_last_time: Set(Some(
+                access_key
+                    .data_change_last_time
+                    .and_then(|t| batata_common::datetime::from_millis(t).map(|dt| dt.naive_utc()))
+                    .unwrap_or(created_time),
+            )),
         }
     }
 }
@@ -113,9 +118,16 @@ impl AccessKeyPersistence for AccessKeySqlPersistence {
         let mut active_model: apollo_access_key::ActiveModel = existing.into();
         active_model.is_enabled = Set(access_key.is_enabled);
         active_model.data_change_last_modified_by = Set(access_key.data_change_last_modified_by);
-        active_model.data_change_last_time = Set(access_key
-            .data_change_last_time
-            .and_then(|t| batata_common::datetime::from_millis(t).map(|dt| dt.naive_utc())));
+        active_model.data_change_last_time = Set(Some(
+            access_key
+                .data_change_last_time
+                .and_then(|t| batata_common::datetime::from_millis(t).map(|dt| dt.naive_utc()))
+                .unwrap_or_else(|| {
+                    batata_common::datetime::from_millis(access_key.data_change_created_time)
+                        .unwrap_or_else(batata_common::datetime::default_utc)
+                        .naive_utc()
+                }),
+        ));
 
         let updated = active_model.update(&self.db).await?;
         Ok(updated.into())

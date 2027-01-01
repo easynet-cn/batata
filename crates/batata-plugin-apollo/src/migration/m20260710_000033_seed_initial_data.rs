@@ -49,7 +49,7 @@ async fn seed_server_config<C: ConnectionTrait>(
             DatabaseBackend::MySql => {
                 conn.execute_raw(Statement::from_sql_and_values(
                     backend,
-                    r#"INSERT IGNORE INTO `apollo_server_config` (`key`, `value`, `comment`, `data_change_created_by`) VALUES (?, ?, ?, 'default')"#,
+                    r#"INSERT IGNORE INTO `apollo_server_config` (`key`, `cluster`, `value`, `comment`, `data_change_created_by`) VALUES (?, 'default', ?, ?, 'default')"#,
                     vec![
                         Value::String(Some(key.to_string())),
                         Value::String(Some(value.to_string())),
@@ -61,7 +61,7 @@ async fn seed_server_config<C: ConnectionTrait>(
             DatabaseBackend::Postgres => {
                 conn.execute_raw(Statement::from_sql_and_values(
                     backend,
-                    r#"INSERT INTO "apollo_server_config" ("key", "value", "comment", "data_change_created_by") VALUES ($1, $2, $3, 'default') ON CONFLICT ("key") DO NOTHING"#,
+                    r#"INSERT INTO "apollo_server_config" ("key", "cluster", "value", "comment", "data_change_created_by") VALUES ($1, 'default', $2, $3, 'default') ON CONFLICT ("key", "cluster", "deleted_at") DO NOTHING"#,
                     vec![
                         Value::String(Some(key.to_string())),
                         Value::String(Some(value.to_string())),
@@ -73,7 +73,7 @@ async fn seed_server_config<C: ConnectionTrait>(
             DatabaseBackend::Sqlite => {
                 conn.execute_raw(Statement::from_sql_and_values(
                     backend,
-                    r#"INSERT OR IGNORE INTO "apollo_server_config" ("key", "value", "comment", "data_change_created_by") VALUES (?, ?, ?, 'default')"#,
+                    r#"INSERT OR IGNORE INTO "apollo_server_config" ("key", "cluster", "value", "comment", "data_change_created_by") VALUES (?, 'default', ?, ?, 'default')"#,
                     vec![
                         Value::String(Some(key.to_string())),
                         Value::String(Some(value.to_string())),
@@ -87,4 +87,16 @@ async fn seed_server_config<C: ConnectionTrait>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// The Postgres seed upsert must name the exact unique index columns of
+    /// `apollo_server_config`, otherwise bootstrap fails with "no unique or
+    /// exclusion constraint matching the ON CONFLICT specification".
+    #[test]
+    fn pg_seed_conflict_matches_server_config_unique_index() {
+        let source = include_str!("m20260710_000033_seed_initial_data.rs");
+        assert!(source.contains(r#"ON CONFLICT ("key", "cluster", "deleted_at") DO NOTHING"#));
+    }
 }

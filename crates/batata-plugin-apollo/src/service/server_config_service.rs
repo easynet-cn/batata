@@ -34,13 +34,21 @@ impl ServerConfigService {
     }
 
     /// Performs the `delete` operation.
-    pub async fn delete(&self, key: &str, operator: &str) -> Result<(), anyhow::Error> {
-        self.persistence.delete_server_config(key, operator).await?;
+    pub async fn delete(
+        &self,
+        key: &str,
+        cluster: &str,
+        operator: &str,
+    ) -> Result<(), anyhow::Error> {
+        self.persistence
+            .delete_server_config(key, cluster, operator)
+            .await?;
         Ok(())
     }
 
     fn model_to_dto(&self, model: &apollo_server_config::Model) -> ServerConfigDTO {
         ServerConfigDTO {
+            cluster: model.cluster.clone(),
             key: model.key.clone(),
             value: model.value.clone(),
             comment: model.comment.clone(),
