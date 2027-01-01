@@ -1147,6 +1147,17 @@ pub struct LockInstance {
     /// pre-3.3.0 payloads that predate the field still deserialize via the
     /// struct-level `#[serde(default)]`.
     pub owner: Option<String>,
+    /// Wait time in milliseconds for the server-side FIFO wait queue
+    /// (upstream 3.3.x `LockInstance.waitTime`). `0` means single attempt.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub wait_time: i64,
+    /// Marks a retry from the server wait queue (upstream `waiterRetry`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiter_retry: bool,
+}
+
+fn is_zero(value: &i64) -> bool {
+    *value == 0
 }
 
 /// Request for distributed lock operations (acquire/release)
@@ -1203,6 +1214,85 @@ impl From<LockOperationResponse> for Any {
     }
 }
 
+/// Upstream `LockNotificationType` for server-side FIFO wait-queue pushes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LockNotificationType {
+    /// The lock is available for acquisition.
+    #[default]
+    #[serde(alias = "AVAILABLE")]
+    Available,
+    /// The wait-queue entry timed out.
+    #[serde(alias = "TIMEOUT")]
+    Timeout,
+}
+
+impl LockNotificationType {
+    /// Upstream enum wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "AVAILABLE",
+            Self::Timeout => "TIMEOUT",
+        }
+    }
+}
+
+/// Server push notifying a waiting client that a lock became available or
+/// its wait-queue entry timed out (upstream `LockNotificationRequest`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LockNotificationRequest {
+    #[serde(flatten)]
+    /// The `server_request` field.
+    pub server_request: ServerRequest,
+    /// Lock key whose wait queue changed.
+    pub lock_key: String,
+    /// Lock type of the notification.
+    pub lock_type: String,
+    /// Waiting client owner this notification targets.
+    pub owner: String,
+    /// Whether the lock became available or the wait timed out.
+    pub notification_type: LockNotificationType,
+    #[serde(
+        serialize_with = "serialize_internal_module",
+        deserialize_with = "deserialize_internal_module"
+    )]
+    module: String,
+}
+
+impl_request_trait!(LockNotificationRequest, server_request);
+
+impl From<&Payload> for LockNotificationRequest {
+    fn from(value: &Payload) -> Self {
+        LockNotificationRequest::from_payload(value)
+    }
+}
+
+/// Client acknowledgment for [`LockNotificationRequest`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockNotificationResponse {
+    #[serde(flatten)]
+    /// The `response` field.
+    pub response: Response,
+}
+
+impl LockNotificationResponse {
+    /// Creates a success response.
+    pub fn new() -> Self {
+        Self {
+            response: Response::new(),
+        }
+    }
+}
+
+impl_response_trait!(LockNotificationResponse);
+
+impl From<LockNotificationResponse> for Any {
+    fn from(val: LockNotificationResponse) -> Self {
+        val.to_any()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1240,6 +1330,7 @@ mod tests {
             lock_type: "reentrant".to_string(),
             params: HashMap::new(),
             owner: None,
+            ..Default::default()
         };
         let json = serde_json::to_string(&lock).unwrap();
         assert!(json.contains("test-lock"));
@@ -1258,6 +1349,7 @@ mod tests {
             lock_type: "reentrant".to_string(),
             params: HashMap::new(),
             owner: Some("client-1:ThreadId(7)".to_string()),
+            ..Default::default()
         };
         let json = serde_json::to_string(&lock).unwrap();
         assert!(

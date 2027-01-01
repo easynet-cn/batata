@@ -87,10 +87,10 @@ Outputs (git-ignored):
 
 The runner always exits 0; verdicts never gate CI.
 
-## Findings (latest run `20270102-rust-ab-v12`)
+## Findings (latest run `20270102-rust-ab-v13`)
 
-**204 cases**: `BOTH_PASS=167`, batata **204/204 PASS**, upstream
-**167/204 PASS**, `UPSTREAM_ONLY=0`, `BATATA_ONLY=37`.
+**206 cases**: `BOTH_PASS=169`, batata **206/206 PASS**, upstream
+**169/206 PASS**, `UPSTREAM_ONLY=0`, `BATATA_ONLY=37`.
 
 Every `BATATA_ONLY` case is classified by `root_cause.py` against executable
 route tables and persisted storage (see `root-cause.tsv`):
@@ -101,7 +101,7 @@ route tables and persisted storage (see `root-cause.tsv`):
 | `BATATA_ONLY_METHOD` | 2 | `POST /v3/admin/cs/config/beta` exists only on batata (upstream 405) — excluded |
 | `UPSTREAM_READ_STALENESS` | 13 | upstream returns `code=300` on immediate read-after-write, while `storage-diff.tsv` confirms identical persisted content + MD5 |
 | `SHARED_SEMANTIC_DIFF` | 16 | same endpoint, different server contract (upstream `ServiceForm` defaults `ephemeral=false`, persistent services reject ephemeral registration; async visibility/selection) |
-| `SHARED_WIRE_FORMAT_DIFF` | 1 | config import: upstream multipart ZIP vs batata JSON `ConfigImportDTO` |
+| `SHARED_WIRE_FORMAT_DIFF` | 1 | config import: upstream multipart ZIP vs batata JSON `ConfigImportDTO` (console/admin API; **the Nacos Java SDK itself has no config import/export**, so this is not a `batata-client` parity gap) |
 | `UPSTREAM_HISTORY_GUARD` | 1 | upstream deliberately returns 400 `Source must not be null` when previous history is absent (asserted by upstream's own OpenAPI test) |
 | `SHARED_CONTRACT_DEFECT` | 0 | no unexplained SDK wire defect remains |
 
@@ -113,14 +113,14 @@ One list-DTO note: upstream `/v3/admin/cs/history/configs` reports `md5: null`
 even though its read API returns the same MD5 as batata.
 
 **Latency** (`timing-summary.txt`, `client-latency-summary.txt`):
-- 167 `BOTH_PASS` cases, isolated per-case wall time: batata **93926 ms** vs
-  upstream **99714 ms**, p50 **51 ms** vs **70 ms**, `batata_slower=0`.
+- 169 `BOTH_PASS` cases, isolated per-case wall time: batata **95626 ms** vs
+  upstream **101505 ms**, p50 **51 ms** vs **69 ms**, `batata_slower=0`.
   (v8's apparent 1 s batata slowdowns were early upstream failures on
   persistent services; failed cases are now excluded from latency comparison.)
 - Symmetric Rust vs Java SDK probes on the same server: Rust now **wins every
-  paired step** on both sides — batata **329 ms** vs Java **1141 ms** (7/7,
-  init 323 vs 879 ms, op 1 vs 257 ms); upstream **323 ms** vs Java **869 ms**
-  (5/5, init 311 vs 628 ms, op 9 vs 238 ms). Replacing the fixed 100 ms
+  paired step** on both sides — batata **334 ms** vs Java **1130 ms** (7/7,
+  init 330 vs 874 ms, op 1 vs 251 ms); upstream **323 ms** vs Java **902 ms**
+  (5/5, init 313 vs 650 ms, op 8 vs 250 ms). Replacing the fixed 100 ms
   `connect()` sleep with bounded `SetupAckRequest` negotiation (300 ms
   fallback for legacy servers) cut Rust cold-client setup from ~160 ms to
   ~45-55 ms per client; v11 was 1142 vs 1143 ms on batata.
@@ -143,3 +143,9 @@ even though its read API returns the same MD5 as batata.
    fallback instead of a fixed 100 ms sleep, and keep forwarding the ack to
    the push dispatcher. Rust cold-client total dropped from ~1142 ms to
    ~329 ms on batata and ~1232 ms to ~323 ms upstream.
+5. **Java-SDK push/contract parity (P2, `batata-client`, `batata-api`)** —
+   consume `SetupAckRequest.ability_table` (`AbilityStatus` / `is_server_ability_supported`),
+   answer `ClientConfigMetricRequest` with requested cache/snapshot metrics,
+   and implement `LockNotificationRequest` + `wait_time`/`waiter_retry`
+   FIFO wait queue (`lock_with_wait`). The two new lock wait-queue cases pass
+   on both upstream Nacos 3.3.2 and batata (v13 `BOTH_PASS=169`).

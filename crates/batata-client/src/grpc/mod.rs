@@ -74,6 +74,30 @@ pub trait ServerPushHandler: Send + Sync + 'static {
     fn handle(&self, payload: &Payload) -> Option<Payload>;
 }
 
+/// Status of a server ability negotiated via `SetupAckRequest`.
+///
+/// Mirrors upstream `com.alibaba.nacos.api.ability.constant.AbilityStatus`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbilityStatus {
+    /// The server advertised this ability as enabled.
+    Supported,
+    /// The server advertised this ability as disabled.
+    NotSupported,
+    /// The server did not advertise this ability (legacy server or no ack).
+    Unknown,
+}
+
+impl AbilityStatus {
+    /// Upstream wire/enum string (`SUPPORTED` / `NOT_SUPPORTED` / `UNKNOWN`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Supported => "SUPPORTED",
+            Self::NotSupported => "NOT_SUPPORTED",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
 /// Configuration for the gRPC client.
 #[derive(Clone, Debug)]
 pub struct GrpcClientConfig {
@@ -247,6 +271,10 @@ pub struct GrpcClient {
     health_checker: Arc<ConnectionHealthChecker>,
     /// Signal to trigger reconnection from push dispatch or health check
     reconnect_notify: Arc<Notify>,
+    /// Shared `LockNotificationRequest` waiters keyed by `(lockKey, owner)`.
+    /// Stored on the transport so multiple `BatataLockService` instances
+    /// sharing one `GrpcClient` never overwrite each other's notification map.
+    pub(crate) lock_notification_waiters: Arc<DashMap<String, Arc<Notify>>>,
 }
 
 impl GrpcClient {
@@ -318,6 +346,7 @@ impl GrpcClient {
             metrics: Arc::new(metrics::ClientMetrics::new()),
             health_checker,
             reconnect_notify: Arc::new(Notify::new()),
+            lock_notification_waiters: Arc::new(DashMap::new()),
         })
     }
 
@@ -361,6 +390,7 @@ impl GrpcClient {
             metrics: Arc::new(metrics::ClientMetrics::new()),
             health_checker,
             reconnect_notify: Arc::new(Notify::new()),
+            lock_notification_waiters: Arc::new(DashMap::new()),
         })
     }
 
@@ -670,12 +700,40 @@ impl GrpcClient {
         self.config.server_addrs[index % self.config.server_addrs.len()].clone()
     }
 
+    /// Configured server addresses.
+    pub fn server_addrs(&self) -> &[String] {
+        &self.config.server_addrs
+    }
+
     /// Get the current server index (modulo server list length).
     pub fn current_server_index(&self) -> usize {
         let index = self
             .current_server_index
             .load(std::sync::atomic::Ordering::Relaxed);
         index % self.config.server_addrs.len()
+    }
+
+    /// Snapshot of server abilities negotiated via `SetupAckRequest`.
+    ///
+    /// Empty if the connection is not established or the server did not send
+    /// an ability table (legacy server).
+    pub async fn server_abilities(&self) -> HashMap<String, bool> {
+        self.connection
+            .read()
+            .await
+            .as_ref()
+            .map(GrpcConnection::server_abilities)
+            .unwrap_or_default()
+    }
+
+    /// Query one negotiated server ability, mirroring upstream
+    /// `Connection.isAbilitySupported(AbilityKey)`.
+    pub async fn is_server_ability_supported(&self, ability: &str) -> AbilityStatus {
+        match self.server_abilities().await.get(ability) {
+            Some(true) => AbilityStatus::Supported,
+            Some(false) => AbilityStatus::NotSupported,
+            None => AbilityStatus::Unknown,
+        }
     }
 
     /// Signal the reconnection loop to attempt a reconnect.

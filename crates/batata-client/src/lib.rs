@@ -65,7 +65,7 @@ pub use model::*;
 // gRPC SDK client re-exports
 pub use config::BatataConfigService;
 pub use error::ClientError;
-pub use grpc::{GrpcClient, GrpcClientConfig};
+pub use grpc::{AbilityStatus, GrpcClient, GrpcClientConfig};
 pub use lock::{BatataLockService, LockGuard, LockWatchdog};
 pub use naming::BatataNamingService;
 

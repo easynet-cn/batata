@@ -4,6 +4,7 @@
 //! the unary request channel and bi-directional stream for server push.
 
 use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
 
 use batata_api::{
     grpc::{
@@ -13,7 +14,7 @@ use batata_api::{
     model::{CLIENT_VERSION, SDK_GRPC_PORT_DEFAULT_OFFSET},
     remote::model::{
         ClientAbilities, ConnectionSetupRequest, LABEL_MODULE, LABEL_SOURCE, LABEL_SOURCE_SDK,
-        RequestTrait, ServerCheckRequest, ServerCheckResponse,
+        RequestTrait, ServerCheckRequest, ServerCheckResponse, SetupAckRequest,
     },
 };
 use tokio::sync::mpsc;
@@ -57,6 +58,10 @@ pub struct GrpcConnection {
     bi_stream_tx: mpsc::Sender<Payload>,
     /// Connection ID assigned by the server
     connection_id: String,
+    /// Server ability table received in `SetupAckRequest` (Nacos 3.x capability
+    /// negotiation). Shared with the bi-stream reader so callers can query it
+    /// without holding the outer connection lock.
+    server_abilities: Arc<RwLock<HashMap<String, bool>>>,
 }
 
 impl GrpcConnection {
@@ -176,6 +181,8 @@ impl GrpcConnection {
         let client_stream = ReceiverStream::new(client_rx);
         let (setup_ack_tx, setup_ack_rx) = tokio::sync::oneshot::channel::<()>();
         let mut setup_ack_tx = Some(setup_ack_tx);
+        let server_abilities = Arc::new(RwLock::new(HashMap::new()));
+        let read_abilities = Arc::clone(&server_abilities);
         tokio::spawn(async move {
             match bi_client.request_bi_stream(client_stream).await {
                 Ok(response) => {
@@ -188,10 +195,16 @@ impl GrpcConnection {
                             .unwrap_or("unknown");
                         debug!("Received server push: type={}", payload_type);
 
-                        if payload_type == "SetupAckRequest"
-                            && let Some(tx) = setup_ack_tx.take()
-                        {
-                            let _ = tx.send(());
+                        if payload_type == "SetupAckRequest" {
+                            // Mirrors upstream Java `GrpcClient.SetupRequestHandler`:
+                            // store the negotiated server abilities for feature gating.
+                            let ack: SetupAckRequest = super::deserialize_payload(&payload);
+                            if let Some(table) = ack.ability_table {
+                                *read_abilities.write().unwrap_or_else(|e| e.into_inner()) = table;
+                            }
+                            if let Some(tx) = setup_ack_tx.take() {
+                                let _ = tx.send(());
+                            }
                         }
 
                         // Still forward the ack to the push dispatcher so
@@ -232,6 +245,7 @@ impl GrpcConnection {
                 channel,
                 bi_stream_tx,
                 connection_id,
+                server_abilities,
             },
             server_push_rx,
         ))
@@ -264,6 +278,14 @@ impl GrpcConnection {
     /// Get a clone of the channel (for creating additional clients if needed).
     pub fn channel(&self) -> Channel {
         self.channel.clone()
+    }
+
+    /// Snapshot of server abilities negotiated via `SetupAckRequest`.
+    pub fn server_abilities(&self) -> HashMap<String, bool> {
+        self.server_abilities
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Perform a health check on the given channel.
@@ -409,6 +431,7 @@ mod tests {
     #[derive(Clone)]
     struct MockNacosService {
         send_ack: bool,
+        server_abilities: Option<HashMap<String, bool>>,
         observed_setup: Arc<Mutex<Option<ConnectionSetupRequest>>>,
     }
 
@@ -442,6 +465,7 @@ mod tests {
             let mut inbound = request.into_inner();
             let (tx, rx) = mpsc::channel(4);
             let send_ack = self.send_ack;
+            let server_abilities = self.server_abilities.clone();
             let observed = Arc::clone(&self.observed_setup);
             tokio::spawn(async move {
                 while let Ok(Some(payload)) = inbound.message().await {
@@ -453,7 +477,9 @@ mod tests {
                     if payload_type == "ConnectionSetupRequest" {
                         *observed.lock().unwrap() = Some(ConnectionSetupRequest::from(&payload));
                         if send_ack {
-                            let ack = SetupAckRequest::default().build_server_push_payload();
+                            let mut ack = SetupAckRequest::default();
+                            ack.ability_table = server_abilities.clone();
+                            let ack = ack.build_server_push_payload();
                             if tx.send(Ok(ack)).await.is_err() {
                                 break;
                             }
@@ -465,8 +491,9 @@ mod tests {
         }
     }
 
-    async fn spawn_mock_server(
+    async fn spawn_mock_server_with_abilities(
         send_ack: bool,
+        server_abilities: Option<HashMap<String, bool>>,
     ) -> (
         u16,
         oneshot::Sender<()>,
@@ -478,6 +505,7 @@ mod tests {
         let observed_setup = Arc::new(Mutex::new(None));
         let service = MockNacosService {
             send_ack,
+            server_abilities,
             observed_setup: Arc::clone(&observed_setup),
         };
         tokio::spawn(async move {
@@ -491,6 +519,16 @@ mod tests {
                 .unwrap();
         });
         (grpc_port, shutdown_tx, observed_setup)
+    }
+
+    async fn spawn_mock_server(
+        send_ack: bool,
+    ) -> (
+        u16,
+        oneshot::Sender<()>,
+        Arc<Mutex<Option<ConnectionSetupRequest>>>,
+    ) {
+        spawn_mock_server_with_abilities(send_ack, None).await
     }
 
     fn mock_http_addr(grpc_port: u16) -> String {
@@ -531,6 +569,27 @@ mod tests {
             ack.metadata.as_ref().map(|m| m.r#type.as_str()),
             Some("SetupAckRequest")
         );
+
+        let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn test_connect_stores_server_abilities_from_setup_ack() {
+        let mut abilities = HashMap::new();
+        abilities.insert("fuzzyWatch".to_string(), true);
+        abilities.insert("lock".to_string(), false);
+        let (grpc_port, shutdown_tx, _observed) =
+            spawn_mock_server_with_abilities(true, Some(abilities)).await;
+        let addr = mock_http_addr(grpc_port);
+
+        let (conn, _push_rx) =
+            GrpcConnection::connect(&addr, "config", HashMap::new(), "", None, 8)
+                .await
+                .unwrap();
+        let negotiated = conn.server_abilities();
+        assert_eq!(negotiated.get("fuzzyWatch"), Some(&true));
+        assert_eq!(negotiated.get("lock"), Some(&false));
+        assert_eq!(negotiated.len(), 2);
 
         let _ = shutdown_tx.send(());
     }

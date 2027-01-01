@@ -22,13 +22,14 @@ use std::time::Duration;
 
 use batata_api::{
     config::model::{
-        ConfigBatchListenRequest, ConfigChangeBatchListenResponse, ConfigChangeNotifyRequest,
-        ConfigChangeNotifyResponse, ConfigListenContext, ConfigPublishRequest,
-        ConfigPublishResponse, ConfigQueryRequest, ConfigQueryResponse, ConfigRemoveRequest,
-        ConfigRemoveResponse, ConfigRequest,
+        ClientConfigMetricRequest, ClientConfigMetricResponse, ConfigBatchListenRequest,
+        ConfigChangeBatchListenResponse, ConfigChangeNotifyRequest, ConfigChangeNotifyResponse,
+        ConfigListenContext, ConfigPublishRequest, ConfigPublishResponse, ConfigQueryRequest,
+        ConfigQueryResponse, ConfigRemoveRequest, ConfigRemoveResponse, ConfigRequest, MetricsKey,
     },
     grpc::Payload,
-    remote::model::ResponseTrait,
+    model::CLIENT_VERSION,
+    remote::model::{RequestTrait, ResponseTrait},
 };
 use dashmap::DashMap;
 use tokio::sync::Notify;
@@ -211,6 +212,10 @@ impl BatataConfigService {
         self.grpc_client.register_push_handler(
             "ConfigChangeNotifyRequest",
             ConfigChangeNotifyHandler::new(self.clone()),
+        );
+        self.grpc_client.register_push_handler(
+            "ClientConfigMetricRequest",
+            ClientConfigMetricHandler::new(self.clone()),
         );
 
         // Start the background listen loop
@@ -1220,6 +1225,96 @@ impl ServerPushHandler for ConfigChangeNotifyHandler {
     }
 }
 
+/// Server push handler for `ClientConfigMetricRequest`.
+///
+/// Upstream Nacos servers query SDK clients for diagnostic metrics over gRPC;
+/// the official Java SDK replies with a `ClientConfigMetricResponse` whose
+/// `metrics` map is keyed by a stable client UUID. Replying here prevents the
+/// server's metric query from timing out on `batata-client`.
+pub struct ClientConfigMetricHandler {
+    config_service: Arc<BatataConfigService>,
+    uuid: String,
+}
+
+impl ClientConfigMetricHandler {
+    /// Create a new metric push handler for the given service.
+    pub fn new(config_service: Arc<BatataConfigService>) -> Self {
+        Self {
+            config_service,
+            uuid: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+}
+
+impl ServerPushHandler for ClientConfigMetricHandler {
+    fn handle(&self, payload: &Payload) -> Option<Payload> {
+        let req: ClientConfigMetricRequest = crate::grpc::deserialize_payload(payload);
+        let mut resp = ClientConfigMetricResponse::new();
+        resp.response.request_id = req.request_id();
+
+        let mut metric = serde_json::Map::new();
+        metric.insert(
+            "listenConfigSize".to_string(),
+            serde_json::json!(self.config_service.cache_map.len()),
+        );
+        metric.insert(
+            "clientVersion".to_string(),
+            serde_json::json!(CLIENT_VERSION),
+        );
+        let addrs = self.config_service.grpc_client.server_addrs();
+        metric.insert(
+            "isFixedServer".to_string(),
+            serde_json::json!(addrs.len() <= 1),
+        );
+        metric.insert("serverUrls".to_string(), serde_json::json!(addrs.join(",")));
+        metric.insert(
+            "addressUrl".to_string(),
+            serde_json::json!(self.config_service.grpc_client.current_server_addr()),
+        );
+
+        // Mirror Java `ClientWorker.getMetricsValue`: requested keys resolve to
+        // `content:md5` for cached config data, or the local snapshot content.
+        let mut metric_values = serde_json::Map::new();
+        for key in &req.metrics_keys {
+            match key.r#type.as_str() {
+                MetricsKey::CACHE_DATA => {
+                    if let Some(entry) = self.config_service.cache_map.get(&key.key) {
+                        metric_values.insert(
+                            key.key.clone(),
+                            serde_json::json!(format!("{}:{}", entry.content, entry.md5)),
+                        );
+                    }
+                }
+                MetricsKey::SNAPSHOT_DATA => {
+                    let parts: Vec<&str> = key.key.split('+').collect();
+                    if parts.len() >= 2 {
+                        let data_id = parts[0];
+                        let group = parts.get(1).copied().unwrap_or("DEFAULT_GROUP");
+                        let tenant = parts.get(2).copied().unwrap_or("");
+                        if let Some(snapshot) = self
+                            .config_service
+                            .local_processor
+                            .as_ref()
+                            .and_then(|p| p.get_snapshot(data_id, group, tenant).ok().flatten())
+                        {
+                            metric_values.insert(key.key.clone(), serde_json::json!(snapshot));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        metric.insert(
+            "metricValues".to_string(),
+            serde_json::Value::Object(metric_values),
+        );
+        resp.metrics
+            .insert(self.uuid.clone(), serde_json::Value::Object(metric));
+
+        Some(resp.build_payload())
+    }
+}
+
 // ============================================================================
 // ConfigService trait implementation
 // ============================================================================
@@ -1487,5 +1582,43 @@ mod tests {
 
         service.shutdown().await;
         assert_eq!(service.cache_map.len(), 0);
+    }
+
+    #[test]
+    fn test_client_config_metric_handler_returns_requested_cache_data() {
+        use super::{
+            ClientConfigMetricHandler, ClientConfigMetricRequest, ClientConfigMetricResponse,
+        };
+        use crate::grpc::ServerPushHandler;
+        use batata_api::{config::model::MetricsKey, remote::RequestTrait};
+
+        let config = crate::grpc::GrpcClientConfig::default();
+        let client = Arc::new(crate::grpc::GrpcClient::new(config).unwrap());
+        let service = Arc::new(super::BatataConfigService::new(client));
+        let mut cache = CacheData::new("id1", "group1", "");
+        cache.content = "hello".to_string();
+        cache.md5 = "md5-hello".to_string();
+        service
+            .cache_map
+            .insert(build_cache_key("id1", "group1", ""), cache);
+
+        let handler = ClientConfigMetricHandler::new(Arc::clone(&service));
+        let mut req = ClientConfigMetricRequest::new();
+        req.server_request.request.request_id = "req-42".to_string();
+        req.metrics_keys.push(MetricsKey {
+            r#type: MetricsKey::CACHE_DATA.to_string(),
+            key: build_cache_key("id1", "group1", ""),
+        });
+        let ack = handler.handle(&req.build_server_push_payload()).unwrap();
+        assert_eq!(
+            ack.metadata.as_ref().map(|m| m.r#type.as_str()),
+            Some("ClientConfigMetricResponse")
+        );
+        let resp: ClientConfigMetricResponse = crate::grpc::deserialize_payload(&ack);
+        assert_eq!(resp.response.request_id, "req-42");
+        assert_eq!(resp.metrics.len(), 1);
+        let metric = resp.metrics.values().next().unwrap();
+        assert_eq!(metric["listenConfigSize"], 1);
+        assert_eq!(metric["metricValues"]["id1+group1"], "hello:md5-hello");
     }
 }

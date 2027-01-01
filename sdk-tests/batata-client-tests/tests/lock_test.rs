@@ -51,3 +51,66 @@ async fn test_remote_try_lock_and_release_bypass_watchdog() {
 
     lock.shutdown();
 }
+
+#[tokio::test]
+async fn test_lock_with_wait_queue_wakes_on_release() {
+    common::init_tracing();
+    let grpc = common::create_config_grpc_client().await.unwrap();
+    let owner_a = BatataLockService::new(grpc.clone());
+    let owner_b = std::sync::Arc::new(BatataLockService::new(grpc));
+    let key = unique_key("wait-queue");
+
+    assert!(owner_a.try_lock(&key, 10_000).await.unwrap());
+    let waiter = {
+        let owner_b = std::sync::Arc::clone(&owner_b);
+        let key = key.clone();
+        tokio::spawn(async move {
+            owner_b
+                .lock_with_wait(&key, 10_000, "NACOS_LOCK", Default::default(), 5_000)
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(owner_a.unlock(&key).await.unwrap());
+
+    let acquired = tokio::time::timeout(std::time::Duration::from_secs(6), waiter)
+        .await
+        .expect("waiter must not block past wait_time")
+        .unwrap()
+        .unwrap();
+    assert!(acquired, "waiter should acquire after the holder releases");
+
+    // Cleanup via whichever owner holds the lock.
+    if owner_b.unlock(&key).await.unwrap() {
+        // released by owner_b
+    } else {
+        owner_a.unlock(&key).await.unwrap();
+    }
+    owner_a.shutdown();
+    owner_b.shutdown();
+}
+
+#[tokio::test]
+async fn test_lock_with_wait_queue_respects_timeout() {
+    common::init_tracing();
+    let grpc = common::create_config_grpc_client().await.unwrap();
+    let owner_a = BatataLockService::new(grpc.clone());
+    let owner_b = BatataLockService::new(grpc);
+    let key = unique_key("wait-timeout");
+
+    assert!(owner_a.try_lock(&key, 10_000).await.unwrap());
+    let start = std::time::Instant::now();
+    let acquired = owner_b
+        .lock_with_wait(&key, 10_000, "NACOS_LOCK", Default::default(), 600)
+        .await
+        .unwrap();
+    assert!(!acquired, "waiter must time out while lock is held");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "wait must respect bounded wait_time"
+    );
+    assert!(owner_a.unlock(&key).await.unwrap());
+
+    owner_a.shutdown();
+    owner_b.shutdown();
+}

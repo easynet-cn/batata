@@ -9,17 +9,23 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tracing::{debug, info};
 
-use batata_api::remote::model::{LockInstance, LockOperationRequest, LockOperationResponse};
+use batata_api::{
+    grpc::Payload,
+    remote::model::{
+        LockInstance, LockNotificationRequest, LockNotificationResponse, LockNotificationType,
+        LockOperationRequest, LockOperationResponse, ResponseTrait,
+    },
+};
 
 use crate::error::Result;
-use crate::grpc::GrpcClient;
+use crate::grpc::{GrpcClient, ServerPushHandler};
 
 const LOCK_OP_ACQUIRE: &str = "ACQUIRE";
 const LOCK_OP_RELEASE: &str = "RELEASE";
@@ -55,6 +61,29 @@ fn build_lock_request(
     params: HashMap<String, String>,
     owner: &str,
 ) -> LockOperationRequest {
+    build_lock_request_with_wait(
+        lock_operation,
+        key,
+        expired_time,
+        lock_type,
+        params,
+        owner,
+        0,
+        false,
+    )
+}
+
+/// Full-form lock request builder including upstream 3.3.x wait-queue fields.
+fn build_lock_request_with_wait(
+    lock_operation: &str,
+    key: &str,
+    expired_time: i64,
+    lock_type: &str,
+    params: HashMap<String, String>,
+    owner: &str,
+    wait_time: i64,
+    waiter_retry: bool,
+) -> LockOperationRequest {
     let mut req = LockOperationRequest::default();
     req.request.request_id = uuid::Uuid::new_v4().to_string();
     req.module = "lock".to_string();
@@ -65,6 +94,8 @@ fn build_lock_request(
         lock_type: lock_type.to_string(),
         params,
         owner: Some(owner.to_string()),
+        wait_time,
+        waiter_retry,
     });
     req
 }
@@ -108,6 +139,8 @@ pub struct BatataLockService {
     owner: String,
     /// Renewal watchdog for locks acquired through this service.
     watchdog: LockWatchdog,
+    /// Active wait-queue notifiers keyed by `(lockKey, owner)`.
+    notification_waiters: Arc<DashMap<String, Arc<Notify>>>,
 }
 
 impl BatataLockService {
@@ -116,11 +149,17 @@ impl BatataLockService {
         let client_id = uuid::Uuid::new_v4().to_string();
         let owner = format!("{}:{:?}", client_id, std::thread::current().id());
         let watchdog = LockWatchdog::new(default_renew_factory(grpc_client.clone(), owner.clone()));
+        let notification_waiters = Arc::clone(&grpc_client.lock_notification_waiters);
+        grpc_client.register_push_handler(
+            "LockNotificationRequest",
+            LockNotificationHandler::new(Arc::clone(&notification_waiters)),
+        );
         Self {
             grpc_client,
             client_id,
             owner,
             watchdog,
+            notification_waiters,
         }
     }
 
@@ -185,6 +224,72 @@ impl BatataLockService {
         }
 
         Ok(resp.result)
+    }
+
+    /// Acquire a distributed lock using upstream Nacos 3.3.x's FIFO wait queue.
+    ///
+    /// Mirrors Java `LockGrpcClient.lock(LockInstance)` with `waitTime > 0`:
+    /// register for `LockNotificationRequest` **once** before the first
+    /// attempt (avoids a TOCTOU lost wakeup), set `waiterRetry` on subsequent
+    /// attempts, and wake on either a server push or a bounded poll timeout.
+    /// `wait_time_ms <= 0` degenerates to a single non-blocking attempt.
+    pub async fn lock_with_wait(
+        &self,
+        key: &str,
+        expired_time: i64,
+        lock_type: &str,
+        params: HashMap<String, String>,
+        wait_time_ms: i64,
+    ) -> Result<bool> {
+        if wait_time_ms <= 0 {
+            return self
+                .lock_with_params(key, expired_time, lock_type, params)
+                .await;
+        }
+
+        let deadline = Instant::now() + Duration::from_millis(wait_time_ms as u64);
+        let wait_key = lock_wait_key(key, &self.owner);
+        let notify = Arc::new(Notify::new());
+        self.notification_waiters
+            .insert(wait_key.clone(), Arc::clone(&notify));
+
+        let outcome = async {
+            let mut first_attempt = true;
+            loop {
+                let req = build_lock_request_with_wait(
+                    LOCK_OP_ACQUIRE,
+                    key,
+                    expired_time,
+                    lock_type,
+                    params.clone(),
+                    &self.owner,
+                    wait_time_ms,
+                    !first_attempt,
+                );
+                let resp: LockOperationResponse = self.grpc_client.request_typed(&req).await?;
+                if resp.result {
+                    self.watchdog
+                        .register_full(key, expired_time, lock_type, params.clone());
+                    return Ok(true);
+                }
+                first_attempt = false;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(false);
+                }
+                // Upper-bound each poll while still reacting immediately to a
+                // server `LockNotificationRequest` (Java uses ~1s + jitter).
+                let poll = remaining.min(Duration::from_millis(1000));
+                tokio::select! {
+                    _ = notify.notified() => {}
+                    _ = tokio::time::sleep(poll) => {}
+                }
+            }
+        }
+        .await;
+
+        self.notification_waiters.remove(&wait_key);
+        outcome
     }
 
     /// Release a distributed lock.
@@ -553,9 +658,50 @@ impl Drop for LockGuard {
     }
 }
 
+/// Key for matching a server `LockNotificationRequest` to a local waiter.
+fn lock_wait_key(lock_key: &str, owner: &str) -> String {
+    format!("{lock_key}\0{owner}")
+}
+
+/// Server push handler for `LockNotificationRequest`.
+pub struct LockNotificationHandler {
+    waiters: Arc<DashMap<String, Arc<Notify>>>,
+}
+
+impl LockNotificationHandler {
+    /// Create a notification handler sharing the given waiter table.
+    pub fn new(waiters: Arc<DashMap<String, Arc<Notify>>>) -> Self {
+        Self { waiters }
+    }
+}
+
+impl ServerPushHandler for LockNotificationHandler {
+    fn handle(&self, payload: &Payload) -> Option<Payload> {
+        let req: LockNotificationRequest = crate::grpc::deserialize_payload(payload);
+        debug!(
+            "Lock notification: key={}, owner={}, type={}",
+            req.lock_key,
+            req.owner,
+            req.notification_type.as_str()
+        );
+        let wait_key = lock_wait_key(&req.lock_key, &req.owner);
+        if let Some(notify) = self.waiters.get(&wait_key) {
+            // A stored permit makes any notification arriving between a failed
+            // acquire and `notify.notified()` visible (no lost wakeup).
+            match req.notification_type {
+                LockNotificationType::Available | LockNotificationType::Timeout => {
+                    notify.notify_one()
+                }
+            }
+        }
+        Some(LockNotificationResponse::new().build_payload())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use batata_api::remote::RequestTrait;
     use std::sync::atomic::AtomicUsize;
 
     use crate::error::ClientError;
@@ -597,6 +743,70 @@ mod tests {
         assert_eq!(LOCK_OP_RENEW, "RENEW");
     }
 
+    #[test]
+    fn test_lock_wait_queue_wire_fields() {
+        let single = build_lock_request(
+            LOCK_OP_ACQUIRE,
+            "k",
+            30000,
+            DEFAULT_LOCK_TYPE,
+            HashMap::new(),
+            "owner",
+        );
+        let value = serde_json::to_value(&single).unwrap();
+        assert!(value["lockInstance"].get("waitTime").is_none());
+        assert!(value["lockInstance"].get("waiterRetry").is_none());
+
+        let waiting = build_lock_request_with_wait(
+            LOCK_OP_ACQUIRE,
+            "k",
+            30000,
+            DEFAULT_LOCK_TYPE,
+            HashMap::new(),
+            "owner",
+            1500,
+            true,
+        );
+        let value = serde_json::to_value(&waiting).unwrap();
+        assert_eq!(value["lockInstance"]["waitTime"], 1500);
+        assert_eq!(value["lockInstance"]["waiterRetry"], true);
+    }
+
+    #[tokio::test]
+    async fn test_lock_notification_handler_wakes_matching_waiter() {
+        let waiters: Arc<DashMap<String, Arc<Notify>>> = Arc::new(DashMap::new());
+        let key = lock_wait_key("k", "owner");
+        let notify = Arc::new(Notify::new());
+        waiters.insert(key.clone(), Arc::clone(&notify));
+        let handler = LockNotificationHandler::new(Arc::clone(&waiters));
+
+        let mut req = LockNotificationRequest::default();
+        req.lock_key = "k".to_string();
+        req.owner = "other-owner".to_string();
+        req.notification_type = LockNotificationType::Available;
+        let ack = handler.handle(&req.build_server_push_payload()).unwrap();
+        assert_eq!(
+            ack.metadata.as_ref().map(|m| m.r#type.as_str()),
+            Some("LockNotificationResponse")
+        );
+        // A notification for a different owner must not wake our waiter.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), notify.notified())
+                .await
+                .is_err()
+        );
+
+        req.owner = "owner".to_string();
+        let ack = handler.handle(&req.build_server_push_payload()).unwrap();
+        assert_eq!(
+            ack.metadata.as_ref().map(|m| m.r#type.as_str()),
+            Some("LockNotificationResponse")
+        );
+        tokio::time::timeout(Duration::from_millis(100), notify.notified())
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn test_lock_guard_key() {
         let lock_service = Arc::new(test_service());
@@ -622,6 +832,7 @@ mod tests {
                 lock_type: "mutex".to_string(),
                 params: Default::default(),
                 owner: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -644,6 +855,7 @@ mod tests {
                 lock_type: String::new(),
                 params: Default::default(),
                 owner: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -665,6 +877,7 @@ mod tests {
             lock_type: "reentrant".to_string(),
             params: params.clone(),
             owner: None,
+            ..Default::default()
         };
 
         assert_eq!(instance.params.get("owner").unwrap(), "client-1");
