@@ -9,7 +9,7 @@ use actix_web::{HttpRequest, HttpResponse, web};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use rocksdb::{DB, WriteBatch};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::watch;
 use tracing::{error, info};
 
 use crate::constants::{CF_CONSUL_KV, CF_CONSUL_SESSIONS};
@@ -406,8 +406,10 @@ pub struct ConsulKVService {
     db: Arc<DB>,
     /// Global index counter
     index: Arc<std::sync::atomic::AtomicU64>,
-    /// Notification channel for blocking queries
-    notify: Arc<Notify>,
+    /// Monotonic change generation for blocking queries. A `watch` channel
+    /// closes the check/register window that `Notify::notify_waiters` leaves
+    /// open when a mutation lands between the index check and waiter setup.
+    change_tx: Arc<watch::Sender<u64>>,
     /// Keeps temp directory alive for tests/in-memory mode
     _temp_dir: Option<Arc<tempfile::TempDir>>,
     /// Optional Raft writer for cluster mode replication (via core Raft PluginWrite)
@@ -440,7 +442,7 @@ impl ConsulKVService {
         Self {
             db,
             index: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            notify: Arc::new(Notify::new()),
+            change_tx: Arc::new(watch::channel(0).0),
             _temp_dir: Some(temp_dir),
             raft_node: None,
             index_provider: None,
@@ -459,7 +461,7 @@ impl ConsulKVService {
         Self {
             db,
             index: Arc::new(std::sync::atomic::AtomicU64::new(max_index + 1)),
-            notify: Arc::new(Notify::new()),
+            change_tx: Arc::new(watch::channel(0).0),
             _temp_dir: None,
             raft_node: None,
             index_provider: None,
@@ -478,7 +480,7 @@ impl ConsulKVService {
         Self {
             db,
             index: Arc::new(std::sync::atomic::AtomicU64::new(max_index + 1)),
-            notify: Arc::new(Notify::new()),
+            change_tx: Arc::new(watch::channel(0).0),
             _temp_dir: None,
             raft_node: Some(raft_node),
             index_provider: None,
@@ -739,21 +741,37 @@ impl ConsulKVService {
     // Public API
     // ========================================================================
 
-    /// Wait for index to change (event-driven with tokio::sync::Notify)
-    /// Returns true if index reached, false on timeout
+    /// Bump the change generation after a KV mutation.
+    fn notify_waiters(&self) {
+        self.change_tx.send_modify(|generation| {
+            *generation = generation.wrapping_add(1);
+        });
+    }
+
+    /// Wait for index to change (event-driven with a generation `watch`).
+    /// Returns true if index reached, false on timeout.
     pub async fn wait_for_index(&self, target_index: u64, timeout_ms: u64) -> bool {
         if self.current_index() > target_index {
             return true;
         }
-        tokio::select! {
-            _ = async {
-                loop {
-                    self.notify.notified().await;
-                    if self.current_index() > target_index {
-                        break;
-                    }
+        // Subscribe before re-checking the index: any notification landing in
+        // the check/register window is retained by the channel.
+        let mut rx = self.change_tx.subscribe();
+        if self.current_index() > target_index {
+            return true;
+        }
+        let changed = async {
+            loop {
+                if rx.changed().await.is_err() {
+                    return false;
                 }
-            } => true,
+                if self.current_index() > target_index {
+                    return true;
+                }
+            }
+        };
+        tokio::select! {
+            reached = changed => reached,
             _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
                 self.current_index() > target_index
             }
@@ -961,7 +979,7 @@ impl ConsulKVService {
         } else {
             self.put_stored_async(&key, &stored).await;
         }
-        self.notify.notify_waiters();
+        self.notify_waiters();
         Ok(stored.pair)
     }
 
@@ -989,7 +1007,7 @@ impl ConsulKVService {
         } else {
             self.put_stored_async(&key, &stored).await;
         }
-        self.notify.notify_waiters();
+        self.notify_waiters();
         Ok(stored.pair)
     }
 
@@ -1033,12 +1051,12 @@ impl ConsulKVService {
                     .await?;
                     if applied {
                         self.publish_kv_key(&key, existing.pair.modify_index);
-                        self.notify.notify_waiters();
+                        self.notify_waiters();
                     }
                     return Ok(applied);
                 }
                 self.put_stored_async(&key, &existing).await;
-                self.notify.notify_waiters();
+                self.notify_waiters();
                 return Ok(true);
             }
             return Ok(false);
@@ -1108,7 +1126,7 @@ impl ConsulKVService {
             .await?;
             if applied {
                 self.publish_kv_key(key, stored.pair.modify_index);
-                self.notify.notify_waiters();
+                self.notify_waiters();
             }
             return Ok(applied);
         }
@@ -1128,7 +1146,7 @@ impl ConsulKVService {
         })
         .await?;
         self.publish_kv_key(key, modify_index);
-        self.notify.notify_waiters();
+        self.notify_waiters();
         Ok(true)
     }
 
@@ -1182,7 +1200,7 @@ impl ConsulKVService {
             .await?;
             if applied {
                 self.publish_kv_key(key, stored.pair.modify_index);
-                self.notify.notify_waiters();
+                self.notify_waiters();
             }
             return Ok(applied);
         }
@@ -1202,7 +1220,7 @@ impl ConsulKVService {
         })
         .await?;
         self.publish_kv_key(key, modify_index);
-        self.notify.notify_waiters();
+        self.notify_waiters();
         Ok(true)
     }
 
@@ -1233,7 +1251,7 @@ impl ConsulKVService {
                 })
                 .await?;
             if applied {
-                self.notify.notify_waiters();
+                self.notify_waiters();
             }
             return Ok(applied);
         }
@@ -1249,7 +1267,7 @@ impl ConsulKVService {
                 ));
             }
             async { store.write_batch(ops).await }.await?;
-            self.notify.notify_waiters();
+            self.notify_waiters();
             return Ok(true);
         }
         let db = self.db.clone();
@@ -1271,7 +1289,7 @@ impl ConsulKVService {
             Ok(true)
         })
         .await?;
-        self.notify.notify_waiters();
+        self.notify_waiters();
         Ok(true)
     }
 
@@ -1294,7 +1312,7 @@ impl ConsulKVService {
                 })
                 .await?;
             if applied {
-                self.notify.notify_waiters();
+                self.notify_waiters();
             }
             return Ok(applied);
         }
@@ -1316,7 +1334,7 @@ impl ConsulKVService {
             }
             .await?;
             if deleted {
-                self.notify.notify_waiters();
+                self.notify_waiters();
             }
             return Ok(deleted);
         }
@@ -1339,7 +1357,7 @@ impl ConsulKVService {
             Ok(true)
         })
         .await?;
-        self.notify.notify_waiters();
+        self.notify_waiters();
         Ok(true)
     }
 
@@ -1354,14 +1372,14 @@ impl ConsulKVService {
             if !applied {
                 return Err(format!("raft rejected KV delete-prefix '{}'", prefix));
             }
-            self.notify.notify_waiters();
+            self.notify_waiters();
             return Ok(1);
         }
         if let Some(store) = self.store.clone() {
             let prefix_owned = prefix.to_string();
             let count = async { store.kv_delete_prefix(&prefix_owned).await }.await?;
             if count > 0 {
-                self.notify.notify_waiters();
+                self.notify_waiters();
             }
             return Ok(count);
         }
@@ -1406,7 +1424,7 @@ impl ConsulKVService {
         })
         .await?;
         if count > 0 {
-            self.notify.notify_waiters();
+            self.notify_waiters();
         }
         Ok(count)
     }
@@ -1515,7 +1533,7 @@ impl ConsulKVService {
                 .await
             {
                 Ok(r) if r.success => {
-                    self.notify.notify_waiters();
+                    self.notify_waiters();
                     true
                 }
                 _ => false,
@@ -1547,7 +1565,7 @@ impl ConsulKVService {
             });
             if applied {
                 self.publish_kv_key(key, stored.pair.modify_index);
-                self.notify.notify_waiters();
+                self.notify_waiters();
             }
             applied
         } else {
@@ -1573,7 +1591,7 @@ impl ConsulKVService {
                 return false;
             }
             self.publish_kv_key(key, modify_index);
-            self.notify.notify_waiters();
+            self.notify_waiters();
             true
         }
     }
@@ -1628,7 +1646,7 @@ impl ConsulKVService {
                 .await
             {
                 Ok(r) if r.success => {
-                    self.notify.notify_waiters();
+                    self.notify_waiters();
                     true
                 }
                 Ok(r) => {
@@ -1667,7 +1685,7 @@ impl ConsulKVService {
             });
             if applied {
                 self.publish_kv_key(key, stored.pair.modify_index);
-                self.notify.notify_waiters();
+                self.notify_waiters();
             }
             applied
         } else {
@@ -1694,7 +1712,7 @@ impl ConsulKVService {
             }
 
             self.publish_kv_key(key, modify_index);
-            self.notify.notify_waiters();
+            self.notify_waiters();
             true
         }
     }
@@ -1788,7 +1806,7 @@ impl ConsulKVService {
                 .await
             {
                 Ok(r) if r.success => {
-                    self.notify.notify_waiters();
+                    self.notify_waiters();
                 }
                 Ok(r) => {
                     error!("Raft ConsulKVReleaseSession rejected: {:?}", r.message);
@@ -1854,7 +1872,7 @@ impl ConsulKVService {
                 }
                 provider.notify_all_kv();
             }
-            self.notify.notify_waiters();
+            self.notify_waiters();
         }
     }
 
@@ -1930,7 +1948,7 @@ impl ConsulKVService {
             return match serde_json::from_slice::<TxnResult>(data) {
                 Ok(result) => {
                     if result.errors.is_none() {
-                        self.notify.notify_waiters();
+                        self.notify_waiters();
                     }
                     result
                 }
@@ -1952,7 +1970,7 @@ impl ConsulKVService {
             }
         };
         if result.errors.is_none() {
-            self.notify.notify_waiters();
+            self.notify_waiters();
         }
         result
     }
@@ -4139,6 +4157,22 @@ mod tests {
 
         let result = service.wait_for_index(1, 2000).await;
         assert!(result);
+    }
+
+    #[tokio::test]
+    async fn test_kv_wait_for_index_never_misses_registered_change() {
+        let service = ConsulKVService::new();
+        let rx = service.change_tx.subscribe();
+
+        // A notification that lands after a waiter subscribes must be retained
+        // even if the local index did not move in that step.
+        service.notify_waiters();
+        assert!(rx.has_changed().unwrap());
+
+        let rx2 = service.change_tx.subscribe();
+        service.put("wake".to_string(), "value", None).await;
+        assert!(rx2.has_changed().unwrap());
+        assert!(service.wait_for_index(1, 100).await);
     }
 
     fn txn_kv_op(

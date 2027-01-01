@@ -520,15 +520,34 @@ struct CachedLeaf {
 // Service (In-Memory + optional RocksDB persistence)
 // ============================================================================
 
+/// Immutable CA material published as one unit.
+///
+/// Rotating roots, active root, config and signing key previously updated six
+/// independent locks/DashMaps, so readers could observe a mixed old/new state
+/// (e.g. a new active root with the old private key). Readers now take one
+/// short RwLock read to clone the `Arc` and then read without any locking.
+#[derive(Clone, Debug)]
+struct CaSnapshot {
+    /// CA roots in the trust bundle
+    roots: Vec<CARoot>,
+    /// ID of the active signing root
+    active_root_id: String,
+    /// CA configuration
+    ca_config: CAConfig,
+    /// CA certificate PEM of the active root (kept in sync for followers).
+    /// Leaf signing derives issuer details from the key, so this is currently
+    /// only written, not read.
+    #[allow(dead_code)]
+    ca_cert_pem: String,
+    /// CA private key PEM (for signing leaf certs)
+    ca_key_pem: String,
+}
+
 /// Connect CA and Intentions service with optional RocksDB write-through persistence
 #[derive(Clone)]
 pub struct ConsulConnectCAService {
-    /// CA roots
-    roots: Arc<DashMap<String, CARoot>>,
-    /// Active root ID
-    active_root_id: Arc<std::sync::RwLock<String>>,
-    /// CA configuration
-    ca_config: Arc<std::sync::RwLock<CAConfig>>,
+    /// Atomically replaced CA material (roots, active root, config, key)
+    ca_snapshot: Arc<std::sync::RwLock<Arc<CaSnapshot>>>,
     /// Intentions
     intentions: Arc<DashMap<String, Intention>>,
     /// Index counter shared by intentions and legacy table indexing
@@ -542,13 +561,6 @@ pub struct ConsulConnectCAService {
     trust_domain: String,
     /// Datacenter name
     datacenter: String,
-    /// CA certificate PEM of the active root (kept in sync for followers).
-    /// Leaf signing derives issuer details from the key, so this is currently
-    /// only written, not read.
-    #[allow(dead_code)]
-    ca_cert_pem: Arc<std::sync::RwLock<String>>,
-    /// CA private key PEM (for signing leaf certs)
-    ca_key_pem: Arc<std::sync::RwLock<String>>,
     /// Optional RocksDB for write-through persistence
     rocks_db: Option<Arc<DB>>,
     /// Optional Raft writer for cluster-mode replication
@@ -557,6 +569,21 @@ pub struct ConsulConnectCAService {
     /// writes create/upsert `service-intentions` entries (upstream 2.1.1
     /// `IntentionMutation` behavior).
     config_entry: Option<Arc<crate::config_entry::ConsulConfigEntryService>>,
+}
+
+impl ConsulConnectCAService {
+    /// Load the current immutable CA snapshot with one short read lock.
+    fn ca_snapshot(&self) -> Arc<CaSnapshot> {
+        self.ca_snapshot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Publish a complete CA snapshot in one atomic replacement.
+    fn replace_ca_snapshot(&self, snapshot: CaSnapshot) {
+        *self.ca_snapshot.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(snapshot);
+    }
 }
 
 impl ConsulConnectCAService {
@@ -582,21 +609,22 @@ impl ConsulConnectCAService {
             Self::ca_key_id(&ca_key_pem),
         );
 
-        let roots = DashMap::new();
-        roots.insert(root_id.clone(), root);
+        let snapshot = CaSnapshot {
+            roots: vec![root],
+            active_root_id: root_id,
+            ca_config: config,
+            ca_cert_pem,
+            ca_key_pem,
+        };
 
         Self {
-            roots: Arc::new(roots),
-            active_root_id: Arc::new(std::sync::RwLock::new(root_id)),
-            ca_config: Arc::new(std::sync::RwLock::new(config)),
+            ca_snapshot: Arc::new(std::sync::RwLock::new(Arc::new(snapshot))),
             intentions: Arc::new(DashMap::new()),
             index: Arc::new(std::sync::atomic::AtomicU64::new(2)),
             ca_revision: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             leaf_cache: Arc::new(DashMap::new()),
             trust_domain: "consul".to_string(),
             datacenter: "dc1".to_string(),
-            ca_cert_pem: Arc::new(std::sync::RwLock::new(ca_cert_pem)),
-            ca_key_pem: Arc::new(std::sync::RwLock::new(ca_key_pem)),
             rocks_db: None,
             raft_node: None,
             config_entry: None,
@@ -772,10 +800,15 @@ impl ConsulConnectCAService {
         let ca_key_pem = loaded_ca_key_pem.unwrap_or_default();
         let ca_config = loaded_ca_config.unwrap_or_else(Self::default_ca_config);
 
+        let snapshot = CaSnapshot {
+            roots: roots.iter().map(|r| r.value().clone()).collect(),
+            active_root_id: active_root_id.clone(),
+            ca_config,
+            ca_cert_pem,
+            ca_key_pem,
+        };
         let svc = Self {
-            roots,
-            active_root_id: Arc::new(std::sync::RwLock::new(active_root_id.clone())),
-            ca_config: Arc::new(std::sync::RwLock::new(ca_config)),
+            ca_snapshot: Arc::new(std::sync::RwLock::new(Arc::new(snapshot))),
             intentions,
             index: Arc::new(std::sync::atomic::AtomicU64::new(
                 max_index.saturating_add(2),
@@ -784,8 +817,6 @@ impl ConsulConnectCAService {
             leaf_cache: Arc::new(DashMap::new()),
             trust_domain: "consul".to_string(),
             datacenter: "dc1".to_string(),
-            ca_cert_pem: Arc::new(std::sync::RwLock::new(ca_cert_pem)),
-            ca_key_pem: Arc::new(std::sync::RwLock::new(ca_key_pem)),
             rocks_db: Some(db),
             raft_node: None,
             config_entry: None,
@@ -794,9 +825,9 @@ impl ConsulConnectCAService {
         if let Some((root_id, root, key_pem, config)) = generated_material {
             // Persist demoted roots too, otherwise they would remain active
             // in RocksDB after a restart.
-            for entry in svc.roots.iter() {
-                if !entry.value().active {
-                    svc.persist_root_to_rocks(entry.key(), entry.value());
+            for item in svc.ca_snapshot().roots.iter() {
+                if !item.active {
+                    svc.persist_root_to_rocks(&item.id, item);
                 }
             }
             svc.persist_root_to_rocks(&root_id, &root);
@@ -977,12 +1008,9 @@ impl ConsulConnectCAService {
         base64::engine::general_purpose::STANDARD.encode(digest)
     }
 
-    /// Read the CA key, recovering from a poisoned lock rather than panicking.
+    /// Read the CA key from the current snapshot.
     fn read_ca_key_pem(&self) -> String {
-        self.ca_key_pem
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.ca_snapshot().ca_key_pem.clone()
     }
 
     /// Advance the CA revision observed by the xDS sync bridge.
@@ -1018,25 +1046,17 @@ impl ConsulConnectCAService {
 
     /// The `get_roots` method.
     pub async fn get_roots(&self) -> CARootList {
-        let active_id = self
-            .active_root_id
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let roots: Vec<CARoot> = self.roots.iter().map(|r| r.value().clone()).collect();
+        let snapshot = self.ca_snapshot();
         CARootList {
-            active_root_id: active_id,
+            active_root_id: snapshot.active_root_id.clone(),
             trust_domain: self.trust_domain.clone(),
-            roots,
+            roots: snapshot.roots.clone(),
         }
     }
 
     /// The `get_ca_config` method.
     pub async fn get_ca_config(&self) -> CAConfig {
-        self.ca_config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.ca_snapshot().ca_config.clone()
     }
 
     /// The `set_ca_config` method.
@@ -1063,7 +1083,9 @@ impl ConsulConnectCAService {
         } else {
             self.persist_ca_config_to_rocks(&config);
         }
-        *self.ca_config.write().unwrap_or_else(|e| e.into_inner()) = config;
+        let mut snapshot = (*self.ca_snapshot()).clone();
+        snapshot.ca_config = config;
+        self.replace_ca_snapshot(snapshot);
         self.bump_ca_revision();
         Ok(())
     }
@@ -1109,8 +1131,9 @@ impl ConsulConnectCAService {
 
     /// Effective leaf lifetime from the CA configuration.
     fn leaf_cert_ttl(&self) -> batata_common::datetime::Duration {
-        let config = self.ca_config.read().unwrap_or_else(|e| e.into_inner());
-        config
+        let snapshot = self.ca_snapshot();
+        snapshot
+            .ca_config
             .config
             .get("LeafCertTTL")
             .and_then(|v| v.as_str())
@@ -1178,7 +1201,7 @@ impl ConsulConnectCAService {
     /// endpoint so sidecar proxies can fetch all mTLS material in one call.
     pub fn get_service_identity(&self, service_id: &str, service_name: &str) -> ServiceIdentity {
         let leaf = self.get_leaf_cert(service_name);
-        let roots: Vec<CARoot> = self.roots.iter().map(|r| r.value().clone()).collect();
+        let roots = self.ca_snapshot().roots.clone();
         ServiceIdentity {
             service_name: service_name.to_string(),
             service_id: service_id.to_string(),
@@ -1759,21 +1782,18 @@ impl ConsulConnectCAService {
     /// Assemble the complete SDS material for a service from the leaf cache
     /// and the CA trust bundle. Returns `None` only when no CA material exists.
     pub fn get_connect_material_sync(&self, service: &str) -> Option<ConnectMaterial> {
-        if self.roots.is_empty() || self.read_ca_key_pem().is_empty() {
+        let snapshot = self.ca_snapshot();
+        if snapshot.roots.is_empty() || snapshot.ca_key_pem.is_empty() {
             return None;
         }
 
         let leaf = self.get_leaf_cert(service);
-        let active_id = self
-            .active_root_id
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let mut roots: Vec<CARoot> = self.roots.iter().map(|r| r.value().clone()).collect();
+        let active_id = &snapshot.active_root_id;
+        let mut roots = snapshot.roots.clone();
         // Active root first, followed by the rest of the trust bundle.
         roots.sort_by(|a, b| {
-            (b.id == active_id)
-                .cmp(&(a.id == active_id))
+            (b.id == *active_id)
+                .cmp(&(a.id == *active_id))
                 .then_with(|| a.id.cmp(&b.id))
         });
 
@@ -1893,24 +1913,22 @@ impl ConsulConnectCAService {
                         .map(|r| r.key().clone())
                 })
                 .unwrap_or_default();
-            if let Some(root) = new_roots.get(&active_id) {
-                *self.ca_cert_pem.write().unwrap_or_else(|e| e.into_inner()) =
-                    root.value().root_cert.clone();
-            }
-            if let Some(key_pem) = loaded_ca_key_pem {
-                *self.ca_key_pem.write().unwrap_or_else(|e| e.into_inner()) = key_pem;
-            }
-            if let Some(config) = loaded_ca_config {
-                *self.ca_config.write().unwrap_or_else(|e| e.into_inner()) = config;
-            }
-            *self
-                .active_root_id
-                .write()
-                .unwrap_or_else(|e| e.into_inner()) = active_id;
-            self.roots.clear();
-            for (id, root) in new_roots.into_iter() {
-                self.roots.insert(id, root);
-            }
+            let previous = self.ca_snapshot();
+            let ca_cert_pem = new_roots
+                .get(&active_id)
+                .map(|root| root.value().root_cert.clone())
+                .unwrap_or_else(|| previous.ca_cert_pem.clone());
+            let ca_key_pem = loaded_ca_key_pem.unwrap_or_else(|| previous.ca_key_pem.clone());
+            let ca_config = loaded_ca_config.unwrap_or_else(|| previous.ca_config.clone());
+            // Publish roots, active root, config and key as one atomic swap so
+            // concurrent readers never see a mixed old/new CA bundle.
+            self.replace_ca_snapshot(CaSnapshot {
+                roots: new_roots.into_iter().map(|(_, root)| root).collect(),
+                active_root_id: active_id,
+                ca_config,
+                ca_cert_pem,
+                ca_key_pem,
+            });
             self.index.fetch_max(
                 max_index.saturating_add(1),
                 std::sync::atomic::Ordering::SeqCst,
@@ -4031,7 +4049,7 @@ mod tests {
     fn test_ca_root_and_key_persist_across_with_rocks_instances() {
         let (db, _dir) = temp_ca_db();
         let first = ConsulConnectCAService::with_rocks(db.clone());
-        let roots_first: Vec<CARoot> = first.roots.iter().map(|r| r.value().clone()).collect();
+        let roots_first = first.ca_snapshot().roots.clone();
         assert_eq!(roots_first.len(), 1);
         let key_first = first.read_ca_key_pem();
 
@@ -4045,7 +4063,7 @@ mod tests {
         // A second service must load the same root and the same key instead
         // of generating a new one (the bug this guards against).
         let second = ConsulConnectCAService::with_rocks(db.clone());
-        let roots_second: Vec<CARoot> = second.roots.iter().map(|r| r.value().clone()).collect();
+        let roots_second = second.ca_snapshot().roots.clone();
         assert_eq!(roots_second.len(), 1);
         assert_eq!(roots_second[0].id, roots_first[0].id);
         assert_eq!(roots_second[0].root_cert, roots_first[0].root_cert);
@@ -4057,11 +4075,7 @@ mod tests {
     fn test_with_rocks_regenerates_root_when_key_missing() {
         let (db, _dir) = temp_ca_db();
         let first = ConsulConnectCAService::with_rocks(db.clone());
-        let old_root_id = first
-            .active_root_id
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let old_root_id = first.ca_snapshot().active_root_id.clone();
         let old_key = first.read_ca_key_pem();
 
         let cf = db.cf_handle(CF_CONSUL_CA_ROOTS).expect("CA roots CF");
@@ -4069,14 +4083,7 @@ mod tests {
             .expect("delete CA key");
 
         let second = ConsulConnectCAService::with_rocks(db.clone());
-        assert_ne!(
-            second
-                .active_root_id
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-            old_root_id
-        );
+        assert_ne!(second.ca_snapshot().active_root_id.clone(), old_root_id);
         assert_ne!(second.read_ca_key_pem(), old_key);
         assert!(
             db.get_cf(cf, ROCKS_KEY_CA_KEY.as_bytes())
@@ -4091,11 +4098,7 @@ mod tests {
     fn test_with_rocks_regenerates_root_when_key_id_mismatches() {
         let (db, _dir) = temp_ca_db();
         let first = ConsulConnectCAService::with_rocks(db.clone());
-        let old_root_id = first
-            .active_root_id
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let old_root_id = first.ca_snapshot().active_root_id.clone();
 
         // Replace the stored key with a different valid key while leaving the
         // recorded key id untouched; the loader must detect the mismatch.
@@ -4105,14 +4108,7 @@ mod tests {
             .expect("put mismatched key");
 
         let second = ConsulConnectCAService::with_rocks(db.clone());
-        assert_ne!(
-            second
-                .active_root_id
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-            old_root_id
-        );
+        assert_ne!(second.ca_snapshot().active_root_id.clone(), old_root_id);
         assert_ne!(second.read_ca_key_pem(), other_key);
     }
 
@@ -4225,11 +4221,7 @@ mod tests {
             create_index: 10,
             modify_index: 10,
         };
-        let mut new_config = service
-            .ca_config
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let mut new_config = service.ca_snapshot().ca_config.clone();
         new_config.state.insert(
             CA_KEY_ID_STATE_KEY.to_string(),
             ConsulConnectCAService::ca_key_id(&new_key_pem),
@@ -4262,14 +4254,73 @@ mod tests {
         assert_ne!(service.get_leaf_cert("web").cert_pem, cached_leaf.cert_pem);
         assert_eq!(service.read_ca_key_pem(), new_key_pem);
         assert_ne!(service.read_ca_key_pem(), old_key);
-        assert_eq!(
-            service
-                .active_root_id
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-            new_root_id
-        );
+        assert_eq!(service.ca_snapshot().active_root_id.clone(), new_root_id);
         assert!(service.ca_revision() > revision);
+    }
+
+    #[test]
+    fn test_ca_snapshot_stays_consistent_during_rotation() {
+        let (db, _dir) = temp_ca_db();
+        let service = ConsulConnectCAService::with_rocks(db.clone());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader_svc = service.clone();
+        let reader_stop = stop.clone();
+        let reader = std::thread::spawn(move || {
+            while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let snap = reader_svc.ca_snapshot();
+                let key_id = ConsulConnectCAService::ca_key_id(&snap.ca_key_pem);
+                assert_eq!(
+                    snap.ca_config
+                        .state
+                        .get(CA_KEY_ID_STATE_KEY)
+                        .map(String::as_str),
+                    Some(key_id.as_str()),
+                    "CA config and signing key must come from the same generation"
+                );
+                let active = snap
+                    .roots
+                    .iter()
+                    .find(|r| r.id == snap.active_root_id)
+                    .expect("active root must be present in the same snapshot");
+                assert_eq!(
+                    active.root_cert, snap.ca_cert_pem,
+                    "active root and cached CA cert must come from the same generation"
+                );
+            }
+        });
+
+        let cf = db.cf_handle(CF_CONSUL_CA_ROOTS).expect("CA roots CF");
+        for _ in 0..20 {
+            let (cert, key) = ConsulConnectCAService::generate_ca_root_cert();
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut config = ConsulConnectCAService::default_ca_config();
+            config.state.insert(
+                CA_KEY_ID_STATE_KEY.to_string(),
+                ConsulConnectCAService::ca_key_id(&key),
+            );
+            let root = CARoot {
+                id: id.clone(),
+                name: "Rotated Root Cert".to_string(),
+                root_cert: cert,
+                active: true,
+                create_index: 1,
+                modify_index: 1,
+            };
+            db.put_cf(cf, id.as_bytes(), serde_json::to_vec(&root).unwrap())
+                .unwrap();
+            db.put_cf(cf, ROCKS_KEY_ACTIVE_ROOT.as_bytes(), id.as_bytes())
+                .unwrap();
+            db.put_cf(cf, ROCKS_KEY_CA_KEY.as_bytes(), key.as_bytes())
+                .unwrap();
+            db.put_cf(
+                cf,
+                ROCKS_KEY_CA_CONFIG.as_bytes(),
+                serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+            service.refresh_from_rocks();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
     }
 }

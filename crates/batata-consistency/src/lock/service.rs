@@ -50,11 +50,15 @@ pub struct MemoryLockService {
     waiters: Arc<DashMap<String, Vec<LockWaiter>>>,
     /// Statistics
     stats: Arc<LockStatsCollector>,
+    /// Monotonic waiter id used to remove only the timed-out waiter, not every
+    /// waiter belonging to the same owner.
+    next_waiter_id: AtomicU64,
     /// Background task handle
     _cleanup_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 struct LockWaiter {
+    id: u64,
     owner: String,
     tx: mpsc::Sender<LockAcquireResult>,
     deadline: Instant,
@@ -93,6 +97,7 @@ impl MemoryLockService {
             locks: Arc::new(DashMap::new()),
             waiters: Arc::new(DashMap::new()),
             stats: Arc::new(LockStatsCollector::default()),
+            next_waiter_id: AtomicU64::new(1),
             _cleanup_handle: None,
         }
     }
@@ -115,6 +120,7 @@ impl MemoryLockService {
             locks: self.locks,
             waiters: self.waiters,
             stats: self.stats,
+            next_waiter_id: AtomicU64::new(1),
             _cleanup_handle: Some(handle),
         }
     }
@@ -145,24 +151,33 @@ impl MemoryLockService {
 
                 // Try to give lock to first waiter
                 if let Some(mut waiter_list) = waiters.get_mut(&key) {
-                    while !waiter_list.is_empty() {
-                        let waiter = waiter_list.remove(0);
-                        if waiter.deadline > Instant::now() {
-                            // Give lock to waiter
-                            if lock.acquire(&waiter.owner) {
-                                let result = LockAcquireResult {
-                                    acquired: true,
-                                    lock: Some(lock.clone()),
-                                    fence_token: lock.fence_token,
-                                    ..Default::default()
-                                };
-                                let _ = waiter.tx.try_send(result);
-                                break;
-                            }
-                        }
-                    }
+                    Self::wake_next_waiter(&mut lock, &mut waiter_list);
                 }
             }
+        }
+    }
+
+    /// Hand a released/expired lock to the first live waiter, if any.
+    ///
+    /// Callers must hold the `locks` shard guard before taking `waiters`, so
+    /// the lock order stays `locks -> waiters` everywhere in this service.
+    fn wake_next_waiter(lock: &mut DistributedLock, waiters: &mut Vec<LockWaiter>) {
+        while !waiters.is_empty() {
+            let waiter = waiters.remove(0);
+            if waiter.deadline <= Instant::now() {
+                continue;
+            }
+            if !lock.acquire(&waiter.owner) {
+                break;
+            }
+            let result = LockAcquireResult {
+                acquired: true,
+                lock: Some(lock.clone()),
+                fence_token: lock.fence_token,
+                ..Default::default()
+            };
+            let _ = waiter.tx.try_send(result);
+            break;
         }
     }
 
@@ -215,10 +230,10 @@ impl DistributedLockService for MemoryLockService {
 
         // Lock is held by someone else
         let current_owner = lock.owner.clone();
-        drop(lock);
 
         // If no wait time, return immediately
         if request.wait_ms == 0 {
+            drop(lock);
             self.stats
                 .failed_acquisitions
                 .fetch_add(1, Ordering::Relaxed);
@@ -230,17 +245,23 @@ impl DistributedLockService for MemoryLockService {
             });
         }
 
-        // Wait for lock
+        // Register the waiter while still holding the `locks` shard guard.
+        // `release()` and `cleanup_expired_locks()` take `locks` before
+        // `waiters`; if the guard were dropped first, a release in that window
+        // would see an empty waiter list and lose the wakeup until timeout.
         let (tx, mut rx) = mpsc::channel(1);
         let deadline = Instant::now() + Duration::from_millis(request.wait_ms);
-
-        let waiter = LockWaiter {
-            owner: request.owner.clone(),
-            tx,
-            deadline,
-        };
-
-        self.waiters.entry(key.clone()).or_default().push(waiter);
+        let waiter_id = self.next_waiter_id.fetch_add(1, Ordering::Relaxed);
+        self.waiters
+            .entry(key.clone())
+            .or_default()
+            .push(LockWaiter {
+                id: waiter_id,
+                owner: request.owner.clone(),
+                tx,
+                deadline,
+            });
+        drop(lock);
 
         // Wait with timeout
         let timeout = Duration::from_millis(request.wait_ms);
@@ -258,9 +279,9 @@ impl DistributedLockService for MemoryLockService {
                 Ok(result)
             }
             Ok(None) | Err(_) => {
-                // Timeout - remove from waiters
+                // Timeout - remove only this waiter, not other waits by the same owner
                 if let Some(mut waiters) = self.waiters.get_mut(&key) {
-                    waiters.retain(|w| w.owner != request.owner);
+                    waiters.retain(|w| w.id != waiter_id);
                 }
                 self.stats
                     .failed_acquisitions
@@ -318,19 +339,7 @@ impl DistributedLockService for MemoryLockService {
 
         // Notify first waiter
         if let Some(mut waiters) = self.waiters.get_mut(&key) {
-            while !waiters.is_empty() {
-                let waiter = waiters.remove(0);
-                if waiter.deadline > Instant::now() && lock.acquire(&waiter.owner) {
-                    let result = LockAcquireResult {
-                        acquired: true,
-                        lock: Some(lock.clone()),
-                        fence_token: lock.fence_token,
-                        ..Default::default()
-                    };
-                    let _ = waiter.tx.try_send(result);
-                    break;
-                }
-            }
+            Self::wake_next_waiter(&mut lock, &mut waiters);
         }
 
         Ok(LockReleaseResult {
@@ -436,6 +445,9 @@ impl DistributedLockService for MemoryLockService {
         if let Some(mut lock) = self.locks.get_mut(&key) {
             lock.force_release();
             self.stats.total_releases.fetch_add(1, Ordering::Relaxed);
+            if let Some(mut waiters) = self.waiters.get_mut(&key) {
+                Self::wake_next_waiter(&mut lock, &mut waiters);
+            }
             return Ok(true);
         }
 
@@ -710,5 +722,177 @@ mod tests {
         assert_eq!(stats.total_locks, 5);
         assert_eq!(stats.total_acquisitions, 5);
         assert_eq!(stats.active_locks, 5);
+    }
+
+    /// The waiter must be registered before `acquire()` releases the `locks`
+    /// shard guard; otherwise `release()` can slip in and lose the wakeup.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_waiter_registered_before_releasing_locks_guard() {
+        let service = MemoryLockService::new();
+        let key = MemoryLockService::generate_key("test", "ordered-wait");
+        let owner1 = service
+            .acquire(LockAcquireRequest {
+                namespace: "test".into(),
+                name: "ordered-wait".into(),
+                owner: "client-1".into(),
+                ttl_ms: 30_000,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(owner1.acquired);
+
+        // Block `waiters` access while `acquire()` is trying to register.
+        let svc = Arc::new(service);
+        let waiter_guard = svc.waiters.entry(key.clone()).or_default();
+        let waiter_svc = svc.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_svc
+                .acquire(LockAcquireRequest {
+                    namespace: "test".into(),
+                    name: "ordered-wait".into(),
+                    owner: "client-2".into(),
+                    ttl_ms: 30_000,
+                    wait_ms: 10_000,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        });
+
+        // Wait until the waiter is blocked on `waiters` while holding `locks`.
+        // Use a wall-clock deadline rather than a fixed yield count so a busy
+        // test runner cannot make the spawned task miss the probe window.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if svc.locks.try_get_mut(&key).is_locked() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("acquire must hold the locks guard while registering");
+
+        drop(waiter_guard);
+        let release = svc
+            .release(LockReleaseRequest {
+                namespace: "test".into(),
+                name: "ordered-wait".into(),
+                owner: "client-1".into(),
+                fence_token: None,
+            })
+            .await
+            .unwrap();
+        assert!(release.released);
+
+        let result = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("waiter must be woken by release")
+            .unwrap();
+        assert!(result.acquired);
+        assert_eq!(result.lock.unwrap().owner.as_deref(), Some("client-2"));
+    }
+
+    /// Timing out one waiter with the same owner must not remove another
+    /// waiter by the same owner.
+    #[tokio::test]
+    async fn test_waiter_timeout_removes_only_its_own_waiter() {
+        let service = Arc::new(MemoryLockService::new());
+        let key = MemoryLockService::generate_key("test", "same-owner-waiters");
+        let first = service
+            .acquire(LockAcquireRequest {
+                namespace: "test".into(),
+                name: "same-owner-waiters".into(),
+                owner: "client-1".into(),
+                ttl_ms: 30_000,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(first.acquired);
+
+        let short_svc = service.clone();
+        let short = tokio::spawn(async move {
+            short_svc
+                .acquire(LockAcquireRequest {
+                    namespace: "test".into(),
+                    name: "same-owner-waiters".into(),
+                    owner: "client-2".into(),
+                    ttl_ms: 30_000,
+                    wait_ms: 60,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        });
+        let long_svc = service.clone();
+        let long = tokio::spawn(async move {
+            long_svc
+                .acquire(LockAcquireRequest {
+                    namespace: "test".into(),
+                    name: "same-owner-waiters".into(),
+                    owner: "client-2".into(),
+                    ttl_ms: 30_000,
+                    wait_ms: 2000,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(service.waiters.get(&key).map(|w| w.len()).unwrap_or(0), 2);
+
+        assert!(!short.await.unwrap().acquired);
+
+        // Release while the long waiter is still queued; it must be woken.
+        let release = service
+            .release(LockReleaseRequest {
+                namespace: "test".into(),
+                name: "same-owner-waiters".into(),
+                owner: "client-1".into(),
+                fence_token: None,
+            })
+            .await
+            .unwrap();
+        assert!(release.released);
+        let acquired = tokio::time::timeout(Duration::from_millis(500), long)
+            .await
+            .expect("second waiter must survive first waiter's timeout")
+            .unwrap();
+        assert!(acquired.acquired);
+        assert_eq!(service.waiters.get(&key).map(|w| w.len()).unwrap_or(0), 0);
+    }
+
+    #[tokio::test]
+    async fn test_force_release_wakes_waiter() {
+        let service = MemoryLockService::new();
+        service
+            .acquire(LockAcquireRequest {
+                namespace: "test".into(),
+                name: "force-wait".into(),
+                owner: "client-1".into(),
+                ttl_ms: 30_000,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let waiter = Box::pin(service.acquire(LockAcquireRequest {
+            namespace: "test".into(),
+            name: "force-wait".into(),
+            owner: "client-2".into(),
+            ttl_ms: 30_000,
+            wait_ms: 2000,
+            ..Default::default()
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(service.force_release("test", "force-wait").await.unwrap());
+
+        let result = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("force_release must wake waiter")
+            .unwrap();
+        assert!(result.acquired);
     }
 }

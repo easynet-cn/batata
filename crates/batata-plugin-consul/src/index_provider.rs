@@ -6,7 +6,7 @@ use std::sync::Arc;
 ///
 /// Blocking queries only wake when the **relevant table** changes, not on
 /// any write — this is the key difference from the previous global counter.
-use std::sync::RwLock;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -164,7 +164,7 @@ pub struct ConsulTableIndex {
     /// Durable table-index store. `None` keeps the historical in-memory-only
     /// behavior used by isolated unit tests; production code always attaches
     /// a Consul store before serving requests.
-    persisted_store: Arc<RwLock<Option<crate::store::IndexSink>>>,
+    persisted_store: Arc<OnceLock<crate::store::IndexSink>>,
     /// Exact-key blocking-query waiters on `/v1/kv/{key}`.
     ///
     /// Upstream Consul's KV blocking query registers a memdb watch on the
@@ -224,7 +224,7 @@ impl ConsulTableIndex {
             namespaces: Arc::new(TableState::new(1)),
             partitions: Arc::new(TableState::new(1)),
             events: Arc::new(TableState::new(1)),
-            persisted_store: Arc::new(RwLock::new(None)),
+            persisted_store: Arc::new(OnceLock::new()),
             kv_exact_watches: Arc::new(DashMap::new()),
             kv_prefix_watches: Arc::new(DashMap::new()),
             kv_graveyard: Arc::new(DashMap::new()),
@@ -280,11 +280,9 @@ impl ConsulTableIndex {
         self.restore_from_db(&db)?;
         let sink =
             crate::store::IndexSink::Rocks(Arc::new(crate::store::rocks::RocksStore::new(db)));
-        let mut guard = self
-            .persisted_store
-            .write()
-            .map_err(|e| anyhow::anyhow!("index provider DB lock poisoned: {e}"))?;
-        *guard = Some(sink);
+        // Startup attaches one durable store; OnceLock keeps every subsequent
+        // index write lock-free.
+        let _ = self.persisted_store.set(sink);
         Ok(())
     }
 
@@ -295,11 +293,9 @@ impl ConsulTableIndex {
         let sink = store
             .index_sink()
             .ok_or_else(|| anyhow::anyhow!("Consul store does not support an index sink"))?;
-        let mut guard = self
-            .persisted_store
-            .write()
-            .map_err(|e| anyhow::anyhow!("index provider DB lock poisoned: {e}"))?;
-        *guard = Some(sink);
+        // Startup attaches one durable store; OnceLock keeps every subsequent
+        // index write lock-free.
+        let _ = self.persisted_store.set(sink);
         Ok(())
     }
 
@@ -430,13 +426,9 @@ impl ConsulTableIndex {
     }
 
     fn persist(&self, table: ConsulTable, index: u64) {
-        let store = self
-            .persisted_store
-            .read()
-            .map_err(|e| anyhow::anyhow!("index provider store lock poisoned: {e}"))
-            .ok()
-            .and_then(|guard| guard.clone());
-        let Some(sink) = store else { return };
+        let Some(sink) = self.persisted_store.get().cloned() else {
+            return;
+        };
         sink.put(crate::store::WriteOp::put(
             CF_CONSUL_INDEXES,
             table.index_key().as_bytes().to_vec(),
@@ -626,13 +618,7 @@ impl ConsulTableIndex {
         } else {
             self.kv_key_index.remove(key);
         }
-        let store = self
-            .persisted_store
-            .read()
-            .map_err(|e| anyhow::anyhow!("index provider store lock poisoned: {e}"))
-            .ok()
-            .and_then(|guard| guard.clone());
-        if let Some(sink) = store {
+        if let Some(sink) = self.persisted_store.get().cloned() {
             let tombstone_key = format!("{KV_TOMBSTONE_PREFIX}{key}");
             sink.put(crate::store::WriteOp::put(
                 CF_CONSUL_INDEXES,

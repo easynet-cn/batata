@@ -18,6 +18,10 @@ use super::rule_store::{DEFAULT_RULE_FILE, FileRuleStore, RuleStore};
 use crate::Plugin;
 
 /// Token bucket for TPS rate limiting (PLG-002)
+///
+/// Both refill and consumption are lock-free CAS loops: a single atomic
+/// timestamp claims each refill window, so concurrent callers can never add
+/// the same interval twice and no `.await` is needed on the hot path.
 #[derive(Debug)]
 pub struct TokenBucket {
     /// Current token count (scaled by 1000 for precision)
@@ -26,8 +30,10 @@ pub struct TokenBucket {
     max_tokens: u64,
     /// Tokens per second (scaled by 1000)
     tokens_per_second: u64,
-    /// Last refill time
-    last_refill: RwLock<Instant>,
+    /// Epoch used to express `last_refill_us` as a compact atomic offset
+    start: Instant,
+    /// Microseconds since `start` of the last claimed refill window
+    last_refill_us: AtomicU64,
 }
 
 impl TokenBucket {
@@ -38,13 +44,14 @@ impl TokenBucket {
             tokens: AtomicU64::new(max_tokens),
             max_tokens,
             tokens_per_second: (max_tps as u64) * 1000,
-            last_refill: RwLock::new(Instant::now()),
+            start: Instant::now(),
+            last_refill_us: AtomicU64::new(0),
         }
     }
 
     /// Attempt to consume `count` tokens, returning `true` if allowed.
-    pub async fn try_acquire(&self, count: u32) -> bool {
-        self.refill().await;
+    pub fn try_acquire(&self, count: u32) -> bool {
+        self.refill();
 
         let required = (count as u64) * 1000;
         let mut current = self.tokens.load(Ordering::Relaxed);
@@ -66,21 +73,44 @@ impl TokenBucket {
         }
     }
 
-    async fn refill(&self) {
-        let now = Instant::now();
-        let mut last = self.last_refill.write().await;
+    fn refill(&self) {
+        let now_us = self.start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let last = self.last_refill_us.load(Ordering::Relaxed);
 
-        let elapsed = now.duration_since(*last);
-        if elapsed.as_millis() < 1 {
+        loop {
+            let delta_us = now_us.saturating_sub(last);
+            if delta_us < 1000 {
+                return;
+            }
+
+            // Only the winner of this CAS may credit the interval, preventing
+            // concurrent refills from adding the same tokens multiple times.
+            if self
+                .last_refill_us
+                .compare_exchange_weak(last, now_us, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+            {
+                continue;
+            }
+
+            let tokens_to_add = ((delta_us as u128 * self.tokens_per_second as u128) / 1_000_000)
+                .min(u64::MAX as u128) as u64;
+            if tokens_to_add > 0 {
+                let mut current = self.tokens.load(Ordering::Relaxed);
+                loop {
+                    let next = current.saturating_add(tokens_to_add).min(self.max_tokens);
+                    match self.tokens.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => break,
+                        Err(value) => current = value,
+                    }
+                }
+            }
             return;
-        }
-
-        let tokens_to_add = (elapsed.as_micros() as u64 * self.tokens_per_second) / 1_000_000;
-        if tokens_to_add > 0 {
-            let current = self.tokens.load(Ordering::Relaxed);
-            let new_tokens = std::cmp::min(current + tokens_to_add, self.max_tokens);
-            self.tokens.store(new_tokens, Ordering::Relaxed);
-            *last = now;
         }
     }
 
@@ -495,7 +525,7 @@ impl ControlPlugin for DefaultControlPlugin {
 
         if let Some(rule) = self.find_matching_rate_rule(ctx, &rules) {
             let limiter = self.get_or_create_rate_limiter(rule);
-            let allowed = limiter.try_acquire(1).await;
+            let allowed = limiter.try_acquire(1);
 
             if allowed {
                 self.allowed_requests.fetch_add(1, Ordering::Relaxed);
@@ -514,7 +544,7 @@ impl ControlPlugin for DefaultControlPlugin {
             }
         } else {
             // Use default limiter
-            let allowed = self.default_limiter.try_acquire(1).await;
+            let allowed = self.default_limiter.try_acquire(1);
 
             if allowed {
                 self.allowed_requests.fetch_add(1, Ordering::Relaxed);
@@ -674,11 +704,38 @@ mod tests {
 
         // Should allow 10 requests
         for _ in 0..10 {
-            assert!(bucket.try_acquire(1).await);
+            assert!(bucket.try_acquire(1));
         }
 
         // 11th should fail
-        assert!(!bucket.try_acquire(1).await);
+        assert!(!bucket.try_acquire(1));
+    }
+
+    /// Concurrent refills must credit the elapsed interval only once.
+    #[test]
+    fn test_concurrent_refill_credits_interval_once() {
+        let mut bucket = TokenBucket::new(1, 10);
+        for _ in 0..10 {
+            assert!(bucket.try_acquire(1));
+        }
+        assert!(!bucket.try_acquire(1));
+
+        // Simulate 1 second of elapsed time so exactly one whole token is due.
+        bucket.start = Instant::now() - Duration::from_secs(1);
+        let bucket = Arc::new(bucket);
+
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let bucket = bucket.clone();
+                std::thread::spawn(move || bucket.try_acquire(1))
+            })
+            .collect();
+        let allowed = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|allowed| *allowed)
+            .count();
+        assert_eq!(allowed, 1, "only one refill window may be credited");
     }
 
     #[tokio::test]
