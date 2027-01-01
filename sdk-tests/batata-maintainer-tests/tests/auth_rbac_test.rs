@@ -173,10 +173,10 @@ async fn test_permission_enforcement() {
         .unwrap();
 
     // Login as limited user
-    let limited_config = batata_client::http::HttpClientConfig::new(common::SERVER_URL)
+    let limited_config = batata_client::http::HttpClientConfig::new(common::SERVER_URL.as_str())
         .with_auth(&username, "Test1234!")
-        .with_context_path("/nacos")
-        .with_auth_endpoint("/nacos/v3/auth/user/login")
+        .with_context_path(common::CONTEXT_PATH.as_str())
+        .with_auth_endpoint(common::AUTH_ENDPOINT.as_str())
         .with_timeouts(5000, 30000);
     let limited_http = batata_client::http::BatataHttpClient::new(limited_config)
         .await

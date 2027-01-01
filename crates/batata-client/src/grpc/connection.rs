@@ -94,35 +94,21 @@ impl GrpcConnection {
         let connection_id = Self::server_check(&channel, access_token).await?;
         debug!("Server check OK, connection_id: {}", connection_id);
 
-        // Step 2: Open bi-directional stream
+        // Step 2: Queue ConnectionSetupRequest before opening the bi-stream.
+        //
+        // Upstream Nacos 3.3.x's `GrpcBiStreamRequestAcceptor` returns HTTP/2
+        // response headers only after it receives the first client message
+        // (`ConnectionSetupRequest`). tonic's `request_bi_stream(...).await`
+        // waits for those headers before polling the outbound stream, so
+        // awaiting the stream before queueing setup deadlocks against upstream.
+        // The official Java SDK's async bidi stub avoids this because it sends
+        // HEADERS and the first DATA frame without waiting for the response.
+        // Pre-queueing setup into the bounded mpsc channel (empty at this point,
+        // so the send completes immediately) lets tonic emit the first DATA
+        // frame as soon as the stream starts.
         let (bi_stream_tx, client_rx) = mpsc::channel::<Payload>(push_channel_capacity);
         let (push_tx, server_push_rx) = mpsc::channel::<Payload>(push_channel_capacity);
 
-        let mut bi_client = BiRequestStreamClient::new(channel.clone());
-        let client_stream = ReceiverStream::new(client_rx);
-
-        let response = bi_client.request_bi_stream(client_stream).await?;
-        let mut server_stream = response.into_inner();
-
-        // Spawn task to read server pushes
-        tokio::spawn(async move {
-            while let Ok(Some(payload)) = server_stream.message().await {
-                let payload_type = payload
-                    .metadata
-                    .as_ref()
-                    .map(|m| m.r#type.as_str())
-                    .unwrap_or("unknown");
-                debug!("Received server push: type={}", payload_type);
-
-                if push_tx.send(payload).await.is_err() {
-                    warn!("Server push receiver dropped, stopping stream reader");
-                    break;
-                }
-            }
-            debug!("Bi-stream read loop ended");
-        });
-
-        // Step 3: Send ConnectionSetupRequest via bi-stream
         let mut all_labels = labels;
         all_labels.insert(LABEL_SOURCE.to_string(), LABEL_SOURCE_SDK.to_string());
         all_labels.insert(LABEL_MODULE.to_string(), module.to_string());
@@ -154,13 +140,41 @@ impl GrpcConnection {
             ..Default::default()
         };
         let setup_payload = setup_req.to_payload(Some(metadata));
-
         bi_stream_tx
             .send(setup_payload)
             .await
             .map_err(|_| ClientError::NotConnected)?;
+        debug!("Connection setup queued for module={}", module);
 
-        debug!("Connection setup sent for module={}", module);
+        // Step 3: Open bi-directional stream in the background and read server
+        // pushes. Upstream Nacos delays bi-stream response headers until it has
+        // processed the first client message; awaiting headers here adds a
+        // ~20s stall to every connection. The official Java SDK's async stub
+        // likewise does not wait for response headers before returning.
+        let mut bi_client = BiRequestStreamClient::new(channel.clone());
+        let client_stream = ReceiverStream::new(client_rx);
+        tokio::spawn(async move {
+            match bi_client.request_bi_stream(client_stream).await {
+                Ok(response) => {
+                    let mut server_stream = response.into_inner();
+                    while let Ok(Some(payload)) = server_stream.message().await {
+                        let payload_type = payload
+                            .metadata
+                            .as_ref()
+                            .map(|m| m.r#type.as_str())
+                            .unwrap_or("unknown");
+                        debug!("Received server push: type={}", payload_type);
+
+                        if push_tx.send(payload).await.is_err() {
+                            warn!("Server push receiver dropped, stopping stream reader");
+                            break;
+                        }
+                    }
+                    debug!("Bi-stream read loop ended");
+                }
+                Err(err) => warn!("Bi-stream setup failed: {}", err),
+            }
+        });
 
         // Brief delay for server to process setup (configurable via push_channel_capacity param context)
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;

@@ -1,7 +1,13 @@
 //! Shared test utilities for batata-maintainer functional tests.
+//!
+//! Target selection (defaults match the existing matrix):
+//! - `BATATA_SDK_SERVER`: host:port, default `127.0.0.1:8848`
+//! - `BATATA_SDK_USERNAME` / `BATATA_SDK_PASSWORD`: default `nacos` / `nacos`
+//! - `BATATA_SDK_CONTEXT_PATH`: default `/nacos` (upstream Nacos 3.3.x may use
+//!   an empty context path when its console and server APIs share port 8848)
 #![allow(dead_code)] // Each test binary only uses part of this shared module.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use batata_client::{
     api::BatataApiClient,
@@ -9,15 +15,31 @@ use batata_client::{
     http::{BatataHttpClient, HttpClientConfig},
 };
 
-pub const SERVER_URL: &str = "http://127.0.0.1:8848";
-pub const USERNAME: &str = "nacos";
-pub const PASSWORD: &str = "nacos";
+pub static SERVER_ADDR: LazyLock<String> = LazyLock::new(|| {
+    std::env::var("BATATA_SDK_SERVER").unwrap_or_else(|_| "127.0.0.1:8848".to_string())
+});
+pub static SERVER_URL: LazyLock<String> = LazyLock::new(|| format!("http://{}", *SERVER_ADDR));
+pub static USERNAME: LazyLock<String> =
+    LazyLock::new(|| std::env::var("BATATA_SDK_USERNAME").unwrap_or_else(|_| "nacos".to_string()));
+pub static PASSWORD: LazyLock<String> =
+    LazyLock::new(|| std::env::var("BATATA_SDK_PASSWORD").unwrap_or_else(|_| "nacos".to_string()));
+pub static CONTEXT_PATH: LazyLock<String> = LazyLock::new(|| {
+    let raw = std::env::var("BATATA_SDK_CONTEXT_PATH").unwrap_or_else(|_| "/nacos".to_string());
+    if raw.is_empty() || raw == "/" {
+        String::new()
+    } else {
+        format!("/{}", raw.trim_matches('/'))
+    }
+});
+/// Login endpoint derived from `CONTEXT_PATH`.
+pub static AUTH_ENDPOINT: LazyLock<String> =
+    LazyLock::new(|| format!("{}/v3/auth/user/login", *CONTEXT_PATH));
 
 pub async fn create_api_client() -> anyhow::Result<BatataApiClient> {
-    let config = HttpClientConfig::new(SERVER_URL)
-        .with_auth(USERNAME, PASSWORD)
-        .with_context_path("/nacos")
-        .with_auth_endpoint("/nacos/v3/auth/user/login")
+    let config = HttpClientConfig::new(SERVER_URL.as_str())
+        .with_auth(USERNAME.as_str(), PASSWORD.as_str())
+        .with_context_path(CONTEXT_PATH.as_str())
+        .with_auth_endpoint(AUTH_ENDPOINT.as_str())
         .with_timeouts(5000, 30000);
     let http = BatataHttpClient::new(config).await?;
     Ok(BatataApiClient::new(http))

@@ -641,20 +641,27 @@ pub struct ConfigQueryResponse {
     #[serde(flatten)]
     /// The `response` field.
     pub response: Response,
-    /// The `content` field.
+    /// The `content` field. Upstream Nacos omits content/md5 and the other
+    /// payload fields on a `CONFIG_NOT_FOUND` (300) response, so the Rust SDK
+    /// must accept their absence when talking to upstream.
+    #[serde(default)]
     pub content: String,
     /// The `encrypted_data_key` field.
+    #[serde(default)]
     pub encrypted_data_key: String,
     /// The `content_type` field.
+    #[serde(default)]
     pub content_type: String,
     /// The `md5` field.
+    #[serde(default)]
     pub md5: String,
     /// The `last_modified` field.
+    #[serde(default)]
     pub last_modified: i64,
     /// The beta flag. Upstream Jackson derives the wire name `beta` from
     /// `isBeta()` / `setBeta()`; accept `isBeta` on input for older peers but
     /// always emit `beta` to match upstream 3.3.1.
-    #[serde(rename = "beta", alias = "isBeta")]
+    #[serde(default, rename = "beta", alias = "isBeta")]
     pub is_beta: bool,
     /// The `tag` field. Upstream `JacksonUtils` omits null fields, so a plain
     /// config query carries no `tag` key at all.
@@ -1024,6 +1031,24 @@ mod tests {
         let from_legacy: ConfigQueryResponse = serde_json::from_str(&legacy_wire).unwrap();
         assert!(from_upstream.is_beta);
         assert!(from_legacy.is_beta);
+    }
+
+    #[test]
+    fn config_query_response_accepts_upstream_not_found_shape() {
+        // Upstream Nacos 3.3.2 omits content/md5/contentType/lastModified/beta
+        // on a CONFIG_NOT_FOUND response; the SDK must deserialize it without
+        // failing (regression guard for serde(default) on payload fields).
+        let upstream_not_found = r#"{"resultCode":300,"errorCode":300,"success":false,"message":"config data not exist"}"#;
+        let parsed: ConfigQueryResponse = serde_json::from_str(upstream_not_found).unwrap();
+        assert_eq!(
+            parsed.response.result_code,
+            ConfigQueryResponse::CONFIG_NOT_FOUND
+        );
+        assert_eq!(parsed.content, "");
+        assert_eq!(parsed.md5, "");
+        assert_eq!(parsed.content_type, "");
+        assert_eq!(parsed.last_modified, 0);
+        assert!(!parsed.is_beta);
     }
 
     #[test]

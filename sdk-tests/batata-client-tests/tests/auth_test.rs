@@ -12,7 +12,11 @@ use std::sync::Arc;
 #[tokio::test]
 async fn test_jwt_login_success() {
     common::init_tracing();
-    let provider = JwtAuthProvider::new(common::USERNAME, common::PASSWORD, "/nacos");
+    let provider = JwtAuthProvider::new(
+        common::USERNAME.as_str(),
+        common::PASSWORD.as_str(),
+        common::CONTEXT_PATH.as_str(),
+    );
     let servers = vec![common::SERVER_URL.to_string()];
 
     let ok = provider.login(&servers).await;
@@ -63,9 +67,9 @@ async fn test_security_proxy_merge() {
     let mut proxy = SecurityProxy::new();
 
     let jwt = Arc::new(JwtAuthProvider::new(
-        common::USERNAME,
-        common::PASSWORD,
-        "/nacos",
+        common::USERNAME.as_str(),
+        common::PASSWORD.as_str(),
+        common::CONTEXT_PATH.as_str(),
     ));
     let aksk = Arc::new(AccessKeyAuthProvider::new("my-ak", "my-sk"));
 
