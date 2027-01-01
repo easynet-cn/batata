@@ -56,6 +56,10 @@ anyhow = { workspace = true }
 
 # ZIP archive support
 zip = { workspace = true }
+# Upstream `.well-known` v0.2 digests hash Java ZipOutputStream bytes; its
+# default zlib deflate stream differs from rust_backend / zlib-rs, so pin C zlib.
+flate2 = { workspace = true, features = ["zlib"] }
+crc32fast = "1.5"
 
 # Hashing
 md-5 = { workspace = true }

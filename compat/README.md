@@ -50,13 +50,16 @@ compat/
   and batata, with a recording proxy and offline field-level wire diff.
   Advisory/report-only (not a CI gate). See its
   [README](nacos/sdk-diff/README.md) for the A/B method and recorded findings.
-- [`compat/nacos/ai-diff/`](nacos/ai-diff/) — runs deterministic `/v3/console/ai/*`
-  business workflows (Skill / AgentSpec / A2A lifecycle) against upstream Nacos
-  3.3.2 and batata through the `sdk-diff` recording proxy; compares behaviour,
-  normalized responses and `ab-compat-`-filtered AI state deltas so upstream's
-  built-in AI seed rows do not create false divergence. Scenarios are derived
-  from upstream controller tests at pinned commit `0663cd1e`. Advisory/report-only.
-  See its [README](nacos/ai-diff/README.md) for details.
+- [`compat/nacos/ai-diff/`](nacos/ai-diff/) — runs 51 deterministic AI business
+  steps across five surfaces (console CRUD/lifecycle, admin ZIP upload/download,
+  `/v3/client/ai/*`, `.well-known` skills discovery with Java-compatible archive
+  digests, and a hermetic import pipeline) plus 6 post-restart readback steps
+  against upstream Nacos 3.3.2 and batata through the `sdk-diff` recording
+  proxy; compares behaviour, normalized responses and `ab-compat-`-filtered AI
+  state deltas so upstream's built-in AI seed rows do not create false
+  divergence. Scenarios are derived from upstream controller tests at pinned
+  commit `0663cd1e`. Advisory/report-only (latest: 46 PASS / 5 OBSERVATION /
+  0 RESPONSE_DIFF). See its [README](nacos/ai-diff/README.md) for details.
 - [`compat/nacos/sdk-ab/`](nacos/sdk-ab/) — runs the **unmodified** Java and Go
   `sdk-tests` suites against upstream Nacos 3.3.2 and batata through the
   recording proxy, producing per-case behaviour A/B, per-language wire diff,

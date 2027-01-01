@@ -32,6 +32,17 @@ fn parse_datetime_to_millis(s: &str) -> Option<i64> {
     s.parse::<i64>().ok()
 }
 
+/// Upstream stores a per-save `uniformId` (epoch millis) in every
+/// `AgentSpecResource.metadata` for consistency tracking. Derive it from the
+/// version row timestamps so the wire shape matches without changing storage.
+fn uniform_id_of(ver: &AiResourceVersionInfo) -> i64 {
+    ver.gmt_modified
+        .as_deref()
+        .or(ver.gmt_create.as_deref())
+        .and_then(parse_datetime_to_millis)
+        .unwrap_or_default()
+}
+
 /// AgentSpec operation service backed by ai_resource/ai_resource_version tables
 pub struct AgentSpecOperationService {
     persistence: Arc<dyn PersistenceService>,
@@ -334,17 +345,23 @@ impl AgentSpecOperationService {
 
         let mut resources = HashMap::new();
         let mut content = None;
+        let uniform_id = uniform_id_of(&ver);
         for file in &storage.files {
             if file.name == AGENTSPEC_MAIN_FILE {
                 content = file.content.clone();
             } else {
+                let mut metadata = HashMap::new();
+                metadata.insert(
+                    "uniformId".to_string(),
+                    serde_json::Value::Number(uniform_id.into()),
+                );
                 let r = AgentSpecResource {
                     name: file.name.clone(),
                     resource_type: file.file_type.clone(),
                     content: file.content.clone(),
-                    metadata: HashMap::new(),
+                    metadata,
                 };
-                resources.insert(r.resource_identifier(), r);
+                resources.insert(r.resource_map_key(), r);
             }
         }
 
@@ -400,7 +417,7 @@ impl AgentSpecOperationService {
                     content: None,
                     metadata: HashMap::new(),
                 };
-                resources.insert(r.resource_identifier(), r);
+                resources.insert(r.resource_map_key(), r);
             }
         }
 
@@ -1042,17 +1059,23 @@ impl AgentSpecOperationService {
 
         let mut resources = HashMap::new();
         let mut content = None;
+        let uniform_id = uniform_id_of(&ver);
         for file in &storage.files {
             if file.name == AGENTSPEC_MAIN_FILE {
                 content = file.content.clone();
             } else {
+                let mut metadata = HashMap::new();
+                metadata.insert(
+                    "uniformId".to_string(),
+                    serde_json::Value::Number(uniform_id.into()),
+                );
                 let r = AgentSpecResource {
                     name: file.name.clone(),
                     resource_type: file.file_type.clone(),
                     content: file.content.clone(),
-                    metadata: HashMap::new(),
+                    metadata,
                 };
-                resources.insert(r.resource_identifier(), r);
+                resources.insert(r.resource_map_key(), r);
             }
         }
 

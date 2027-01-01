@@ -285,6 +285,7 @@ async fn get_server(
     );
 
     let ns = normalize_namespace(query.namespace_id.as_deref());
+    let name = query.mcp_name.clone().unwrap_or_default();
     match mcp_service
         .get_mcp_server_detail(
             ns,
@@ -295,7 +296,20 @@ async fn get_server(
         )
         .await
     {
-        Ok(Some(server)) => HttpResponse::Ok().json(Result::success(server)),
+        Ok(Some(server)) => {
+            let versions = if name.is_empty() {
+                Vec::new()
+            } else {
+                mcp_service
+                    .list_mcp_server_versions(ns, &name, None, 1, 100)
+                    .await
+                    .map(|page| page.page_items)
+                    .unwrap_or_default()
+            };
+            HttpResponse::Ok().json(Result::success(super::mcp_detail::from_server(
+                &server, &versions,
+            )))
+        }
         Ok(None) => Result::<()>::http_not_found(
             &batata_common::error::RESOURCE_NOT_FOUND,
             "MCP server not found",

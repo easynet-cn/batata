@@ -615,6 +615,10 @@ stage_check() {
         && python3 "${ROOT}/compat/nacos/ai-diff/scripts/analyze.py" --self-test \
         >> "$LOG_DIR/check-ai-diff.log" 2>&1 \
         && python3 "${ROOT}/compat/nacos/ai-diff/scripts/gen_compose.py" --self-test \
+        >> "$LOG_DIR/check-ai-diff.log" 2>&1 \
+        && python3 "${ROOT}/compat/nacos/ai-diff/scripts/import_stub.py" --self-test \
+        >> "$LOG_DIR/check-ai-diff.log" 2>&1 \
+        && python3 "${ROOT}/compat/nacos/ai-diff/scripts/seed_inventory.py" --self-test \
         >> "$LOG_DIR/check-ai-diff.log" 2>&1; }; then
         record_failure check "AI diff harness self-tests failed"
         guard_rc=1

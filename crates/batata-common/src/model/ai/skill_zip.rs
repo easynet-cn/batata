@@ -147,19 +147,22 @@ fn skill_from_entries(
 
     let description = front_matter.get("description").cloned();
 
-    // Parse resources
+    // Parse resources belonging to this skill only. Upstream
+    // `SkillZipParser.filterEntriesByPrefix` scopes every resource to the
+    // SKILL.md directory, so sibling folders never leak into a skill.
     let mut resources = HashMap::new();
 
     for (path, content) in entries {
-        // Strip root prefix
-        let relative = if !root_prefix.is_empty() && path.starts_with(root_prefix) {
+        let relative: &str = if !root_prefix.is_empty() {
+            if !path.starts_with(root_prefix) {
+                continue;
+            }
             &path[root_prefix.len()..]
         } else {
             path.as_str()
         };
 
-        // Skip SKILL.md if found again at a different path
-        if relative == "SKILL.md" {
+        if relative.is_empty() || relative == "SKILL.md" {
             continue;
         }
 
@@ -208,20 +211,66 @@ fn skill_from_entries(
 /// One skill candidate found in a multi-skill ZIP.
 #[derive(Debug, Clone)]
 pub struct SkillZipEntry {
-    /// Top-level directory the skill was found in (empty for a bare archive).
+    /// Directory prefix reported upstream as `entryPath` (`""` for a root SKILL.md).
     pub entry_path: String,
+    /// Folder name reported upstream in batch failures (`"unknown"` when no SKILL.md exists).
+    pub folder: String,
     /// The parsed skill, when the directory held a usable SKILL.md.
     pub skill: Option<Skill>,
     /// Why the directory could not be parsed, when it could not.
     pub error: Option<String>,
+    /// Upstream `ParseFailureType.NOT_A_SKILL` (a peer directory without SKILL.md).
+    pub not_a_skill: bool,
 }
 
-/// Parse every skill contained in a ZIP archive.
+/// Directory prefix of a `SKILL.md` entry, ending with `/` (`""` for root).
+fn skill_prefix(skill_md_path: &str) -> String {
+    match skill_md_path.rfind('/') {
+        Some(idx) => skill_md_path[..=idx].to_string(),
+        None => String::new(),
+    }
+}
+
+/// Final directory name of a trailing-slash prefix.
+fn folder_of(prefix: &str) -> String {
+    let trimmed = prefix.trim_end_matches('/');
+    match trimmed.rfind('/') {
+        Some(idx) => trimmed[idx + 1..].to_string(),
+        None => trimmed.to_string(),
+    }
+}
+
+/// Upstream `SkillZipParser.isIgnorableDirectory`.
+fn is_ignorable_directory(folder: &str) -> bool {
+    folder.starts_with('.') || folder == "__MACOSX" || folder == "node_modules"
+}
+
+/// Upstream `SkillZipParser.extractPrefixAtDepth`: first `depth` directory
+/// segments of `path`, returned as `(prefix, folder)`.
+fn extract_prefix_at_depth(path: &str, depth: usize) -> Option<(String, String)> {
+    if depth == 0 {
+        return None;
+    }
+    let mut slashes = 0;
+    for (idx, ch) in path.char_indices() {
+        if ch == '/' {
+            slashes += 1;
+            if slashes == depth {
+                let prefix = path[..=idx].to_string();
+                let folder = path[..idx].rsplit('/').next().unwrap_or("").to_string();
+                return Some((prefix, folder));
+            }
+        }
+    }
+    None
+}
+
+/// Parse every skill contained in a ZIP archive, mirroring upstream
+/// `SkillZipParser.parseMultipleSkillsFromZip`.
 ///
-/// A multi-skill ZIP holds one-level subdirectories, each with its own
-/// SKILL.md — the layout upstream requires for `POST /upload/batch`.
-/// Directories without a SKILL.md are reported with an error rather than
-/// silently dropped, so the caller can explain what it skipped.
+/// A root `SKILL.md` marks a single-skill package (nested SKILL.md files are
+/// ordinary resources); otherwise one-level skill folders are parsed and peer
+/// folders without a SKILL.md are reported as `NOT_A_SKILL` failures.
 ///
 /// Archive-level limits (size, entry count, traversal) are the same as
 /// [`parse_skill_from_zip`]; an archive that fails them yields an `Err` rather
@@ -232,61 +281,98 @@ pub fn parse_skills_from_zip(
 ) -> anyhow::Result<Vec<SkillZipEntry>> {
     let entries = read_zip_entries(zip_bytes)?;
 
-    // Group by top-level directory. A SKILL.md at the archive root means the
-    // archive holds a single skill.
-    let mut roots: Vec<String> = Vec::new();
-    for path in entries.keys() {
-        let root = match path.find('/') {
-            Some(idx) => path[..idx].to_string(),
-            None => String::new(),
-        };
-        if !roots.contains(&root) {
-            roots.push(root);
-        }
+    let mut all_skill_md: Vec<String> = entries
+        .keys()
+        .filter(|k| *k == "SKILL.md" || k.ends_with("/SKILL.md"))
+        .cloned()
+        .collect();
+    all_skill_md.sort();
+
+    if all_skill_md.is_empty() {
+        return Ok(vec![SkillZipEntry {
+            entry_path: String::new(),
+            folder: "unknown".to_string(),
+            skill: None,
+            error: Some("SKILL.md file not found in zip".to_string()),
+            not_a_skill: true,
+        }]);
     }
-    roots.sort();
 
-    let mut out = Vec::with_capacity(roots.len());
-    for root in roots {
-        let prefix = if root.is_empty() {
-            String::new()
-        } else {
-            format!("{root}/")
-        };
-        let label = if root.is_empty() {
-            ".".to_string()
-        } else {
-            root.clone()
-        };
+    // Root SKILL.md wins: the archive is one skill package, not a batch.
+    if entries.contains_key("SKILL.md") {
+        let skill = skill_from_entries(&entries, "", "SKILL.md", namespace_id)?;
+        return Ok(vec![SkillZipEntry {
+            entry_path: String::new(),
+            folder: String::new(),
+            skill: Some(skill),
+            error: None,
+            not_a_skill: false,
+        }]);
+    }
 
-        let skill_md_key = entries
-            .keys()
-            .find(|k| {
-                k.strip_prefix(prefix.as_str())
-                    .is_some_and(|rest| rest == "SKILL.md")
+    let prefixes: Vec<String> = all_skill_md.iter().map(|k| skill_prefix(k)).collect();
+    let skill_md_entries: Vec<String> = all_skill_md
+        .iter()
+        .filter(|key| {
+            let prefix = skill_prefix(key);
+            !prefixes.iter().any(|candidate| {
+                candidate != &prefix && !candidate.is_empty() && prefix.starts_with(candidate)
             })
-            .cloned();
+        })
+        .cloned()
+        .collect();
 
-        let entry = match skill_md_key {
-            Some(ref key) => match skill_from_entries(&entries, &prefix, key, namespace_id) {
-                Ok(skill) => SkillZipEntry {
-                    entry_path: label,
-                    skill: Some(skill),
-                    error: None,
-                },
-                Err(e) => SkillZipEntry {
-                    entry_path: label,
-                    skill: None,
-                    error: Some(e.to_string()),
-                },
-            },
-            None => SkillZipEntry {
-                entry_path: label,
-                skill: None,
-                error: Some("directory does not contain SKILL.md".to_string()),
-            },
+    let skill_depth = skill_md_entries
+        .first()
+        .map(|key| skill_prefix(key).matches('/').count())
+        .unwrap_or(0);
+
+    // Peer directories at the same depth with files but no SKILL.md.
+    let mut non_skill_dirs: Vec<(String, String)> = Vec::new();
+    for path in entries.keys() {
+        let Some((dir, folder)) = extract_prefix_at_depth(path, skill_depth) else {
+            continue;
         };
-        out.push(entry);
+        if prefixes.contains(&dir) || non_skill_dirs.iter().any(|(_, seen)| seen == &dir) {
+            continue;
+        }
+        if is_ignorable_directory(&folder) {
+            continue;
+        }
+        non_skill_dirs.push((folder, dir));
+    }
+    non_skill_dirs.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let mut out = Vec::with_capacity(non_skill_dirs.len() + skill_md_entries.len());
+    for (folder, dir) in non_skill_dirs {
+        out.push(SkillZipEntry {
+            entry_path: dir,
+            folder,
+            skill: None,
+            error: Some("SKILL.md not found in this folder, skipped".to_string()),
+            not_a_skill: true,
+        });
+    }
+
+    for key in skill_md_entries {
+        let prefix = skill_prefix(&key);
+        let folder = folder_of(&prefix);
+        match skill_from_entries(&entries, &prefix, &key, namespace_id) {
+            Ok(skill) => out.push(SkillZipEntry {
+                entry_path: prefix,
+                folder,
+                skill: Some(skill),
+                error: None,
+                not_a_skill: false,
+            }),
+            Err(e) => out.push(SkillZipEntry {
+                entry_path: prefix,
+                folder,
+                skill: None,
+                error: Some(e.to_string()),
+                not_a_skill: false,
+            }),
+        }
     }
 
     Ok(out)
@@ -458,6 +544,23 @@ pub fn extract_version_from_skill_md(skill: &Skill) -> Option<String> {
         .cloned()
 }
 
+/// Extract `version` from the skill's `_meta.json` resource, mirroring
+/// upstream `SkillOperationServiceImpl.resolveVersionFromSkillMetaJson`.
+pub fn extract_version_from_skill_meta_json(skill: &Skill) -> Option<String> {
+    let meta = skill.resource.values().find(|r| r.name == "_meta.json")?;
+    let content = meta.content.as_deref()?;
+    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+    value
+        .get("version")
+        .and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(_) => Some(v.to_string()),
+            _ => None,
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,14 +710,33 @@ mod tests {
 
         let bad = entries
             .iter()
-            .find(|e| e.entry_path == "gamma")
+            .find(|e| e.folder == "gamma")
             .expect("gamma must be reported");
         assert!(bad.skill.is_none());
-        assert!(
-            bad.error.as_deref().is_some_and(|e| e.contains("SKILL.md")),
-            "must explain the missing manifest: {:?}",
-            bad.error
+        assert!(bad.not_a_skill);
+        assert_eq!(bad.entry_path, "gamma/");
+        assert_eq!(
+            bad.error.as_deref(),
+            Some("SKILL.md not found in this folder, skipped")
         );
+    }
+
+    /// A root SKILL.md denotes a single skill package; sibling folders are
+    /// resources, not `NOT_A_SKILL` entries.
+    #[test]
+    fn parse_skills_from_zip_root_manifest_scopes_one_skill() {
+        let zip_bytes = build_zip(&[
+            ("SKILL.md", "---\nname: root\nversion: 1.0.0\n---\n# Body\n"),
+            ("scripts/run.sh", "echo root\n"),
+        ]);
+
+        let entries = parse_skills_from_zip(&zip_bytes, "public").expect("parse");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].entry_path, "");
+        assert!(!entries[0].not_a_skill);
+        let skill = entries[0].skill.as_ref().expect("root skill");
+        assert_eq!(skill.name, "root");
+        assert_eq!(skill.resource.len(), 1);
     }
 
     /// The single-skill parser still works after sharing its entry reader.

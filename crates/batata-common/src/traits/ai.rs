@@ -400,6 +400,23 @@ pub trait SkillService: Send + Sync {
         user: Option<&str>,
     ) -> anyhow::Result<Option<Skill>>;
 
+    /// Read a skill package for `.well-known` discovery file serving.
+    ///
+    /// Upstream only publishes `SkillDownloadEvent` on the client runtime GET
+    /// (`/v3/client/ai/skills`) and admin ZIP download, not on registry file
+    /// fetches, so discovery reads must not increment download counters.
+    async fn query_skill_for_discovery(
+        &self,
+        namespace_id: &str,
+        name: &str,
+        version: Option<&str>,
+        label: Option<&str>,
+        user: Option<&str>,
+    ) -> anyhow::Result<Option<Skill>> {
+        self.query_skill(namespace_id, name, version, label, user)
+            .await
+    }
+
     /// The `search_skills` method.
     async fn search_skills(
         &self,

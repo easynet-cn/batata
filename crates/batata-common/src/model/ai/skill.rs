@@ -608,31 +608,31 @@ pub struct SkillUploadPrecheckResult {
     /// Parsed skill name, when the manifest carried one.
     pub skill_name: String,
     /// Why the entry is not ready, when it is not.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub reason: Option<String>,
     /// Owner of the existing skill, when there is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub owner: Option<String>,
     /// Highest currently online version, when any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub max_published_version: Option<String>,
     /// Version declared in the manifest, when any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub parsed_version: Option<String>,
     /// Version the upload would actually create.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub target_version: Option<String>,
     /// Whether the skill already exists in the namespace.
     #[serde(default)]
     pub exists: bool,
     /// Draft version in progress, when any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub editing_version: Option<String>,
     /// Version under review, when any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub reviewing_version: Option<String>,
     /// One of the `precheck_code::*` constants.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub precheck_code: Option<String>,
 }
 
@@ -653,24 +653,24 @@ pub struct BatchUploadItemResult {
     /// Whether the upload succeeded.
     pub success: bool,
     /// One of the `batch_error_code::*` constants.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub error_code: Option<String>,
-    /// Failure detail, when the upload failed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Upstream `BatchUploadItemResult.success` sets `"success"`.
+    #[serde(default)]
     pub error_message: Option<String>,
     /// Owner, when a conflict was reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub owner: Option<String>,
 }
 
 impl BatchUploadItemResult {
-    /// A successful item.
+    /// A successful item, mirroring upstream `BatchUploadItemResult.success`.
     pub fn success(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             success: true,
             error_code: Some(batch_error_code::SUCCESS.to_string()),
-            error_message: None,
+            error_message: Some("success".to_string()),
             owner: None,
         }
     }
@@ -729,13 +729,24 @@ impl BatchUploadResult {
 
     /// Record one failure in both shapes.
     pub fn add_failure(&mut self, name: &str, reason: &str) {
+        self.add_failure_with_code(name, batch_error_code::UPLOAD_FAILED, reason);
+    }
+
+    /// Record one failure with an explicit upstream error code
+    /// (e.g. `NOT_A_SKILL` / `INVALID_SKILL` for ZIP parse failures).
+    pub fn add_failure_with_code(&mut self, name: &str, code: &str, reason: &str) {
         self.failed.push(BatchUploadFailedItem {
             name: name.to_string(),
             owner: None,
             reason: Some(reason.to_string()),
         });
-        self.results
-            .push(BatchUploadItemResult::failure(name, reason));
+        self.results.push(BatchUploadItemResult {
+            name: name.to_string(),
+            success: false,
+            error_code: Some(code.to_string()),
+            error_message: Some(reason.to_string()),
+            owner: None,
+        });
     }
 }
 

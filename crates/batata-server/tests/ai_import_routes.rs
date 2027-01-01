@@ -97,13 +97,22 @@ async fn build_app(
     let mut configuration = Configuration::default();
     // `secured!` gates every handler; the default config has console auth on.
     configuration.typed.core.auth.console.enabled = false;
-    // `mcp-registry-protocol` ships without an endpoint; pointing it at the
-    // mock is how the search/fetch path is exercised without the internet.
-    if let Some(endpoint) = registry_endpoint {
+    // Upstream defaults disable `mcp-registry-protocol` and `skills-well-known`;
+    // these tests exercise all four plugin paths, so enable them explicitly
+    // while leaving their endpoints unset unless the registry mock is present.
+    for source_id in [
+        "mcp-official",
+        "mcp-registry-protocol",
+        "skills-sh",
+        "skills-well-known",
+    ] {
+        let endpoint = (source_id == "mcp-registry-protocol")
+            .then_some(registry_endpoint)
+            .flatten();
         configuration.typed.ai.import.sources.insert(
-            "mcp-registry-protocol".to_string(),
+            source_id.to_string(),
             batata_server_common::model::typed_config::AiImportSourceConfig {
-                endpoint: Some(endpoint.to_string()),
+                endpoint: endpoint.map(str::to_string),
                 enabled: true,
             },
         );
@@ -837,7 +846,13 @@ async fn search_maps_a_registry_page_to_candidates() {
     assert_eq!(items[0]["name"], "io.github.example/demo");
     assert_eq!(items[0]["version"], "1.2.3");
     assert_eq!(items[0]["description"], "demo server");
-    assert_eq!(items[0]["metadata"]["protocol"], "streamable-http");
+    // Upstream `McpRegistryImportService.buildMetadata` emits the derived
+    // UUID v3 id and `AiConstants.Mcp.MCP_PROTOCOL_*` front protocol.
+    assert_eq!(items[0]["metadata"]["protocol"], "mcp-streamable");
+    assert_eq!(
+        items[0]["metadata"]["id"],
+        "76e142c9-d5b5-310b-8d8a-58e45c80f21b"
+    );
     assert_eq!(
         items[0]["metadata"]["repository"],
         "https://example.com/repo"

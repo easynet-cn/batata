@@ -726,9 +726,12 @@ pub fn main_server(
                 // V3 Admin API routes
                 .service(v3_admin_routes())
                 // V3 Client API routes
-                .service(v3_client_routes()),
+                .service(v3_client_routes())
+                // Skills Registry under the configured context path, matching
+                // upstream server 8848 `/nacos/registry/...`.
+                .service(batata_ai::skills_registry_routes()),
         )
-        // Skills Registry (.well-known discovery protocol)
+        // Skills Registry at root for Batata clients that omit the context path.
         .service(batata_ai::skills_registry_routes())
         // Cloud Native Integration API routes (Prometheus SD, Kubernetes Sync)
         .configure(configure_prometheus)

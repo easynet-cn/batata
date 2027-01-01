@@ -216,7 +216,7 @@ async fn delete_skill(
         .delete_skill(ns, name, Some(get_username(&req).as_str()))
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_internal_error(e),
     }
 }
@@ -257,14 +257,16 @@ async fn list_skills(
 }
 
 /// POST /v3/admin/ai/skills/upload — Upload skill from ZIP file (multipart/form-data)
-/// Params: namespaceId (query, optional), overwrite (query, optional, default=false), file (multipart)
+/// Params: namespaceId, overwrite, targetVersion, uploadAction, autoPublishIfNew,
+/// commitMsg (query or multipart form fields, matching upstream Spring `@RequestParam`),
+/// plus the `file` multipart field.
 #[post("upload")]
 async fn upload_skill(
     req: HttpRequest,
     data: web::Data<AppState>,
     skill_service: web::Data<Arc<dyn SkillService>>,
     query: web::Query<SkillUploadQuery>,
-    mut payload: Multipart,
+    payload: Multipart,
 ) -> impl Responder {
     secured!(
         Secured::builder(&req, &data, "")
@@ -274,45 +276,13 @@ async fn upload_skill(
             .build()
     );
 
-    let ns = normalize_namespace(&query.namespace_id);
-    let overwrite = query.overwrite;
-    let author = get_username(&req);
-
-    // Read ZIP file from multipart
-    let mut zip_bytes: Option<Vec<u8>> = None;
-    while let Some(Ok(mut field)) = payload.next().await {
-        let field_name = field
-            .content_disposition()
-            .and_then(|cd| cd.get_name().map(|s| s.to_string()))
-            .unwrap_or_default();
-        if field_name == "file" {
-            let mut bytes = Vec::new();
-            while let Some(Ok(chunk)) = field.next().await {
-                bytes.extend_from_slice(&chunk);
-                if bytes.len() > skill_zip::MAX_UPLOAD_ZIP_BYTES {
-                    return Result::<()>::http_bad_request(
-                        &batata_common::error::PARAMETER_VALIDATE_ERROR,
-                        format!(
-                            "File too large (max {} bytes)",
-                            skill_zip::MAX_UPLOAD_ZIP_BYTES
-                        ),
-                    );
-                }
-            }
-            zip_bytes = Some(bytes);
-            break;
-        }
-    }
-
-    let zip_bytes = match zip_bytes {
-        Some(b) if !b.is_empty() => b,
-        _ => {
-            return Result::<()>::http_bad_request(
-                &batata_common::error::PARAMETER_MISSING,
-                "file field is required",
-            );
-        }
+    let (zip_bytes, form) = match read_multipart_upload(payload).await {
+        Ok(parsed) => parsed,
+        Err(e) => return zip_read_error(e),
     };
+    let params = SkillUploadParams::merge(&query, &form);
+    let ns = normalize_namespace(&params.namespace_id);
+    let author = get_username(&req);
 
     // Parse skill from ZIP
     let skill = match skill_zip::parse_skill_from_zip(&zip_bytes, ns) {
@@ -333,11 +303,11 @@ async fn upload_skill(
             &name,
             &skill,
             &author,
-            overwrite,
-            query.target_version.as_deref(),
-            query.upload_action.as_deref(),
-            query.auto_publish_if_new,
-            query.commit_msg.as_deref(),
+            params.overwrite,
+            params.target_version.as_deref(),
+            params.upload_action.as_deref(),
+            params.auto_publish_if_new,
+            Some(params.commit_msg.as_deref().unwrap_or("")),
         )
         .await
     {
@@ -357,32 +327,48 @@ enum ZipReadError {
     TooLarge(usize),
 }
 
-/// Read the `file` field of a multipart upload, enforcing the ZIP size limit.
+/// Read a multipart upload, returning the ZIP bytes and all non-file form fields.
+/// Upstream binds `@RequestParam` from both query string and multipart form fields,
+/// so non-file fields must be preserved rather than discarded alongside the file.
 // `Result` here resolves to the HTTP response type, so the standard one is
 // spelled out.
-async fn read_zip_field(mut payload: Multipart) -> std::result::Result<Vec<u8>, ZipReadError> {
+async fn read_multipart_upload(
+    mut payload: Multipart,
+) -> std::result::Result<(Vec<u8>, std::collections::HashMap<String, String>), ZipReadError> {
+    let mut zip_bytes: Option<Vec<u8>> = None;
+    let mut fields = std::collections::HashMap::new();
     while let Some(Ok(mut field)) = payload.next().await {
         let field_name = field
             .content_disposition()
             .and_then(|cd| cd.get_name().map(|s| s.to_string()))
             .unwrap_or_default();
-        if field_name != "file" {
-            continue;
-        }
-
-        let mut bytes = Vec::new();
-        while let Some(Ok(chunk)) = field.next().await {
-            bytes.extend_from_slice(&chunk);
-            if bytes.len() > skill_zip::MAX_UPLOAD_ZIP_BYTES {
-                return Err(ZipReadError::TooLarge(skill_zip::MAX_UPLOAD_ZIP_BYTES));
+        if field_name == "file" {
+            let mut bytes = Vec::new();
+            while let Some(Ok(chunk)) = field.next().await {
+                bytes.extend_from_slice(&chunk);
+                if bytes.len() > skill_zip::MAX_UPLOAD_ZIP_BYTES {
+                    return Err(ZipReadError::TooLarge(skill_zip::MAX_UPLOAD_ZIP_BYTES));
+                }
             }
+            if bytes.is_empty() {
+                return Err(ZipReadError::Missing);
+            }
+            zip_bytes = Some(bytes);
+        } else if !field_name.is_empty() {
+            let mut value = Vec::new();
+            while let Some(Ok(chunk)) = field.next().await {
+                value.extend_from_slice(&chunk);
+                if value.len() > 8192 {
+                    break;
+                }
+            }
+            fields.insert(field_name, String::from_utf8_lossy(&value).into_owned());
         }
-        if bytes.is_empty() {
-            return Err(ZipReadError::Missing);
-        }
-        return Ok(bytes);
     }
-    Err(ZipReadError::Missing)
+    match zip_bytes {
+        Some(bytes) => Ok((bytes, fields)),
+        None => Err(ZipReadError::Missing),
+    }
 }
 
 /// Turn a failed multipart read into the response upstream would give.
@@ -417,11 +403,12 @@ async fn precheck_upload_skill(
             .build()
     );
 
-    let ns = normalize_namespace(&query.namespace_id);
-    let zip_bytes = match read_zip_field(payload).await {
-        Ok(bytes) => bytes,
+    let (zip_bytes, form) = match read_multipart_upload(payload).await {
+        Ok(parsed) => parsed,
         Err(e) => return zip_read_error(e),
     };
+    let params = SkillUploadParams::merge(&query, &form);
+    let ns = normalize_namespace(&params.namespace_id);
 
     match skill_service
         .precheck_upload_from_zip(ns, &zip_bytes, Some(get_username(&req).as_str()))
@@ -452,17 +439,18 @@ async fn batch_upload_skills(
             .build()
     );
 
-    let ns = normalize_namespace(&query.namespace_id);
-    let zip_bytes = match read_zip_field(payload).await {
-        Ok(bytes) => bytes,
+    let (zip_bytes, form) = match read_multipart_upload(payload).await {
+        Ok(parsed) => parsed,
         Err(e) => return zip_read_error(e),
     };
+    let params = SkillUploadParams::merge(&query, &form);
+    let ns = normalize_namespace(&params.namespace_id);
 
     match skill_service
         .batch_upload_from_zip(
             ns,
             &zip_bytes,
-            query.overwrite,
+            params.overwrite,
             Some(get_username(&req).as_str()),
         )
         .await
@@ -606,7 +594,7 @@ async fn update_draft(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -645,7 +633,7 @@ async fn delete_draft(
         .delete_draft(ns, name, Some(get_username(&req).as_str()))
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -717,7 +705,7 @@ async fn publish_skill(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -753,7 +741,7 @@ async fn force_publish_skill(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -789,7 +777,7 @@ async fn redraft_skill(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -836,7 +824,7 @@ async fn update_labels(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -872,7 +860,7 @@ async fn update_biz_tags(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -910,7 +898,7 @@ async fn online_skill(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -948,7 +936,7 @@ async fn offline_skill(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -984,7 +972,7 @@ async fn update_scope(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -1082,7 +1070,7 @@ async fn client_search_skills(
 // ============================================================================
 
 /// Upload query params for ZIP upload
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillUploadQuery {
     /// Namespace identifier.
@@ -1100,6 +1088,106 @@ pub struct SkillUploadQuery {
     pub auto_publish_if_new: bool,
     /// GA `commitMsg`: stored as the version-level description.
     pub commit_msg: Option<String>,
+}
+
+/// Effective upload parameters after merging query params and multipart form fields.
+#[derive(Debug, Clone)]
+struct SkillUploadParams {
+    namespace_id: String,
+    overwrite: bool,
+    target_version: Option<String>,
+    upload_action: Option<String>,
+    auto_publish_if_new: bool,
+    commit_msg: Option<String>,
+}
+
+impl SkillUploadParams {
+    /// Upstream Spring `@RequestParam` accepts both query parameters and
+    /// multipart form fields; form fields take precedence on collision.
+    fn merge(query: &SkillUploadQuery, form: &std::collections::HashMap<String, String>) -> Self {
+        let mut merged = match serde_json::to_value(query) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        for (key, value) in form {
+            let canonical = match key.as_str() {
+                "namespace_id" => "namespaceId",
+                "target_version" => "targetVersion",
+                "upload_action" => "uploadAction",
+                "auto_publish_if_new" => "autoPublishIfNew",
+                "commit_msg" => "commitMsg",
+                other => other,
+            };
+            let json_value = if canonical == "overwrite" || canonical == "autoPublishIfNew" {
+                serde_json::Value::Bool(matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "on" | "yes"
+                ))
+            } else {
+                serde_json::Value::String(value.clone())
+            };
+            merged.insert(canonical.to_string(), json_value);
+        }
+        let merged_query: SkillUploadQuery =
+            serde_json::from_value(serde_json::Value::Object(merged))
+                .unwrap_or_else(|_| query.clone());
+        Self::from_query(merged_query)
+    }
+
+    fn from_query(query: SkillUploadQuery) -> Self {
+        Self {
+            namespace_id: query.namespace_id,
+            overwrite: query.overwrite,
+            target_version: query.target_version,
+            upload_action: query.upload_action,
+            auto_publish_if_new: query.auto_publish_if_new,
+            commit_msg: query.commit_msg,
+        }
+    }
+}
+
+#[cfg(test)]
+mod upload_param_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn query() -> SkillUploadQuery {
+        SkillUploadQuery {
+            namespace_id: "public".to_string(),
+            overwrite: false,
+            target_version: None,
+            upload_action: None,
+            auto_publish_if_new: false,
+            commit_msg: None,
+        }
+    }
+
+    #[test]
+    fn merge_reads_multipart_form_fields() {
+        let mut form = HashMap::new();
+        form.insert("autoPublishIfNew".to_string(), "true".to_string());
+        form.insert("namespaceId".to_string(), "team".to_string());
+        form.insert("commitMsg".to_string(), "initial".to_string());
+        let params = SkillUploadParams::merge(&query(), &form);
+        assert_eq!(params.namespace_id, "team");
+        assert!(params.auto_publish_if_new);
+        assert_eq!(params.commit_msg.as_deref(), Some("initial"));
+    }
+
+    #[test]
+    fn merge_form_fields_override_query_and_accept_snake_case() {
+        let mut base = query();
+        base.auto_publish_if_new = true;
+        base.overwrite = true;
+        let mut form = HashMap::new();
+        form.insert("auto_publish_if_new".to_string(), "false".to_string());
+        form.insert("overwrite".to_string(), "false".to_string());
+        form.insert("targetVersion".to_string(), "2.0.0".to_string());
+        let params = SkillUploadParams::merge(&base, &form);
+        assert!(!params.auto_publish_if_new);
+        assert!(!params.overwrite);
+        assert_eq!(params.target_version.as_deref(), Some("2.0.0"));
+    }
 }
 
 // ============================================================================

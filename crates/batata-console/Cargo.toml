@@ -45,6 +45,7 @@ time = { workspace = true }
 
 # UUID
 uuid = { workspace = true }
+md-5 = { workspace = true }
 
 # Regex
 regex = { workspace = true }

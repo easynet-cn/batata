@@ -4704,3 +4704,72 @@ the intentional observation). The only remaining divergence is the read-only
 `/v3/console/ai/import/sources` observation: upstream ships 2 enabled import
 sources vs 4 in batata (batata adds `mcp-registry-protocol` and
 `skills-well-known`); no business scenario writes or reads those source ids.
+
+## 54. Full real-scenario AI validation (2027-01-01)
+
+Authorized by the user ("按照建议顺序执行。完成所有真实场景AI验证。"), extending
+the §53 console business harness into a 51-step, five-surface A/B suite plus 6
+post-restart readback steps. All runs remain advisory (exit 0, no CI gate).
+
+**Derived AI seed inventory (Q1 = A preserved).** Added
+`compat/nacos/ai-diff/scripts/seed_inventory.py` (15 hermetic self-tests) and
+`docs/compat/nacos/seed/SEED_INVENTORY.json`, generated from the pinned upstream
+image archives with SHA-256 fail-closed checks. The inventory contains metadata
+only (package identity, source repo, entry count, primary-file SHA-256, license
+file names, optional front-matter version); no archive body, Markdown, JSON
+config or binary asset is committed. Findings: `skills-data.zip` 979 entries /
+181 packages / 71 license entries / 164 packages without a package-local
+license / 11 source repos; `agentspec-data.zip` 1302 entries / 186 packages /
+0 license entries / 186 without a package-local license / 1 source repo.
+
+**Harness expansion.** `scenarios.py` (26 self-tests), `gen_compose.py` (14),
+`import_stub.py` (5, new), `analyze.py` (18) cover console CRUD, admin ZIP
+precheck/upload/detail/scope/version-download/batch, AgentSpec ZIP,
+`/v3/client/ai/*`, `.well-known` v0.1/v0.2 indexes and resource/archive files,
+and a hermetic MCP Registry import pipeline plus restart readback. Three
+recording proxies per side normalize upstream's 8080 console / 8848 admin /
+9080 registry topology onto batata's single 8848 listener. Upstream import
+plugin flags are passed as Spring `--` args (not JVM `-D` args after `-jar`).
+All five harness self-tests are wired into `stage_check`.
+
+**Real Batata divergences found and fixed:**
+
+1. `crates/batata-ai/src/api/skill.rs`: admin upload/precheck/batch handlers
+   ignored multipart form fields (`autoPublishIfNew`, `namespaceId`, ...); added
+   `SkillUploadParams::merge()` merging query + multipart form; replaced admin
+   boolean success payloads with upstream `"ok"`.
+2. `crates/batata-common/src/model/ai/{skill,agentspec,a2a}.rs` and
+   `crates/batata-ai/src/service/{skill_service,agentspec_service,a2a_service}.rs`:
+   front-matter `description` / `version` projection, `NOT_A_SKILL` vs
+   `INVALID_SKILL` precheck error codes, version author `"-"` (skill) /
+   `"nacos"` (AgentSpec), AgentSpec resource map keys / `resourceIdentifier` /
+   numeric `uniformId`, Java Jackson null serialization and import DTO nullable
+   warnings/errorMessage, RFC3339 MCP `release_date`, deterministic UUID v3
+   MCP server id and upstream `mcp-streamable` front protocol.
+3. `crates/batata-ai/src/api/mcp_detail.rs` (new) + `api/mcp.rs`: admin MCP GET
+   now projects upstream `McpServerDetailInfo` instead of the legacy Batata
+   `McpServer` shape.
+4. `crates/batata-ai/src/api/skills_registry.rs`: fixed app_data type mismatch
+   (`Arc<dyn SkillService>`), implemented upstream v0.1/v0.2 indexes, nested
+   `{type}/{name}` resource resolution, non-counting
+   `query_skill_for_discovery`, and byte-for-byte Java `ZipOutputStream`-compatible
+   deterministic archive generation (`stable_archive_bytes`; pinned C zlib
+   backend in `crates/batata-ai/Cargo.toml` because `zlib-rs`/`miniz_oxide`
+   produce a different deflate stream and digest).
+5. `crates/batata-console/src/v3/ai_import.rs`: aligned default enabled import
+   source states with upstream (`mcp-official=true`,
+   `mcp-registry-protocol=false`, `skills-well-known=false`, `skills-sh=true`).
+
+**Convergence (51 steps + 6 readback):**
+`20270101-ai-full3` (`PASS=31`, `RESPONSE_DIFF=13`, `REGRESSION=1`) →
+`full4` (`39`, `6`, `0`) → `full5` (`40`, `8`, `1`) →
+`full6` (`45`, `2`, `0`) → `full7` (`45`, `1`, `0`) →
+`20270101-ai-full8` (`PASS=46`, `OBSERVATION=5`, `RESPONSE_DIFF=0`,
+`REGRESSION=0`). The 5 observation steps and 6 state diffs are entirely due to
+upstream's built-in seed corpus (Q1 = A no-vendoring) and two upstream-only
+restart quirks (async 10s `SkillDownloadCountManager` flush; endpoint cache not
+rebuilt on restart), documented inline with `observation_only` /
+per-step `dynamic_keys`. Verification: `cargo fmt --all -- --check`,
+`cargo clippy --offline -p batata-common -p batata-ai -p batata-console
+-p batata-server -- -D warnings`, 189/223/73 unit tests, 69 AI server
+integration tests, and all five harness self-test suites passed.

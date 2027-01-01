@@ -388,8 +388,15 @@ impl SkillOperationService {
 
         let versions = self.list_versions_for_skill(namespace_id, name).await?;
         let vi = Self::parse_version_info(&resource);
+        // Upstream `SkillOperationServiceImpl.getSkillDetail` projects front
+        // matter from the editing version, falling back to the `latest` label
+        // for auto-published skills that have no editing version.
+        let front_version = vi
+            .editing_version
+            .clone()
+            .or_else(|| vi.labels.get("latest").cloned());
         let (front_matter, front_matter_truncated) = self
-            .front_matter_of(namespace_id, name, vi.editing_version.as_deref())
+            .front_matter_of(namespace_id, name, front_version.as_deref())
             .await;
 
         Ok(Some(SkillMeta {
@@ -490,26 +497,29 @@ impl SkillOperationService {
             .await?;
 
         if skill.is_some() {
-            // Increment download count on version
-            let _ = self
-                .persistence
-                .ai_resource_version_increment_download_count(
-                    namespace_id,
-                    name,
-                    SKILL_TYPE,
-                    version,
-                    1,
-                )
-                .await;
-
-            // Increment download count on resource
-            let _ = self
-                .persistence
-                .ai_resource_increment_download_count(namespace_id, name, SKILL_TYPE, 1)
-                .await;
+            self.record_download(namespace_id, name, version).await;
         }
 
         Ok(skill)
+    }
+
+    /// Mirror upstream `SkillDownloadEvent`: admin ZIP downloads and client
+    /// runtime GETs both increment the version and resource download counters.
+    async fn record_download(&self, namespace_id: &str, name: &str, version: &str) {
+        let _ = self
+            .persistence
+            .ai_resource_version_increment_download_count(
+                namespace_id,
+                name,
+                SKILL_TYPE,
+                version,
+                1,
+            )
+            .await;
+        let _ = self
+            .persistence
+            .ai_resource_increment_download_count(namespace_id, name, SKILL_TYPE, 1)
+            .await;
     }
 
     /// Delete a skill and all its versions.
@@ -640,10 +650,21 @@ impl SkillOperationService {
             }
         }
 
-        // Build storage
-        let storage = self.skill_to_storage(skill);
+        // Build storage, injecting the resolved version into SKILL.md front
+        // matter like upstream `VersionedSkillDraftLifecycleHandler`.
+        let mut storage = self.skill_to_storage(skill);
+        for file in &mut storage.files {
+            if file.name.eq_ignore_ascii_case("SKILL.md")
+                && let Some(md) = file.content.as_mut()
+            {
+                *md = Self::inject_skill_md_version(md, &version);
+            }
+        }
         let storage_json = serde_json::to_string(&storage)?;
 
+        // Upstream `SkillOperationServiceImpl.DEFAULT_AUTHOR` is "-" for an
+        // anonymous upload; the resource `owner` stays empty.
+        let version_author = if author.is_empty() { "-" } else { author };
         let now = Utc::now().naive_utc().to_string();
 
         if let Some(res) = existing {
@@ -696,7 +717,7 @@ impl SkillOperationService {
         let ver_info = AiResourceVersionInfo {
             id: 0,
             resource_type: SKILL_TYPE.to_string(),
-            author: Some(author.to_string()),
+            author: Some(version_author.to_string()),
             name: name.to_string(),
             description: version_description(commit_msg, skill.description.clone()),
             status: VERSION_STATUS_DRAFT.to_string(),
@@ -750,7 +771,14 @@ impl SkillOperationService {
                 Some(skill) => skill,
                 None => {
                     result.reason = entry.error.clone();
-                    result.precheck_code = Some(precheck_code::NOT_A_SKILL.to_string());
+                    result.precheck_code = Some(
+                        if entry.not_a_skill {
+                            precheck_code::NOT_A_SKILL
+                        } else {
+                            precheck_code::INVALID_SKILL
+                        }
+                        .to_string(),
+                    );
                     out.push(result);
                     continue;
                 }
@@ -852,12 +880,23 @@ impl SkillOperationService {
         let author = user.unwrap_or_default();
 
         for entry in entries {
-            let label = entry.entry_path.clone();
+            // Upstream `batchUploadSkillsFromZip` reports parse failures using
+            // `ParseFailure.folder` rather than the directory entry path.
+            let label = if entry.skill.is_none() {
+                entry.folder.clone()
+            } else {
+                entry.entry_path.clone()
+            };
             let skill = match entry.skill {
                 Some(skill) => skill,
                 None => {
                     let reason = entry.error.unwrap_or_else(|| "not a skill".to_string());
-                    result.add_failure(&label, &reason);
+                    let code = if entry.not_a_skill {
+                        precheck_code::NOT_A_SKILL
+                    } else {
+                        precheck_code::INVALID_SKILL
+                    };
+                    result.add_failure_with_code(&label, code, &reason);
                     continue;
                 }
             };
@@ -1446,6 +1485,33 @@ impl SkillOperationService {
         label: Option<&str>,
         user: Option<&str>,
     ) -> anyhow::Result<Option<Skill>> {
+        self.query_skill_inner(namespace_id, name, version, label, user, true)
+            .await
+    }
+
+    /// Discovery file-serving variant: reads the same online package without
+    /// publishing upstream's `SkillDownloadEvent`.
+    pub async fn query_skill_for_discovery(
+        &self,
+        namespace_id: &str,
+        name: &str,
+        version: Option<&str>,
+        label: Option<&str>,
+        user: Option<&str>,
+    ) -> anyhow::Result<Option<Skill>> {
+        self.query_skill_inner(namespace_id, name, version, label, user, false)
+            .await
+    }
+
+    async fn query_skill_inner(
+        &self,
+        namespace_id: &str,
+        name: &str,
+        version: Option<&str>,
+        label: Option<&str>,
+        user: Option<&str>,
+        count_download: bool,
+    ) -> anyhow::Result<Option<Skill>> {
         let resource = match self.find_resource(namespace_id, name).await? {
             Some(r) => r,
             None => return Ok(None),
@@ -1506,10 +1572,25 @@ impl SkillOperationService {
             }
         }
 
+        if count_download {
+            self.record_download(namespace_id, name, &resolved_version)
+                .await;
+        }
+
+        // Upstream `loadSkillFromStorage` derives `Skill.description` from the
+        // SKILL.md front matter, not the version row's `commitMsg`/`desc`.
+        let (front_matter, _) = self
+            .front_matter_of(namespace_id, name, Some(&resolved_version))
+            .await;
+        let description = front_matter
+            .as_ref()
+            .and_then(|fm| fm.get("description").cloned())
+            .or(ver.description);
+
         Ok(Some(Skill {
             namespace_id: namespace_id.to_string(),
             name: name.to_string(),
-            description: ver.description,
+            description,
             skill_md,
             resource: resource_map,
         }))
@@ -1707,39 +1788,37 @@ impl SkillOperationService {
         }
     }
 
+    /// Resolve the upload version, mirroring upstream
+    /// `SkillOperationServiceImpl.resolveUploadVersionCandidates` +
+    /// `resolveFinalUploadVersion`: front-matter `version` / `metadata.version`
+    /// or `_meta.json` version wins for a brand-new skill; conflicts with an
+    /// existing version bump the highest published patch.
     async fn resolve_upload_version(
         &self,
         namespace_id: &str,
         name: &str,
-        _skill: &Skill,
+        skill: &Skill,
     ) -> anyhow::Result<String> {
-        // Try to find existing versions to determine next version
+        let candidate = crate::service::skill_zip::extract_version_from_skill_md(skill)
+            .or_else(|| crate::service::skill_zip::extract_version_from_skill_meta_json(skill))
+            .unwrap_or_else(|| SKILL_DEFAULT_VERSION.to_string());
+
         let versions = self.list_versions_for_skill(namespace_id, name).await?;
-
         if versions.is_empty() {
-            return Ok(SKILL_DEFAULT_VERSION.to_string());
+            return Ok(candidate);
         }
 
-        // Find highest version and increment patch
-        let mut max_version = SKILL_DEFAULT_VERSION.to_string();
-        for v in &versions {
-            if compare_versions(&v.version, &max_version) == std::cmp::Ordering::Greater {
-                max_version = v.version.clone();
-            }
-        }
+        let exists = versions.iter().any(|v| v.version == candidate);
+        let max_existing = versions
+            .iter()
+            .map(|v| v.version.clone())
+            .max_by(|a, b| compare_versions(a, b))
+            .unwrap_or_else(|| SKILL_DEFAULT_VERSION.to_string());
 
-        let next = next_patch_version(&max_version);
-
-        // Make sure the version doesn't exist
-        if self
-            .find_version(namespace_id, name, &next)
-            .await?
-            .is_some()
-        {
-            Ok(next_patch_version(&next))
-        } else {
-            Ok(next)
+        if !exists && compare_versions(&candidate, &max_existing) == std::cmp::Ordering::Greater {
+            return Ok(candidate);
         }
+        Ok(next_patch_version(&max_existing))
     }
 }
 
@@ -1998,6 +2077,18 @@ impl super::traits::SkillService for SkillOperationService {
         _user: Option<&str>,
     ) -> anyhow::Result<Option<Skill>> {
         self.query_skill(namespace_id, name, version, label, _user)
+            .await
+    }
+
+    async fn query_skill_for_discovery(
+        &self,
+        namespace_id: &str,
+        name: &str,
+        version: Option<&str>,
+        label: Option<&str>,
+        _user: Option<&str>,
+    ) -> anyhow::Result<Option<Skill>> {
+        self.query_skill_for_discovery(namespace_id, name, version, label, _user)
             .await
     }
 

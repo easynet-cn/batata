@@ -267,7 +267,7 @@ async fn delete_agentspec(
         .delete(ns, name, Some(get_username(&req).as_str()))
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_internal_error(e),
     }
 }
@@ -378,8 +378,8 @@ async fn upload_agentspec(
         }
     };
 
-    // Parse ZIP to extract manifest.json
-    let spec = match parse_agentspec_zip(&zip_data) {
+    // Parse ZIP to extract manifest.json and scoped resource files.
+    let spec = match parse_agentspec_zip(&zip_data, ns) {
         Ok(s) => s,
         Err(e) => {
             return Result::<()>::http_bad_request(
@@ -390,12 +390,6 @@ async fn upload_agentspec(
     };
 
     let name = spec.name.clone();
-    if name.is_empty() {
-        return Result::<()>::http_bad_request(
-            &batata_common::error::PARAMETER_MISSING,
-            "manifest.json must contain a 'name' field",
-        );
-    }
 
     match agentspec_service
         .upload(ns, &name, &spec, &author, overwrite)
@@ -409,41 +403,146 @@ async fn upload_agentspec(
     }
 }
 
-/// Parse a ZIP file to extract manifest.json and build an AgentSpec
-fn parse_agentspec_zip(zip_data: &[u8]) -> std::result::Result<AgentSpec, String> {
+/// Parse an AgentSpec ZIP, mirroring upstream `AgentSpecZipParser`.
+///
+/// Upstream derives the name from `manifest.json` -> `worker.suggested_name`
+/// (not a top-level `name` field), keeps the manifest verbatim as `content`,
+/// and exposes every non-manifest file under the manifest's directory as a
+/// resource.
+fn parse_agentspec_zip(
+    zip_data: &[u8],
+    namespace_id: &str,
+) -> std::result::Result<AgentSpec, String> {
+    use std::collections::HashMap;
     use std::io::Read;
 
-    let cursor = std::io::Cursor::new(zip_data);
-    let mut archive =
-        zip::ZipArchive::new(cursor).map_err(|e| format!("Failed to read ZIP: {}", e))?;
+    use batata_common::model::ai::agentspec::{
+        AGENTSPEC_MAIN_FILE, AgentSpecResource, encode_agent_spec_resource_content,
+    };
 
-    let mut manifest_json = None;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_data))
+        .map_err(|e| format!("Failed to read ZIP: {}", e))?;
 
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for i in 0..archive.len() {
         let mut file = archive
             .by_index(i)
             .map_err(|e| format!("Failed to read ZIP entry: {}", e))?;
-        // zip 9 returns a `Result` for entry names that fail to decode.
         let name = file
             .name()
             .map_err(|e| format!("Failed to read ZIP entry name: {}", e))?
             .to_string();
-
-        if name == AGENTSPEC_MAIN_FILE || name.ends_with(&format!("/{}", AGENTSPEC_MAIN_FILE)) {
-            let mut content = String::new();
-            file.read_to_string(&mut content)
-                .map_err(|e| format!("Failed to read {}: {}", AGENTSPEC_MAIN_FILE, e))?;
-            manifest_json = Some(content);
+        if file.is_dir() || is_macos_metadata(&name) {
+            continue;
         }
+        let mut content = Vec::new();
+        file.read_to_end(&mut content)
+            .map_err(|e| format!("Failed to read ZIP entry '{}': {}", name, e))?;
+        entries.push((name, content));
     }
 
-    let manifest =
-        manifest_json.ok_or_else(|| format!("ZIP does not contain {}", AGENTSPEC_MAIN_FILE))?;
+    let manifest_entry = entries
+        .iter()
+        .find(|(name, _)| {
+            name == AGENTSPEC_MAIN_FILE || name.ends_with(&format!("/{AGENTSPEC_MAIN_FILE}"))
+        })
+        .ok_or_else(|| format!("{} file not found in zip", AGENTSPEC_MAIN_FILE))?;
+    let manifest_content = String::from_utf8_lossy(&manifest_entry.1).to_string();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_content)
+        .map_err(|e| format!("manifest.json is not valid JSON: {}", e))?;
 
-    let spec: AgentSpec = serde_json::from_str(&manifest)
-        .map_err(|e| format!("Invalid {} JSON: {}", AGENTSPEC_MAIN_FILE, e))?;
+    let suggested_name = manifest
+        .get("worker")
+        .and_then(|w| w.get("suggested_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "worker.suggested_name is required in manifest.json".to_string())?;
 
-    Ok(spec)
+    let description = manifest
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let biz_tags = ["tags", "bizTags"]
+        .into_iter()
+        .find_map(|key| match manifest.get(key) {
+            Some(serde_json::Value::Array(items)) => {
+                let normalized: Vec<String> = items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_string)
+                    .collect();
+                (!normalized.is_empty())
+                    .then(|| serde_json::to_string(&normalized).unwrap_or_default())
+            }
+            Some(serde_json::Value::String(s)) => {
+                let trimmed = s.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            _ => None,
+        });
+
+    let prefix = match manifest_entry.0.rfind('/') {
+        Some(idx) => &manifest_entry.0[..=idx],
+        None => "",
+    };
+
+    let mut resources = HashMap::new();
+    for (name, bytes) in &entries {
+        if name.ends_with(AGENTSPEC_MAIN_FILE) {
+            continue;
+        }
+        let relative = if prefix.is_empty() {
+            name.as_str()
+        } else if let Some(rest) = name.strip_prefix(prefix) {
+            rest
+        } else {
+            continue;
+        };
+        if relative.is_empty() {
+            continue;
+        }
+        let (res_type, res_name) = match relative.rsplit_once('/') {
+            Some((dir, leaf)) => (dir.to_string(), leaf.to_string()),
+            None => {
+                let special = match relative {
+                    "Dockerfile" => "dockerfile",
+                    "tool-analysis.json" => "tool-analysis",
+                    _ => "",
+                };
+                (special.to_string(), relative.to_string())
+            }
+        };
+        let (content, metadata) = encode_agent_spec_resource_content(bytes, &res_name);
+        let resource = AgentSpecResource {
+            name: res_name,
+            resource_type: res_type,
+            content: Some(content),
+            metadata,
+        };
+        resources.insert(resource.resource_map_key(), resource);
+    }
+
+    Ok(AgentSpec {
+        namespace_id: namespace_id.to_string(),
+        name: suggested_name.to_string(),
+        description,
+        content: Some(manifest_content),
+        biz_tags,
+        resource: resources,
+    })
+}
+
+fn is_macos_metadata(name: &str) -> bool {
+    name.starts_with("__MACOSX/")
+        || name.contains("/__MACOSX/")
+        || name
+            .rsplit('/')
+            .next()
+            .is_some_and(|f| f.starts_with("._") || f == ".DS_Store")
 }
 
 /// POST /v3/admin/ai/agentspecs/draft — Create draft
@@ -575,7 +674,7 @@ async fn update_draft(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -614,7 +713,7 @@ async fn delete_draft(
         .delete_draft(ns, name, Some(get_username(&req).as_str()))
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -686,7 +785,7 @@ async fn publish_agentspec(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -722,7 +821,7 @@ async fn force_publish_agentspec(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -758,7 +857,7 @@ async fn redraft_agentspec(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -805,7 +904,7 @@ async fn update_labels(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -841,7 +940,7 @@ async fn update_biz_tags(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -879,7 +978,7 @@ async fn online_agentspec(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -917,7 +1016,7 @@ async fn offline_agentspec(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),
@@ -953,7 +1052,7 @@ async fn update_scope(
         )
         .await
     {
-        Ok(()) => HttpResponse::Ok().json(Result::success(true)),
+        Ok(()) => HttpResponse::Ok().json(Result::success("ok")),
         Err(e) => Result::<()>::http_bad_request(
             &batata_common::error::PARAMETER_VALIDATE_ERROR,
             e.to_string(),

@@ -702,13 +702,16 @@ python3 scripts/nacos_seed_extract.py --out /tmp/nacos-seed
 ```
 
 For live AI business-behaviour A/B evidence without vendoring those seed
-archives, `compat/nacos/ai-diff/scripts/run_ab.sh` drives deterministic
-`/v3/console/ai/*` workflows (derived from upstream Nacos 3.3.2 controller
-tests at `0663cd1e`) against upstream and batata through the recording proxy,
-comparing behaviour, normalized responses and `ab-compat-`-filtered state
-deltas. Its hermetic self-tests (`scenarios.py --self-test`,
-`analyze.py --self-test`) run in `stage_check`; the A/B run is advisory. See
-[`compat/nacos/ai-diff/README.md`](../compat/nacos/ai-diff/README.md).
+archives, `compat/nacos/ai-diff/scripts/run_ab.sh` drives 51 deterministic
+steps across console CRUD/lifecycle, admin ZIP upload/download, client read,
+`.well-known` discovery (including Java-compatible deterministic archive
+digests) and a hermetic MCP import pipeline, plus 6 post-restart readback
+steps (derived from upstream Nacos 3.3.2 controller tests at `0663cd1e`)
+against upstream and batata through the recording proxy, comparing behaviour,
+normalized responses and `ab-compat-`-filtered state deltas. Its hermetic
+self-tests (`scenarios.py`, `analyze.py`, `gen_compose.py`, `import_stub.py`,
+`seed_inventory.py` `--self-test`) run in `stage_check`; the A/B run is
+advisory. See [`compat/nacos/ai-diff/README.md`](../compat/nacos/ai-diff/README.md).
 
 The comparison is strictly **advisory**: `--advisory` and `--compare` always
 exit 0, and `stage_check` runs the self-tests plus one advisory invocation

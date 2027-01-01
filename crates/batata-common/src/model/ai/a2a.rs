@@ -780,7 +780,9 @@ pub struct A2aAgentVersionDetail {
     pub latest: bool,
 }
 
-fn millis_to_rfc3339(millis: i64) -> String {
+/// Format epoch milliseconds as an RFC3339 UTC string (upstream
+/// `ServerVersionDetail.releaseDate` wire format).
+pub fn millis_to_rfc3339(millis: i64) -> String {
     use time::format_description::well_known::Rfc3339;
     time::OffsetDateTime::from_unix_timestamp(millis.div_euclid(1000))
         .ok()

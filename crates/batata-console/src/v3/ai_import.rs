@@ -175,7 +175,9 @@ struct AiResourceImportValidationItem {
     status: String,
     exists: bool,
     conflict_type: Option<String>,
-    warnings: Vec<String>,
+    /// Upstream `AiResourceImportValidationItem.warnings` is `List<String>`
+    /// initialized to null; only emit a list when warnings actually exist.
+    warnings: Option<Vec<String>>,
     errors: Vec<String>,
 }
 
@@ -221,8 +223,9 @@ struct AiResourceImportResultItem {
     resource_name: String,
     version: String,
     status: String,
-    error_message: String,
-    warnings: Vec<String>,
+    /// Upstream `AiResourceImportResultItem` emits null for empty error/warnings.
+    error_message: Option<String>,
+    warnings: Option<Vec<String>>,
 }
 
 // ============================================================================
@@ -359,13 +362,17 @@ struct ImportSourceDef {
     description: &'static str,
     resource_types: &'static [&'static str],
     endpoint: EndpointOrigin,
+    /// Upstream `AiResourceImportPluginTypePolicy#buildDefaultStates` default.
+    default_enabled: bool,
 }
 
 /// The built-in sources, in upstream SPI order.
 ///
-/// `mcp-registry-protocol` and `skills-well-known` ship with a blank endpoint,
-/// so — exactly like upstream before an operator configures them — they are
-/// listed but unusable.
+/// `mcp-registry-protocol` and `skills-well-known` are disabled by default and
+/// ship with a blank endpoint — matching upstream
+/// `AiResourceImportPluginTypePolicy#buildDefaultStates`, where only
+/// `mcp-official` and `skills-sh` default to enabled. An operator can enable
+/// either disabled source via `batata.plugin.ai.importer.*.enabled`.
 const SOURCES: &[ImportSourceDef] = &[
     ImportSourceDef {
         source_id: "mcp-registry-protocol",
@@ -374,6 +381,7 @@ const SOURCES: &[ImportSourceDef] = &[
         description: "Import MCP servers from an MCP Registry protocol endpoint.",
         resource_types: &[RESOURCE_TYPE_MCP],
         endpoint: EndpointOrigin::Configurable,
+        default_enabled: false,
     },
     ImportSourceDef {
         source_id: "mcp-official",
@@ -382,6 +390,7 @@ const SOURCES: &[ImportSourceDef] = &[
         description: "Import MCP servers from the official MCP registry.",
         resource_types: &[RESOURCE_TYPE_MCP],
         endpoint: EndpointOrigin::Fixed("https://registry.modelcontextprotocol.io/v0/servers"),
+        default_enabled: true,
     },
     ImportSourceDef {
         source_id: "skills-well-known",
@@ -390,6 +399,7 @@ const SOURCES: &[ImportSourceDef] = &[
         description: "Import Skills from a well-known Skill discovery endpoint.",
         resource_types: &[RESOURCE_TYPE_SKILL],
         endpoint: EndpointOrigin::Configurable,
+        default_enabled: false,
     },
     ImportSourceDef {
         source_id: "skills-sh",
@@ -398,6 +408,7 @@ const SOURCES: &[ImportSourceDef] = &[
         description: "Import Skills from skills.sh.",
         resource_types: &[RESOURCE_TYPE_SKILL],
         endpoint: EndpointOrigin::Fixed("https://skills.sh"),
+        default_enabled: true,
     },
 ];
 
@@ -460,7 +471,8 @@ fn source_enabled(app_state: &AppState, source_id: &str) -> bool {
         .sources
         .get(source_id)
         .map(|each| each.enabled)
-        .unwrap_or(true)
+        .or_else(|| find_source(source_id).map(|def| def.default_enabled))
+        .unwrap_or(false)
 }
 
 /// Resolve `sourceId` + `resourceType` to a usable source.
@@ -690,11 +702,26 @@ async fn fetch_registry_page(
     serde_json::from_str(&body).map_err(|_| "Failed to parse response body".to_string())
 }
 
+/// Upstream `McpRegistryClient#generateMcpServerId`:
+/// `UUID.nameUUIDFromBytes(name.getBytes(UTF_8))` (RFC 4122 v3 / MD5).
+fn upstream_mcp_server_id(name: &str) -> String {
+    use md5::{Digest, Md5};
+    let mut digest = Md5::new();
+    digest.update(name.as_bytes());
+    let mut bytes = digest.finalize();
+    bytes[6] = (bytes[6] & 0x0f) | 0x30;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes.into()).to_string()
+}
+
 /// Map a registry entry to the candidate item returned to the caller.
 fn to_candidate(entry: &McpRegistryEntry) -> AiResourceImportCandidateItem {
     let server = entry.server.as_ref();
     let name = server.map(|each| each.name.clone()).unwrap_or_default();
     let mut metadata = HashMap::new();
+    if !name.is_empty() {
+        metadata.insert("id".to_string(), upstream_mcp_server_id(&name));
+    }
     if let Some(server) = server {
         if !server.status.is_empty() {
             metadata.insert("status".to_string(), server.status.clone());
@@ -707,7 +734,7 @@ fn to_candidate(entry: &McpRegistryEntry) -> AiResourceImportCandidateItem {
         {
             metadata.insert("status".to_string(), (*status).to_string());
         }
-        if let Some(protocol) = registry_protocol(server) {
+        if let Some(protocol) = registry_front_protocol(server) {
             metadata.insert("protocol".to_string(), protocol.to_string());
         }
         if let Some(url) = server.repository.as_ref().map(|each| each.url.as_str())
@@ -725,6 +752,22 @@ fn to_candidate(entry: &McpRegistryEntry) -> AiResourceImportCandidateItem {
             .unwrap_or_default(),
         metadata,
     }
+}
+
+/// Upstream `AiConstants.Mcp.MCP_PROTOCOL_*` values carried in
+/// `McpServerDetailInfo.protocol` / `frontProtocol` and import metadata.
+fn registry_front_protocol(server: &McpRegistryServer) -> Option<&'static str> {
+    if !server.packages.is_empty() {
+        return Some("stdio");
+    }
+    server
+        .remotes
+        .first()
+        .and_then(|remote| match remote.kind.trim().to_lowercase().as_str() {
+            "sse" => Some("mcp-sse"),
+            "streamable-http" | "streamable" => Some("mcp-streamable"),
+            _ => None,
+        })
 }
 
 /// Upstream `McpRegistryClient#resolveServerProtocol`: packages mean stdio,
@@ -812,6 +855,13 @@ fn to_registration(
         health_check: None,
         ..Default::default()
     };
+    if let Some(url) = server.repository.as_ref().map(|each| each.url.as_str())
+        && !url.is_empty()
+    {
+        registration
+            .metadata
+            .insert("repository".to_string(), url.to_string());
+    }
     if let Some(official) = entry.meta.as_ref().and_then(|meta| meta.official.as_ref()) {
         if !official.published_at.is_empty() {
             registration
@@ -920,7 +970,7 @@ async fn validate_artifact(
             status: "CONFLICT".to_string(),
             exists: true,
             conflict_type: Some("existing".to_string()),
-            warnings: Vec::new(),
+            warnings: None,
             errors: Vec::new(),
         });
     }
@@ -931,7 +981,7 @@ async fn validate_artifact(
         status: "VALID".to_string(),
         exists: false,
         conflict_type: None,
-        warnings: Vec::new(),
+        warnings: None,
         errors: Vec::new(),
     })
 }
@@ -1157,7 +1207,7 @@ async fn validate(
         // Upstream keeps `overwriteExisting` out of the per-item verdict; a
         // conflict is still a conflict, the caller decides at execute time.
         let _ = q.overwrite_existing;
-        validation_item.warnings = Vec::new();
+        validation_item.warnings = None;
         validation_items.push(validation_item);
     }
 
@@ -1238,8 +1288,8 @@ async fn execute(
                         resource_name: name,
                         version: artifact.version.clone(),
                         status: "SUCCESS".to_string(),
-                        error_message: String::new(),
-                        warnings: Vec::new(),
+                        error_message: None,
+                        warnings: None,
                     },
                     Err(message) => failed_item(&artifact, &message, q.skip_invalid),
                 }
@@ -1249,8 +1299,8 @@ async fn execute(
                 resource_name: item.name.clone(),
                 version: item.version.clone(),
                 status: if q.skip_invalid { "SKIPPED" } else { "FAILED" }.to_string(),
-                error_message: message,
-                warnings: Vec::new(),
+                error_message: Some(message),
+                warnings: None,
             },
         };
         results.push(result);
@@ -1289,7 +1339,7 @@ fn invalid_item(item: &AiResourceImportItem, message: &str) -> AiResourceImportV
         status: "INVALID".to_string(),
         exists: false,
         conflict_type: None,
-        warnings: Vec::new(),
+        warnings: None,
         errors: vec![message.to_string()],
     }
 }
@@ -1305,8 +1355,8 @@ fn failed_item(
         resource_name: artifact.name.clone(),
         version: artifact.version.clone(),
         status: if skip_invalid { "SKIPPED" } else { "FAILED" }.to_string(),
-        error_message: message.to_string(),
-        warnings: Vec::new(),
+        error_message: Some(message.to_string()),
+        warnings: None,
     }
 }
 
@@ -1381,4 +1431,17 @@ pub fn admin_routes() -> Scope {
 /// another `web::scope("/ai")` reintroduces the sibling-shadowing bug.
 pub fn console_routes() -> Scope {
     routes_with(ApiType::ConsoleApi, "/ai/import")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_mcp_server_id_matches_java_uuid_v3() {
+        assert_eq!(
+            upstream_mcp_server_id("ab-compat-import-mcp"),
+            "c2255a8e-bb6e-3b39-b109-b8334cf1351f"
+        );
+    }
 }

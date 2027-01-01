@@ -32,38 +32,65 @@ DYNAMIC_KEYS = {
     "gmtmodified", "createtime", "updatetime", "lastupdatedtime", "id",
     "md5", "contentdigest", "operator", "createdby", "modifiedby",
     "data_change_last_time", "data_change_created_time",
+    # AgentSpecResource metadata.uniformId is a per-save timestamp.
+    "uniformid",
     # A2A console `createdAt` / `updatedAt` are RFC3339 wall-clock timestamps
     # captured when the fixture agent is registered, so baseline and Batata
     # runs seconds apart always carry different values.
-    "createdat", "updatedat",
+    "createdat", "updatedat", "releasedate", "release_date",
+    # Import pipeline validation tokens are freshly minted per validate call.
+    "validationtoken",
 }
 SENSITIVE_KEYS = {"token", "accesstoken", "password", "secret", "authorization", "credential"}
 
 
-def normalize(value: Any, key: str = "", filter_name: str | None = None) -> Any:
+def _filter_matches(name: str, filter_name: str | None) -> bool:
+    if not filter_name:
+        return True
+    if filter_name.endswith("-"):
+        return name.startswith(filter_name)
+    return name == filter_name
+
+
+def normalize(
+    value: Any,
+    key: str = "",
+    filter_name: str | None = None,
+    dynamic_keys: set[str] | None = None,
+) -> Any:
     low = key.lower()
     if low in SENSITIVE_KEYS:
         return "<redacted>"
-    if low in DYNAMIC_KEYS:
+    if low in DYNAMIC_KEYS or (dynamic_keys and low in dynamic_keys):
         return "<dynamic>"
+    if low == "url" and isinstance(value, str) and "://" in value:
+        # Deployment-topology normalization: upstream and batata runs are
+        # reached through different proxy ports; compare scheme + path only.
+        scheme, _, rest = value.partition("://")
+        _, slash, path = rest.partition("/")
+        return f"{scheme}://<host>/{path}" if slash else f"{scheme}://<host>"
     if filter_name and low in {"totalcount", "pagesavailable", "pagenumber"}:
         # Upstream's built-in AI seed corpus (~360 ai_resource* rows) changes
         # pagination counts while leaving our AB_PREFIX fixture rows unchanged.
         # Only the fixture rows are compared on filtered list steps.
         return "<seed-dependent>"
     if isinstance(value, dict):
-        out = {k: normalize(v, k, filter_name) for k, v in value.items() if k != "extra"}
+        out = {
+            k: normalize(v, k, filter_name, dynamic_keys)
+            for k, v in value.items()
+            if k != "extra"
+        }
         return {k: out[k] for k in sorted(out)}
     if isinstance(value, list):
-        items = [normalize(v, key, filter_name) for v in value]
-        if filter_name and low in {"pageitems", "content", "items", "list"}:
+        items = [normalize(v, key, filter_name, dynamic_keys) for v in value]
+        if filter_name and low in {"pageitems", "content", "items", "list", "skills"}:
             # Remove upstream seed rows so only our deterministic AB_PREFIX
             # fixtures participate in the comparison.
             kept = []
             for item in items:
                 if isinstance(item, dict):
                     name = item.get("name", item.get("agentName", item.get("skillName", "")))
-                    if name and name != filter_name:
+                    if name and not _filter_matches(str(name), filter_name):
                         continue
                 kept.append(item)
             return kept
@@ -136,6 +163,11 @@ def behaviour_verdict(left: dict, right: dict) -> str:
 def analyze(report_dir: Path) -> dict:
     left = read_results(report_dir / "baseline" / "results.jsonl")
     right = read_results(report_dir / "batata" / "results.jsonl")
+    readback_left = read_results(report_dir / "baseline" / "readback.jsonl")
+    readback_right = read_results(report_dir / "batata" / "readback.jsonl")
+    if readback_left or readback_right:
+        left = {**left, **{f"post_restart:{k}": v for k, v in readback_left.items()}}
+        right = {**right, **{f"post_restart:{k}": v for k, v in readback_right.items()}}
     rows = []
     diff_records = []
     for step_id, lrec in left.items():
@@ -145,8 +177,22 @@ def analyze(report_dir: Path) -> dict:
             continue
         verdict = behaviour_verdict(lrec, rrec)
         filter_name = lrec.get("filter_name") or rrec.get("filter_name")
-        lbody = normalize(lrec.get("body_json") if lrec.get("body_json") is not None else lrec.get("body_text"), filter_name=filter_name)
-        rbody = normalize(rrec.get("body_json") if rrec.get("body_json") is not None else rrec.get("body_text"), filter_name=filter_name)
+        # Per-step dynamic keys are scoped to a single step, so strictness on
+        # all other steps is preserved.
+        dynamic_keys = {
+            str(k).lower()
+            for k in (lrec.get("dynamic_keys") or []) + (rrec.get("dynamic_keys") or [])
+        }
+        lbody = normalize(
+            lrec.get("body_json") if lrec.get("body_json") is not None else lrec.get("body_text"),
+            filter_name=filter_name,
+            dynamic_keys=dynamic_keys,
+        )
+        rbody = normalize(
+            rrec.get("body_json") if rrec.get("body_json") is not None else rrec.get("body_text"),
+            filter_name=filter_name,
+            dynamic_keys=dynamic_keys,
+        )
         detail = ""
         if verdict == "PASS" or verdict == "OBSERVATION":
             d = first_diff(lbody, rbody)
@@ -198,6 +244,7 @@ def analyze(report_dir: Path) -> dict:
     summary = [
         f"ai-diff advisory report: {report_dir.name}",
         f"steps={len(rows)} counts={json.dumps(counts, sort_keys=True)}",
+        f"readback_steps={len(readback_left)}",
         f"response_diffs={len(diff_records)} state_diffs={state_diffs}",
         "note=advisory only; verdicts do not affect any gate",
         "--- verdicts ---",
@@ -221,6 +268,10 @@ def self_test() -> int:
 
     ok(normalize({"timestamp": 123, "status": "published"}) == {"status": "published", "timestamp": "<dynamic>"},
        "dynamic keys tight")
+    ok(normalize({"downloadCount": 2, "status": "published"})
+       == {"downloadCount": 2, "status": "published"}, "downloadCount strict by default")
+    ok(normalize({"downloadCount": 2, "status": "published"}, dynamic_keys={"downloadcount"})
+       == {"downloadCount": "<dynamic>", "status": "published"}, "per-step dynamic key scoped")
     ok(normalize({"createdAt": "2027-01-01T09:15:07Z", "version": "1.0.0"})
        == {"createdAt": "<dynamic>", "version": "1.0.0"}, "A2A wall-clock timestamp normalized")
     ok(normalize({"token": "abc"}) == {"token": "<redacted>"}, "redaction")
@@ -243,6 +294,14 @@ def self_test() -> int:
     ok(norm_page["totalCount"] == "<seed-dependent>" and norm_page["pagesAvailable"] == "<seed-dependent>",
        "seed-dependent pagination normalized")
     ok(canonical({"b": 1, "a": 2}) == '{"a":2,"b":1}', "canonical json")
+    ok(normalize({"url": "http://localhost:8080/registry/public/.well-known/skills/index.json"})
+       == {"url": "http://<host>/registry/public/.well-known/skills/index.json"},
+       "topology host normalized, path preserved")
+    prefix_seeded = {"skills": [{"name": "seed"}, {"name": "ab-compat-x"}, {"name": "ab-compat-y"}]}
+    ok(len(normalize(prefix_seeded, "skills", filter_name="ab-compat-")["skills"]) == 2,
+       "prefix filter_name keeps scoped fixtures")
+    ok(normalize({"validationToken": "abc-123"}) == {"validationToken": "<dynamic>"},
+       "import validation token normalized")
     print(f"SELF-TEST PASS: {checks} cases")
     return 0
 

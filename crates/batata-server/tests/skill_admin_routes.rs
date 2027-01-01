@@ -269,9 +269,10 @@ async fn create_draft_query_channel_stores_commit_msg() {
     store.clean(name).await;
 }
 
-/// Absent `commitMsg` keeps batata's historical skill-card description.
+/// Absent `commitMsg` stores an empty `versionDesc`; upstream surfaces the
+/// skill-card description through `getSkillVersionDetail` front-matter projection.
 #[actix_web::test]
-async fn create_draft_without_commit_msg_keeps_card_description() {
+async fn create_draft_without_commit_msg_stores_empty_version_desc() {
     let (store, svc) = setup().await;
     let name = "admin-no-commit";
     store.clean(name).await;
@@ -288,8 +289,8 @@ async fn create_draft_without_commit_msg_keeps_card_description() {
     assert_eq!(status, StatusCode::OK, "create draft failed: {body}");
     assert_eq!(
         version_description(&store, name, "1.0.0").await.as_deref(),
-        Some("card description"),
-        "absent commitMsg must not change the existing behaviour"
+        Some(""),
+        "upstream VersionedSkillDraftLifecycleHandler stores '' when commitMsg is absent"
     );
     store.clean(name).await;
 }
@@ -313,7 +314,7 @@ async fn update_draft_form_channel_stores_commit_msg() {
     assert_eq!(status, StatusCode::OK, "create draft failed: {body}");
     assert_eq!(
         version_description(&store, name, "1.0.0").await.as_deref(),
-        Some("card description")
+        Some("")
     );
 
     let form = format!(
@@ -446,9 +447,9 @@ async fn upload_query_channel_stores_commit_msg() {
     store.clean(name).await;
 }
 
-/// Without `commitMsg` the ZIP front-matter description is still used.
+/// Without `commitMsg`, upstream `createVersionedDraftWithSkill` stores `""`.
 #[actix_web::test]
-async fn upload_without_commit_msg_keeps_zip_description() {
+async fn upload_without_commit_msg_stores_empty_version_desc() {
     let (store, svc) = setup().await;
     let name = "admin-upload-no-commit";
     store.clean(name).await;
@@ -463,8 +464,8 @@ async fn upload_without_commit_msg_keeps_zip_description() {
     assert_eq!(status, StatusCode::OK, "upload failed: {body}");
     assert_eq!(
         version_description(&store, name, "0.0.1").await.as_deref(),
-        Some("zip description"),
-        "absent commitMsg must keep the ZIP description"
+        Some(""),
+        "upstream versionDesc defaults to '' when commitMsg is absent"
     );
     store.clean(name).await;
 }
@@ -491,7 +492,7 @@ async fn upload_target_version_override() {
     assert_eq!(status, StatusCode::OK, "upload failed: {body}");
     assert_eq!(
         version_description(&store, name, "2.3.4").await.as_deref(),
-        Some("zip description"),
+        Some(""),
         "targetVersion must pin the uploaded draft version"
     );
     assert!(
@@ -519,7 +520,7 @@ async fn upload_action_overwrite_draft() {
     assert_eq!(status, StatusCode::OK, "first upload failed: {body}");
     assert_eq!(
         version_description(&store, name, "0.0.1").await.as_deref(),
-        Some("zip description")
+        Some("")
     );
 
     // Overwrite the existing editing draft with an explicit action.
