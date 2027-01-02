@@ -4,6 +4,15 @@ Protocol-agnostic helpers extracted in Phase 3 of the Consul harness work.
 
 - `behavior_verdict.py` — canonical per-case verdict table and `go test -json`
   parser for advisory behaviour A/B harnesses. `compat/consul/sdk-ab` imports it.
+- `defect_ledger.py` + `defect-ledger.json` — fail-closed accounting of upstream
+  A/B findings. `defect_ledger.py --check` extracts aggregate `REGRESSION`,
+  `MISMATCH`, `DEFECT_CANDIDATE`, `SHARED_CONTRACT_DEFECT`,
+  `DISTINCT_SDK_WIRE_DEFECTS` and AI diff signals from the latest report of
+  every harness, and requires each positive signal to have a ledger entry with
+  an upstream pin, rationale, repository anchor and count cap. Unclassified
+  signals, cap overruns and any non-zero hard-fail signal block `stage_check`
+  in `scripts/regression.sh`. `--self-test` proves the fail-closed behaviour
+  hermetically.
 
 The Nacos harnesses (`compat/nacos/sdk-ab`, `compat/nacos/sdk-diff`) intentionally
 keep their own copies: they carry recorded evidence and are not refactored as

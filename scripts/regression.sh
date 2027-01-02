@@ -684,6 +684,17 @@ stage_check() {
     else
         echo 'AI DIFF HARNESS SELF-TEST PASS' >> "$LOG_DIR/check-ai-diff.log"
     fi
+    # Fail-closed upstream A/B defect ledger: every residual REGRESSION,
+    # MISMATCH and DEFECT_CANDIDATE must be explicitly accounted for with an
+    # upstream pin, rationale and a repo anchor. New/unexplained differences
+    # block the check stage instead of hiding in advisory reports.
+    if ! { python3 "${ROOT}/compat/_shared/defect_ledger.py" --self-test \
+        >> "$LOG_DIR/check-defect-ledger.log" 2>&1 \
+        && python3 "${ROOT}/compat/_shared/defect_ledger.py" --check \
+        >> "$LOG_DIR/check-defect-ledger.log" 2>&1; }; then
+        record_failure check "compat defect ledger failed"
+        guard_rc=1
+    fi
     guard_sim_wiring || guard_rc=1
     guard_server_teardown || guard_rc=1
 
@@ -712,6 +723,8 @@ stage_check() {
         || ! grep -q 'SELF-TEST PASS: nacos seed provenance' "$LOG_DIR/check-live-db.log" 2>/dev/null \
         || ! grep -q 'SEED PIN OK' "$LOG_DIR/check-live-db.log" 2>/dev/null \
         || ! grep -q 'AI DIFF HARNESS SELF-TEST PASS' "$LOG_DIR/check-ai-diff.log" 2>/dev/null \
+        || ! grep -q 'SELF-TEST PASS: defect ledger fail-closed checks' "$LOG_DIR/check-defect-ledger.log" 2>/dev/null \
+        || ! grep -q 'DEFECT LEDGER OK' "$LOG_DIR/check-defect-ledger.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-sim-wiring.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-server-teardown.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-crate-coverage.log" 2>/dev/null \

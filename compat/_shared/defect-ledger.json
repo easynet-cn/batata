@@ -1,0 +1,134 @@
+{
+  "schema": 1,
+  "upstream_pins": {
+    "nacos": "3.3.2",
+    "nacos-legacy": "3.3.1",
+    "consul": "2.1.1",
+    "apollo": "3.1.0"
+  },
+  "entries": [
+    {
+      "id": "nacos-sdk-ab-java-listener-regressions",
+      "harness": "nacos-sdk-ab",
+      "signal": "behavior.regression",
+      "status": "KNOWN_GAP",
+      "max_count": 5,
+      "upstream_pin": "3.3.1",
+      "anchor": "compat/nacos/sdk-ab/README.md",
+      "rationale": "Legacy auth-on Java run 20261215-190000-rust1100 against upstream 3.3.1: all 5 REGRESSION rows are NacosConfigListenerTest timeout artifacts under the A/B harness (matrix 13/13 listener cases pass on batata); documented in 2026-12-19 triage. Any new regression must be registered explicitly."
+    },
+    {
+      "id": "nacos-sdk-ab-wire-mismatch",
+      "harness": "nacos-sdk-ab",
+      "signal": "wire.mismatch",
+      "status": "KNOWN_GAP",
+      "max_count": 320,
+      "upstream_pin": "3.3.1",
+      "anchor": "compat/nacos/sdk-ab/README.md",
+      "rationale": "Java 315 + Go 5 dynamic-value wire mismatches in the legacy auth-on run after tenant/<numeric suffix> normalization: wall-clock timestamps, generated request IDs and SDK auth tokens; evaluator counts are normalized multiset fingerprints, not behavioural assertions."
+    },
+    {
+      "id": "nacos-sdk-diff-response-mismatch",
+      "harness": "nacos-sdk-diff",
+      "signal": "wire.mismatch",
+      "status": "KNOWN_GAP",
+      "max_count": 8,
+      "upstream_pin": "3.3.2",
+      "anchor": "compat/nacos/sdk-diff/README.md",
+      "rationale": "11/11 curated scenarios PASS on both sides in 20261231-332-verified; remaining MISMATCH rows are JSON field-order and admin GET detail-shape differences, not behavioural divergence (clone-result gap was fixed and aligned upstream)."
+    },
+    {
+      "id": "nacos-sdk-diff-state-candidates",
+      "harness": "nacos-sdk-diff",
+      "signal": "state.defect_candidate",
+      "status": "KNOWN_GAP",
+      "max_count": 6,
+      "upstream_pin": "3.3.2",
+      "anchor": "compat/nacos/sdk-diff/README.md",
+      "rationale": "STATE_HEALTH=OK and batata restart consistency OK (0 rows); residual candidates are baseline-only transient namespace configCount recompute and upstream ephemeral subscription instances, not persisted batata entities."
+    },
+    {
+      "id": "nacos-rust-sdk-ab-zero-shared-contract",
+      "harness": "nacos-rust-sdk-ab",
+      "signal": "root_cause.shared_contract_defect",
+      "status": "FIXED",
+      "max_count": 0,
+      "fix_commit": "7c98be46",
+      "upstream_pin": "3.3.2",
+      "anchor": "compat/nacos/rust-sdk-ab/README.md",
+      "rationale": "206 Rust SDK cases plus storage_probe and executable root_cause.py must classify every upstream failure; SHARED_CONTRACT_DEFECT=0 and sdk_defects_remaining=0 is the required baseline."
+    },
+    {
+      "id": "nacos-rust-sdk-ab-zero-sdk-wire-defect",
+      "harness": "nacos-rust-sdk-ab",
+      "signal": "root_cause.sdk_wire_defect",
+      "status": "FIXED",
+      "max_count": 0,
+      "fix_commit": "7c98be46",
+      "upstream_pin": "3.3.2",
+      "anchor": "compat/nacos/rust-sdk-ab/README.md",
+      "rationale": "Rust SDK wire gaps against upstream Nacos were fixed in b225c3fa through 7c98be46; any new SDK_WIRE_DEFECT row must be fixed before release."
+    },
+    {
+      "id": "nacos-ai-diff-observation-diffs",
+      "harness": "nacos-ai-diff",
+      "signal": "ai.response_diff",
+      "status": "KNOWN_GAP",
+      "max_count": 4,
+      "upstream_pin": "3.3.2",
+      "anchor": "compat/nacos/ai-diff/README.md",
+      "rationale": "In 20270101-ai-full8 the 4 response_diffs all occur on OBSERVATION steps with 0 RESPONSE_DIFF verdicts and 0 regressions; the seeded upstream corpus is not imported by default."
+    },
+    {
+      "id": "nacos-ai-diff-seed-state-diffs",
+      "harness": "nacos-ai-diff",
+      "signal": "ai.state_diff",
+      "status": "KNOWN_GAP",
+      "max_count": 6,
+      "upstream_pin": "3.3.2",
+      "anchor": "compat/nacos/ai-diff/README.md",
+      "rationale": "In 20270101-ai-full8 the 6 state_diffs are entirely seed-corpus skew from upstream Nacos AI seed resources that batata deliberately does not import by default; documented with an executable seed inventory."
+    },
+    {
+      "id": "consul-sdk-diff-wire-mismatch",
+      "harness": "consul-sdk-diff",
+      "signal": "wire.mismatch",
+      "status": "KNOWN_GAP",
+      "max_count": 36,
+      "upstream_pin": "2.1.1",
+      "anchor": "compat/consul/sdk-diff/README.md",
+      "rationale": "ACL-off 20 + ACL-on 16 MISMATCH rows in 20261230-consul-state-v4 from the curated Go scenario driver; triaged together with consul-sdk-ab (0 REGRESSION across both ACL profiles) because some cases were authored against batata simplified semantics."
+    },
+    {
+      "id": "consul-sdk-diff-state-candidates",
+      "harness": "consul-sdk-diff",
+      "signal": "state.defect_candidate",
+      "status": "KNOWN_GAP",
+      "max_count": 8,
+      "upstream_pin": "2.1.1",
+      "anchor": "compat/consul/sdk-diff/README.md",
+      "rationale": "ACL-off 2 + ACL-on 6 residual zero-filter rows after v2/v3 persistence fixes: upstream autopilot node metadata, wall clock/generated UUID, lib.RandomStagger probe timing and zero-instance catalog service; restart consistency OK (0 rows) both sides."
+    },
+    {
+      "id": "consul-rust-sdk-ab-state-candidates",
+      "harness": "consul-rust-sdk-ab",
+      "signal": "state.defect_candidate",
+      "status": "KNOWN_GAP",
+      "max_count": 16,
+      "upstream_pin": "2.1.1",
+      "anchor": "docs/compat/consul/features.md",
+      "rationale": "ACL-off 7 + ACL-on 9 rows in 20270102-rust-consul-v4 are the same server-side categories as consul-sdk-diff v4; STATE_HEALTH=OK, restart consistency OK, DISTINCT_SDK_WIRE_DEFECTS=0 and Go vs Rust C2S wire 100% equal."
+    },
+    {
+      "id": "consul-rust-sdk-ab-zero-sdk-wire-defect",
+      "harness": "consul-rust-sdk-ab",
+      "signal": "root_cause.sdk_wire_defect",
+      "status": "FIXED",
+      "max_count": 0,
+      "fix_commit": "ce39a34f",
+      "upstream_pin": "2.1.1",
+      "anchor": "compat/consul/rust-sdk-ab/README.md",
+      "rationale": "ACLToken.Name omission found by the first Rust/Go C2S wire diff was fixed in ce39a34f with acl_token_round_trips_upstream_name; DISTINCT_SDK_WIRE_DEFECTS must remain 0."
+    }
+  ]
+}
