@@ -144,3 +144,7 @@ no `sdkdiff-` identity filter hides state written by the SDK suite. The two
 snapshots are compared verbatim by `compat/_shared/storage_diff.py` into
 `<acl>/storage-diff.tsv` and `<acl>/storage-diff-summary.txt`, with headline
 counts in `state-analyzer.txt` and `summary.txt`.
+
+With the Phase-2 recording proxy (`compat-proxy`) in front of both registries,
+`compat/consul/sdk-diff/scripts/analyze.py` produces the full-suite response/wire
+diff in `wire-summary.txt`, alongside the full-suite persisted-state plane.

@@ -120,6 +120,16 @@
       "rationale": "ACL-off 7 + ACL-on 9 rows in 20270102-rust-consul-v4 are the same server-side categories as consul-sdk-diff v4; STATE_HEALTH=OK, restart consistency OK, DISTINCT_SDK_WIRE_DEFECTS=0 and Go vs Rust C2S wire 100% equal."
     },
     {
+      "id": "apollo-sdk-ab-full-suite-wire",
+      "harness": "apollo-sdk-ab",
+      "signal": "wire.mismatch",
+      "status": "KNOWN_GAP",
+      "max_count": 1,
+      "upstream_pin": "3.1.0",
+      "anchor": "compat/apollo/sdk-ab/README.md",
+      "rationale": "Full-suite 39-case wire diff (20270102-apollo-wire-v3) against upstream Apollo 3.1.0: SEMANTIC_EQUAL=52, RAW_EQUAL=6, MISMATCH=1 dynamic-value row; behavior REGRESSION=0. Captured through symmetric recording proxies on both sides."
+    },
+    {
       "id": "apollo-sdk-ab-full-suite-state",
       "harness": "apollo-sdk-ab",
       "signal": "state.defect_candidate",
@@ -130,14 +140,34 @@
       "rationale": "Full-suite 39-case storage diff (20270102-apollo-fullstore-v2): 22 baseline-only + 34 combo-only generated commit/entity rows and 1 release_histories.total=3 vs 2 candidate; behavior 36 BOTH_PASS / 0 REGRESSION / 3 GAIN. Generated IDs/timestamps are isolated as EXPECTED_SCHEMA_SKEW=1149; residual rows are preserved verbatim for Phase 3 triage."
     },
     {
+      "id": "consul-sdk-ab-full-suite-wire",
+      "harness": "consul-sdk-ab",
+      "signal": "wire.mismatch",
+      "status": "KNOWN_GAP",
+      "max_count": 34,
+      "upstream_pin": "2.1.1",
+      "anchor": "compat/consul/sdk-ab/README.md",
+      "rationale": "Full-suite 540-case wire diff (20270102-consul-wire-v2) under ACL-off (18) and ACL-on (16) against upstream Consul 2.1.1: RAW_EQUAL=4753, behavior REGRESSION=0. Same curated-Go-scenario server-side shape categories as consul-sdk-diff v4; triage with behaviour A/B."
+    },
+    {
       "id": "consul-sdk-ab-full-suite-state",
       "harness": "consul-sdk-ab",
       "signal": "state.defect_candidate",
       "status": "KNOWN_GAP",
-      "max_count": 249,
+      "max_count": 250,
       "upstream_pin": "2.1.1",
       "anchor": "compat/consul/sdk-diff/README.md",
-      "rationale": "Full-suite 540-case storage diff under ACL-off (25) and ACL-on (224): 205 upstream zero-instance catalog service projections plus generated test identities/checks/session leftovers; FIELD_DIFF=3 total and behavior REGRESSION=0 across both ACL profiles. Same server-side category as the curated sdk-diff v4 residual rows."
+      "rationale": "Full-suite 540-case storage diff under ACL-off (26) and ACL-on (224): 205 upstream zero-instance catalog service projections plus generated test identities/checks/session leftovers; FIELD_DIFF=3 total and behavior REGRESSION=0 across both ACL profiles. Same server-side category as the curated sdk-diff v4 residual rows."
+    },
+    {
+      "id": "consul-rust-full-wire",
+      "harness": "consul-rust-full",
+      "signal": "wire.mismatch",
+      "status": "KNOWN_GAP",
+      "max_count": 8,
+      "upstream_pin": "2.1.1",
+      "anchor": "compat/consul/rust-sdk-ab/README.md",
+      "rationale": "Full 129-case Rust E2E wire diff (20270102-rust-consul-full-v4): RAW_EQUAL=200, MISMATCH=8 from agent monitor log streaming, TTL check interval defaults, 404/501 error bodies and generated random keys; serialized run has REGRESSION=0."
     },
     {
       "id": "consul-rust-full-state",

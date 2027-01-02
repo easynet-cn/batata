@@ -30,19 +30,22 @@ run_side() {
 
   local project="apolloab-auth-off-$side-$RUN_ID"
   local admin_port=$((port + 100))
-  local gateway
-  gateway="$([ "$side" = baseline ] && echo proxy || echo batata)"
-  echo "--- $side (project=$project port=$port admin=$admin_port) ---"
+  local config_port=$((port + 200))
+  local capture_dir="$REPORT_DIR/auth-off/$side/captures"
+  mkdir -p "$capture_dir"
+  echo "--- $side (project=$project port=$port admin=$admin_port direct=$config_port) ---"
   # `podman compose up` starts the runner before the compose DNS aliases are
   # usable in this environment; `compose run` reliably attaches it afterwards.
   COMPOSE_PROJECT_NAME="$project" APOLLO_PORT="$port" APOLLO_ADMIN_DIRECT_PORT="$admin_port" \
-    RESULT_DIR="$result" CAPTURE_DIR="$work/captures" \
+    APOLLO_CONFIG_DIRECT_PORT="$config_port" \
+    RESULT_DIR="$result" CAPTURE_DIR="$capture_dir" \
     PORTAL_ENV_CONFIG="$work/config/apollo-env.properties" \
-    podman compose -p "$project" -f "$work/compose.yml" up -d "$gateway" \
+    podman compose -p "$project" -f "$work/compose.yml" up -d proxy \
     > "$work/compose.log" 2>&1
   echo "$?" > "$work/compose.rc"
   COMPOSE_PROJECT_NAME="$project" APOLLO_PORT="$port" APOLLO_ADMIN_DIRECT_PORT="$admin_port" \
-    RESULT_DIR="$result" CAPTURE_DIR="$work/captures" \
+    APOLLO_CONFIG_DIRECT_PORT="$config_port" \
+    RESULT_DIR="$result" CAPTURE_DIR="$capture_dir" \
     PORTAL_ENV_CONFIG="$work/config/apollo-env.properties" \
     podman compose -p "$project" -f "$work/compose.yml" run --rm sdk-runner \
     > "$work/runner.log" 2>&1
@@ -58,7 +61,7 @@ run_side() {
   mkdir -p "$state_dir"
   echo "[$side] probing full-suite persisted state ..."
   python3 "$ROOT/compat/apollo/sdk-diff/scripts/state_probe.py" \
-    "http://127.0.0.1:$port" "http://127.0.0.1:$admin_port" \
+    "http://127.0.0.1:$config_port" "http://127.0.0.1:$admin_port" \
     "$state_dir/full.json" --full-suite > "$state_dir/probe.log" 2>&1 || true
   grep -E "STATE_HEALTH=" "$state_dir/probe.log" >> "$state_dir/probe-summary.txt" || true
 
@@ -73,6 +76,11 @@ cp -rf "$DATA_DIR/auth-off-baseline/surefire" "$REPORT_DIR/auth-off/baseline/res
 cp -rf "$DATA_DIR/auth-off-batata/surefire" "$REPORT_DIR/auth-off/batata/results/" 2>/dev/null
 
 python3 "$HARNESS/scripts/compare_behavior.py" "$REPORT_DIR" >> "$REPORT_DIR/summary.txt" 2>&1
+
+echo "--- wire (full-suite) ---" >> "$REPORT_DIR/summary.txt"
+python3 "$ROOT/compat/apollo/sdk-diff/scripts/analyze.py" "$REPORT_DIR" \
+  >> "$REPORT_DIR/wire-summary.txt" 2>&1
+cat "$REPORT_DIR/wire-summary.txt" >> "$REPORT_DIR/summary.txt" 2>&1
 
 echo "--- storage (full-suite) ---" >> "$REPORT_DIR/summary.txt"
 python3 "$ROOT/compat/_shared/storage_diff.py" \

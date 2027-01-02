@@ -42,6 +42,7 @@ run_case() {
 CAPTURE_DIR=${report}/captures
 RESULT_DIR=${report}/results
 CONSUL_PORT=${consul_port}
+CONSUL_PROXY_PORT=$((consul_port + 20))
 COMPOSE_PROJECT_NAME=sdkabc-${acl}-${combo}-${RUN_ID}
 EOF
 
@@ -50,9 +51,9 @@ EOF
 
   down
   echo "[$acl/$combo] starting registry ..."
-  "${compose[@]}" up -d consul 2>>"$work/up.log" || {
+  "${compose[@]}" up -d consul compat-proxy 2>>"$work/up.log" || {
     echo "[$acl/$combo] START FAILED"; tail -40 "$work/up.log"; down; return 1; }
-  "${compose[@]}" up -d --wait consul 2>>"$work/wait.log" || {
+  "${compose[@]}" up -d --wait consul compat-proxy 2>>"$work/wait.log" || {
     echo "[$acl/$combo] NOT HEALTHY"; tail -40 "$work/wait.log"; down; return 1; }
   sleep 2
 
@@ -90,6 +91,10 @@ run_case acl-on  batata   || BAT_ON=1
 echo "[compare] behaviour A/B ..."
 python3 "$SCRIPTS/compare_behavior.py" "$REPORT_ROOT" | tee "$REPORT_ROOT/behavior.txt"
 
+echo "[compare] full-suite response/wire A/B ..."
+python3 "$REPO/compat/consul/sdk-diff/scripts/analyze.py" "$REPORT_ROOT" \
+  | tee "$REPORT_ROOT/wire-summary.txt"
+
 echo "[compare] full-suite persisted-state A/B ..."
 for acl in acl-off acl-on; do
   python3 "$REPO/compat/_shared/storage_diff.py" \
@@ -116,6 +121,7 @@ done
   echo "acl_on_batata_rc=${BAT_ON}"
   echo "note=advisory only; verdicts do not affect any gate"
   echo "--- behaviour ---"; cat "$REPORT_ROOT/behavior.txt" 2>/dev/null || true
+  echo "--- wire (full-suite) ---"; cat "$REPORT_ROOT/wire-summary.txt" 2>/dev/null || true
   echo "--- storage (full-suite) ---"; cat "$REPORT_ROOT/state-analyzer.txt" 2>/dev/null || true
 } > "$REPORT_ROOT/summary.txt"
 

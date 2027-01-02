@@ -74,3 +74,8 @@ and wall-clock timestamps differ between the two independent runs, classifies
 only those dynamic fields as `EXPECTED_SCHEMA_SKEW`, and emits every other
 differing field or unmatched entity as a zero-filter `DEFECT_CANDIDATE` row in
 `storage-diff.tsv` / `storage-diff-summary.txt`.
+
+The batata side also runs through a recording proxy (`batata-apollo-ab-proxy:local`)
+and direct config/admin ports (`APOLLO_CONFIG_DIRECT_PORT`, `APOLLO_ADMIN_DIRECT_PORT`)
+serve the persisted-state probe. `compat/apollo/sdk-diff/scripts/analyze.py`
+produces the full-suite response/wire diff in `wire-summary.txt`.

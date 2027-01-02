@@ -147,3 +147,8 @@ Consul 2.1.1 and batata on fresh ACL-off registries, then produces per-case
 behaviour A/B (`analyze_full.py` → `behavior.tsv`, `behavior-summary.txt`),
 captured proxy wire and a zero-filter full-suite persisted-state diff
 (`storage-diff.tsv`). It is advisory, report-only and exits 0.
+
+The full-suite run additionally copies proxy captures into the `sdk-diff`
+analyzer layout and emits `wire-summary.txt`, so all 129 cases have behaviour,
+response/wire and persisted-state A/B planes. `--test-threads=1` is used to
+avoid cross-test state interference inside shared binary test processes.

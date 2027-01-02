@@ -695,6 +695,15 @@ stage_check() {
         record_failure check "compat defect ledger failed"
         guard_rc=1
     fi
+    # Every non-SDK protocol/wire test file must declare an upstream replay
+    # harness or an explicit NO_UPSTREAM_EQUIVALENT rationale.
+    if ! { python3 "${ROOT}/compat/_shared/protocol_replay_check.py" --self-test \
+        >> "$LOG_DIR/check-protocol-replay.log" 2>&1 \
+        && python3 "${ROOT}/compat/_shared/protocol_replay_check.py" --check \
+        >> "$LOG_DIR/check-protocol-replay.log" 2>&1; }; then
+        record_failure check "protocol upstream replay map failed"
+        guard_rc=1
+    fi
     guard_sim_wiring || guard_rc=1
     guard_server_teardown || guard_rc=1
 
@@ -725,6 +734,8 @@ stage_check() {
         || ! grep -q 'AI DIFF HARNESS SELF-TEST PASS' "$LOG_DIR/check-ai-diff.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS: defect ledger fail-closed checks' "$LOG_DIR/check-defect-ledger.log" 2>/dev/null \
         || ! grep -q 'DEFECT LEDGER OK' "$LOG_DIR/check-defect-ledger.log" 2>/dev/null \
+        || ! grep -q 'SELF-TEST PASS: protocol upstream replay map' "$LOG_DIR/check-protocol-replay.log" 2>/dev/null \
+        || ! grep -q 'PROTOCOL REPLAY MAP OK' "$LOG_DIR/check-protocol-replay.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-sim-wiring.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-server-teardown.log" 2>/dev/null \
         || ! grep -q 'SELF-TEST PASS' "$LOG_DIR/check-crate-coverage.log" 2>/dev/null \

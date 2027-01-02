@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "entries": [
+    {
+      "file": "sdk-tests/java-protocol-tests/src/test/java/io/batata/tests/NacosAuthRbacTest.java",
+      "status": "UPSTREAM_REPLAY",
+      "harness": "compat/nacos/sdk-ab",
+      "rationale": "Raw RBAC user/role/permission CRUD is replayed against upstream Nacos 3.3.2 in the auth-on A/B harness; case-level behaviour is compared with the shared verdict table."
+    },
+    {
+      "file": "sdk-tests/java-protocol-tests/src/test/java/io/batata/tests/NacosConfigEncryptionProtocolTest.java",
+      "status": "NO_UPSTREAM_EQUIVALENT",
+      "rationale": "Batata cipher-store protocol assertions inspect batata's own protected-config storage representation; upstream Nacos has no equivalent raw cipher-store endpoint to replay."
+    },
+    {
+      "file": "sdk-tests/java-protocol-tests/src/test/java/io/batata/tests/NacosConfigFieldParityProtocolTest.java",
+      "status": "UPSTREAM_REPLAY",
+      "harness": "compat/nacos/sdk-diff",
+      "rationale": "Field-level gRPC/HTTP config DTO parity is replayed through the dumb recording proxy against upstream Nacos 3.3.2 and field-diffed by scripts/analyze.py."
+    },
+    {
+      "file": "sdk-tests/java-protocol-tests/src/test/java/io/batata/tests/NacosConfigGrayAdvancedTest.java",
+      "status": "UPSTREAM_REPLAY",
+      "harness": "compat/nacos/gray-contract",
+      "rationale": "Upstream ConfigGrayAdminApiOpenApiITCase and ConfigOpenApiITCase scenarios are ported and replayed against upstream Nacos 3.3.2 with executable contract checks."
+    },
+    {
+      "file": "sdk-tests/java-protocol-tests/src/test/java/io/batata/tests/NacosConfigGrayProtocolTest.java",
+      "status": "UPSTREAM_REPLAY",
+      "harness": "compat/nacos/gray-contract",
+      "rationale": "Gray percentage/CIDR admin OpenAPI scenarios are replayed against upstream Nacos 3.3.2; see compat/nacos/gray-contract/README.md for the pinned upstream test sources."
+    },
+    {
+      "file": "sdk-tests/java-protocol-tests/src/test/java/io/batata/tests/ApolloAccessKeyAuthTest.java",
+      "status": "UPSTREAM_REPLAY",
+      "harness": "compat/apollo/sdk-diff",
+      "rationale": "Apollo HMAC access-key wire path is captured and compared against upstream Apollo 3.1.0 by the proxy and field-level analyzer."
+    },
+    {
+      "file": "sdk-tests/java-protocol-tests/src/test/java/io/batata/tests/GrpcPayloadDiagnosticTest.java",
+      "status": "NO_UPSTREAM_EQUIVALENT",
+      "rationale": "Injects raw ConnectionSetupRequest / ServerCheckRequest protobuf payloads that no official SDK public API can express; upstream replay is intentionally out of scope per sdk-tests/README.md."
+    },
+    {
+      "file": "sdk-tests/consul-protocol-tests/operator_raw_test.go",
+      "status": "UPSTREAM_REPLAY",
+      "harness": "compat/consul/sdk-diff",
+      "rationale": "Raw OSS-only operator / error-body endpoints are replayed against upstream Consul 2.1.1 by the Go state scenario driver and recording proxy."
+    },
+    {
+      "file": "sdk-tests/consul-protocol-tests/sdk_compat_test.go",
+      "status": "UPSTREAM_REPLAY",
+      "harness": "compat/consul/sdk-ab",
+      "rationale": "Raw header/error-body checks overlap upstream Consul 2.1.1 replay under ACL-off and ACL-on with per-case behaviour comparison."
+    }
+  ]
+}

@@ -49,7 +49,7 @@ EOF
   BATATA_CONSUL_CLIENT_ADDR="http://127.0.0.1:${port}" \
   BATATA_CONSUL_CLIENT_TOKEN="" \
     cargo test --manifest-path "$REPO/sdk-tests/batata-consul-client-tests/Cargo.toml" \
-    --offline --no-fail-fast -- --test-threads=4 > "$report/suite.log" 2>&1
+    --offline --no-fail-fast -- --test-threads=1 > "$report/suite.log" 2>&1
   echo "$?" > "$report/suite.rc"
 
   echo "[$combo] probing full-suite persisted state ..."
@@ -68,6 +68,14 @@ run_side batata   || BAT_RC=1
 
 echo "[analyze] full-suite behaviour A/B ..."
 python3 "$SCRIPTS/analyze_full.py" "$REPORT_ROOT" | tee "$REPORT_ROOT/behavior-summary.txt"
+echo "[analyze] full-suite response/wire A/B ..."
+mkdir -p "$REPORT_ROOT/acl-off/baseline" "$REPORT_ROOT/acl-off/batata"
+mkdir -p "$REPORT_ROOT/acl-off/baseline/captures" "$REPORT_ROOT/acl-off/batata/captures"
+cp -f "$REPORT_ROOT/baseline/captures/consul-http.jsonl" \
+  "$REPORT_ROOT/acl-off/baseline/captures/consul-http.jsonl" 2>/dev/null || true
+cp -f "$REPORT_ROOT/batata/captures/consul-http.jsonl" \
+  "$REPORT_ROOT/acl-off/batata/captures/consul-http.jsonl" 2>/dev/null || true
+python3 "$SDK_DIFF_SCRIPTS/analyze.py" "$REPORT_ROOT" | tee "$REPORT_ROOT/wire-summary.txt"
 echo "[analyze] full-suite persisted-state A/B ..."
 python3 "$REPO/compat/_shared/storage_diff.py" \
   "$REPORT_ROOT/baseline/state/full.json" \
@@ -81,6 +89,7 @@ python3 "$REPO/compat/_shared/storage_diff.py" \
   echo "batata_suite_rc=${BAT_RC}"
   echo "note=advisory only; verdicts do not affect any gate"
   echo "--- behaviour ---"; cat "$REPORT_ROOT/behavior-summary.txt"
+  echo "--- wire (full-suite) ---"; cat "$REPORT_ROOT/wire-summary.txt"
   echo "--- storage (full-suite) ---"; cat "$REPORT_ROOT/state-analyzer.txt"
 } > "$REPORT_ROOT/summary.txt"
 echo "report: $REPORT_ROOT/summary.txt"
