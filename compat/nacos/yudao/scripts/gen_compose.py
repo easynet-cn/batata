@@ -352,12 +352,16 @@ def yudao_services() -> str:
 """
 
 
-def volumes_block(vols: list[str], run: str) -> str:
+def volumes_block(vols: list[str], run: str, combo: str) -> str:
+    # Scope every volume (including yudao's ydb-data/yredis-data) to both run
+    # and combo. Previously ydb-data was run-scoped only, so keeping volumes
+    # across combos leaked the first combo's yudao business DB grants to the
+    # next combo (which uses a different YUDAO_DB name).
     all_vols = ["ydb-data", "yredis-data"] + vols
     lines = ["", "volumes:"]
     for v in all_vols:
         lines.append(f"  {v}:")
-        lines.append(f"    name: ydc_{san(run)}_{san(v)}")
+        lines.append(f"    name: ydc_{san(run)}_{san(combo)}_{san(v)}")
     return "\n".join(lines)
 
 
@@ -398,7 +402,7 @@ services:
         "batata" if combo.startswith("standalone-") else "batata-c1"
     )
     text = (head + reg + proxy_service(registry_name) + yudao_services()
-            + volumes_block(vols, run) + """
+            + volumes_block(vols, run, combo) + """
 
 networks:
   compat:
