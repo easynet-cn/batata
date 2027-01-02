@@ -860,6 +860,9 @@ pub struct ACLToken {
     #[serde(rename = "AccessorID", default)]
     /// The accessor ID used to reference the token.
     pub accessor_id: String,
+    #[serde(rename = "Name", default, skip_serializing_if = "Option::is_none")]
+    /// The human-readable token name (`ACLToken.Name` in the Go SDK).
+    pub name: Option<String>,
     #[serde(rename = "SecretID", skip_serializing_if = "Option::is_none")]
     /// The secret ID used to authenticate with the token.
     pub secret_id: Option<String>,
@@ -947,6 +950,9 @@ pub struct ACLTokenListEntry {
     #[serde(rename = "AccessorID")]
     /// The accessor ID used to reference the token.
     pub accessor_id: String,
+    #[serde(rename = "Name", default, skip_serializing_if = "Option::is_none")]
+    /// The human-readable token name (`ACLToken.Name` in the Go SDK).
+    pub name: Option<String>,
     #[serde(rename = "SecretID", skip_serializing_if = "Option::is_none")]
     /// The secret ID used to authenticate with the token.
     pub secret_id: Option<String>,

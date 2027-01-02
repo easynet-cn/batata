@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/consul/api"
 )
@@ -37,6 +38,7 @@ type scenario struct {
 }
 
 func main() {
+	initStart := time.Now()
 	cfg := api.DefaultConfig()
 	if addr := os.Getenv("CONSUL_HTTP_ADDR"); addr != "" {
 		cfg.Address = addr
@@ -50,6 +52,7 @@ func main() {
 		fmt.Println("SUMMARY|passed=0|failed=1")
 		os.Exit(1)
 	}
+	fmt.Printf("TIMING|client-init|%d\n", time.Since(initStart).Milliseconds())
 
 	scenarios := []scenario{
 		{"kv-put", kvPut},
@@ -67,6 +70,7 @@ func main() {
 
 	passed, failed := 0, 0
 	for _, sc := range scenarios {
+		start := time.Now()
 		if err := sc.run(client); err != nil {
 			failed++
 			fmt.Printf("SCENARIO|%s|FAIL|%v\n", sc.name, err)
@@ -74,6 +78,7 @@ func main() {
 			passed++
 			fmt.Printf("SCENARIO|%s|PASS|ok\n", sc.name)
 		}
+		fmt.Printf("TIMING|%s|%d\n", sc.name, time.Since(start).Milliseconds())
 	}
 	fmt.Printf("SUMMARY|passed=%d|failed=%d\n", passed, failed)
 	if failed > 0 {
@@ -271,6 +276,14 @@ func aclPolicyToken(c *api.Client) error {
 	if token == nil || token.Name != tokenName || token.Description != tokenName ||
 		!strings.Contains(strings.Join(policyLinks(token), ","), policyName) {
 		return fmt.Errorf("acl token readback mismatch: %+v", token)
+	}
+	readBack, _, err := c.ACL().TokenRead(token.AccessorID, nil)
+	if err != nil {
+		return err
+	}
+	if readBack == nil || readBack.Name != tokenName || readBack.Description != tokenName ||
+		!strings.Contains(strings.Join(policyLinks(readBack), ","), policyName) {
+		return fmt.Errorf("acl token read-after-write mismatch: %+v", readBack)
 	}
 	return nil
 }

@@ -364,3 +364,43 @@ Status: `🟢 full` | `🟡 partial` | `⚡ in-progress` | `⚪ planned` | `⛔ 
   are server-side features tracked by the endpoint inventory above.
 - Integer narrowing (`int` → `u16`/`i32`) is kept for source compatibility with
   1.0.0 and is safe for Consul's documented port/count ranges.
+
+---
+
+# Rust SDK upstream A/B (`batata-consul-client`, 2027-01-02)
+
+> Harness: `compat/consul/rust-sdk-ab/` (advisory, report-only).
+> Baseline: live upstream Consul 2.1.1 + official Go SDK `api` v1.35.1.
+
+`batata-consul-client` declares method-level parity with the upstream Go SDK
+and is usable against HashiCorp Consul. Like `batata-client`, its correctness
+baseline is the upstream server, not batata's simplified semantics. The new
+harness runs the 9 curated `sdkdiff-` scenarios with **both** client families
+on **8 isolated stacks** (ACL-off/ACL-on × upstream/batata × Go/Rust), then
+diffs behaviour, semantic C2S wire, zero-filter persisted state (pre/post
+restart) and paired client latency.
+
+Latest run `20270102-rust-consul-v4`:
+
+| Plane | Result |
+|---|---|
+| Behaviour | Rust 8/8 ACL-off, 9/9 ACL-on; Go 8/8, 9/9 — both upstream and batata |
+| Semantic C2S wire (Go vs Rust) | `equal=19/19` ACL-off, `equal=22/22` ACL-on, 0 one-sided payloads |
+| Rust wire baseline vs batata | `RAW_EQUAL=61`, `MISMATCH=0` (`BASELINE_ONLY=15`, `COMBO_ONLY=15`, server-shape only) |
+| Persisted state | `STATE_HEALTH=OK`, restart consistency `OK` both sides; `DEFECT_CANDIDATE=7/9` (same server-side categories as `sdk-diff` v4) |
+| Latency (paired Rust vs Go) | 16/15, 14/10, 17/18, 15/11 ms across the four sides; `client-init` 2–3 ms Rust vs 0 ms Go |
+| Root cause | `DISTINCT_SDK_WIRE_DEFECTS=0`, `SHARED_CONTRACT_DEFECT=0` |
+
+**SDK defect found and fixed**: `ACLToken` and `ACLTokenListEntry` lacked
+upstream `ACLToken.Name` (`api/acl.go`). The first A/B run exposed
+`acl-policy-token` failing on both servers while Go passed, with a `GO_ONLY
+PUT /v1/acl/token` payload carrying `"Name":"sdkdiff-token"`. Added
+`name: Option<String>` (`#[serde(rename = "Name", default,
+skip_serializing_if = "Option::is_none")]`) plus the golden round-trip test
+`acl_token_round_trips_upstream_name`; v4 is green with zero semantic wire
+differences.
+
+`sdk-tests/batata-consul-client-tests/tests/common.rs` now reads
+`BATATA_CONSUL_CLIENT_ADDR` and `BATATA_CONSUL_CLIENT_TOKEN` so the 129-case
+E2E suite can also target upstream Consul as a P2 extension (kept separate
+because those cases were authored against batata's simplified semantics).

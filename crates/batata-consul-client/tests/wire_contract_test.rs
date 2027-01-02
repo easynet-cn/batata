@@ -508,3 +508,38 @@ fn ingress_service_deserializes_upstream_limits() {
     assert_eq!(svc.max_concurrent_requests, Some(300));
     assert_eq!(svc.passive_health_check.unwrap()["MaxFailures"], 3);
 }
+
+#[test]
+fn acl_token_round_trips_upstream_name() {
+    // Upstream ACLToken.Name (`api/acl.go`): without it Rust cannot create or
+    // read back the token name that the official Go SDK sends on PUT /v1/acl/token.
+    let token = ACLToken {
+        name: Some("sdkdiff-token".into()),
+        description: "sdkdiff-token".into(),
+        ..Default::default()
+    };
+    let wire = serde_json::to_value(&token).unwrap();
+    assert_eq!(wire["Name"], "sdkdiff-token");
+    assert_eq!(wire["Description"], "sdkdiff-token");
+
+    let parsed: ACLToken = serde_json::from_value(json!({
+        "AccessorID": "acc-1",
+        "Name": "sdkdiff-token",
+        "Description": "sdkdiff-token"
+    }))
+    .unwrap();
+    assert_eq!(parsed.name.as_deref(), Some("sdkdiff-token"));
+    assert_eq!(parsed.accessor_id, "acc-1");
+
+    let stub: ACLTokenListEntry = serde_json::from_value(json!({
+        "AccessorID": "acc-1",
+        "Name": "sdkdiff-token",
+        "Description": "sdkdiff-token"
+    }))
+    .unwrap();
+    assert_eq!(stub.name.as_deref(), Some("sdkdiff-token"));
+    assert_eq!(
+        serde_json::to_value(&stub).unwrap()["Name"],
+        "sdkdiff-token"
+    );
+}

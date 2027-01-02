@@ -8,7 +8,7 @@ use batata_consul_client::{ConsulClient, ConsulClientConfig};
 
 #[tokio::test]
 async fn test_client_creation() {
-    let config = ConsulClientConfig::new(common::CONSUL_ADDR);
+    let config = ConsulClientConfig::new(&common::consul_addr());
     let client = ConsulClient::new(config);
 
     assert!(
@@ -27,7 +27,7 @@ async fn test_client_creation() {
 
 #[tokio::test]
 async fn test_client_custom_config() {
-    let config = ConsulClientConfig::new(common::CONSUL_ADDR)
+    let config = ConsulClientConfig::new(&common::consul_addr())
         .with_datacenter("dc1")
         .with_namespace("")
         .with_partition("")
@@ -37,7 +37,7 @@ async fn test_client_custom_config() {
 
     assert_eq!(
         config.effective_address(),
-        common::CONSUL_ADDR,
+        &common::consul_addr(),
         "Effective address should match"
     );
     assert_eq!(config.datacenter, "dc1", "Datacenter should be set");
@@ -150,7 +150,7 @@ async fn test_client_address_rotation() {
     let config = ConsulClientConfig::new("http://127.0.0.1:19999")
         .with_addresses(vec![
             "http://127.0.0.1:19999".to_string(),
-            common::CONSUL_ADDR.to_string(),
+            common::consul_addr(),
         ])
         .with_retry(2, 50);
 
@@ -209,7 +209,8 @@ async fn test_client_token_file() {
     std::fs::write(&token_path, token_value).unwrap();
 
     // Create client with token_file
-    let config = ConsulClientConfig::new(common::CONSUL_ADDR).with_token_file(token_path.clone());
+    let config =
+        ConsulClientConfig::new(&common::consul_addr()).with_token_file(token_path.clone());
 
     assert_eq!(
         config.effective_token(),
@@ -225,7 +226,8 @@ async fn test_client_token_file() {
     let _ = client.status_leader(&common::q()).await;
 
     // Verify the token file content is used
-    let config2 = ConsulClientConfig::new(common::CONSUL_ADDR).with_token_file(token_path.clone());
+    let config2 =
+        ConsulClientConfig::new(&common::consul_addr()).with_token_file(token_path.clone());
     assert_eq!(
         config2.effective_token(),
         token_value,
@@ -235,7 +237,8 @@ async fn test_client_token_file() {
     // Update the token file and verify re-read
     let new_token = "updated-token";
     std::fs::write(&token_path, new_token).unwrap();
-    let config3 = ConsulClientConfig::new(common::CONSUL_ADDR).with_token_file(token_path.clone());
+    let config3 =
+        ConsulClientConfig::new(&common::consul_addr()).with_token_file(token_path.clone());
     assert_eq!(
         config3.effective_token(),
         new_token,

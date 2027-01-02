@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "batata-consul-rust-sdk-driver"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Deterministic scenario driver that exercises `batata-consul-client` directly
+# against upstream Consul 2.1.1 and batata. Mirrors the 9 Go SDK scenarios in
+# compat/consul/sdk-diff/scenarios/main.go so wire, persisted-state and latency
+# can be compared across the two client families.
+[dependencies]
+batata-consul-client = { path = "../../../../crates/batata-consul-client" }
+serde_json = "1"
+base64 = "0.23"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

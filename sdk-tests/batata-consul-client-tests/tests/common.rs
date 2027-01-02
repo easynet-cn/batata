@@ -12,9 +12,25 @@ use batata_consul_client::{ConsulClient, ConsulClientConfig, QueryOptions, Write
 
 pub const CONSUL_ADDR: &str = "http://127.0.0.1:8500";
 
+/// Resolved server address; `BATATA_CONSUL_CLIENT_ADDR` allows the same suite
+/// to run against upstream Consul and batata in A/B harnesses.
+pub fn consul_addr() -> String {
+    std::env::var("BATATA_CONSUL_CLIENT_ADDR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| CONSUL_ADDR.to_string())
+}
+
 /// Create a default Consul client for testing
 pub fn create_client() -> ConsulClient {
-    ConsulClient::new(ConsulClientConfig::new(CONSUL_ADDR)).unwrap()
+    let addr = consul_addr();
+    let mut config = ConsulClientConfig::new(&addr);
+    if let Ok(token) = std::env::var("BATATA_CONSUL_CLIENT_TOKEN") {
+        if !token.is_empty() {
+            config = config.with_token(&token);
+        }
+    }
+    ConsulClient::new(config).unwrap()
 }
 
 /// Generate a unique test ID to avoid collisions

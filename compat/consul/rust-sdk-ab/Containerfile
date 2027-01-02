@@ -1,0 +1,9 @@
+# Runtime image for the Rust SDK curated scenario driver.
+# Build context is a staging directory containing the Linux binary produced by
+# `scripts/build_images.sh` (offline cargo build inside rust:1.101.0-bookworm).
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY batata-consul-rust-sdk-driver /usr/local/bin/batata-consul-rust-sdk-driver
+ENV BATATA_CONSUL_CLIENT_ADDR=http://compat-proxy:8500
+ENTRYPOINT ["/usr/local/bin/batata-consul-rust-sdk-driver"]
