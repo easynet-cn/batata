@@ -56,13 +56,15 @@ async fn test_change_event_added_property() {
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
-    let captured = events.lock().unwrap();
-    assert!(!captured.is_empty(), "Should receive change event");
-    if let Some(event) = captured.first() {
-        let added = event.items.get("key2");
-        assert!(added.is_some(), "key2 should be in change items");
-        assert_eq!(added.unwrap().change_type, PropertyChangeType::Added);
-        assert_eq!(added.unwrap().new_value.as_deref(), Some("val2"));
+    {
+        let captured = events.lock().unwrap();
+        assert!(!captured.is_empty(), "Should receive change event");
+        if let Some(event) = captured.first() {
+            let added = event.items.get("key2");
+            assert!(added.is_some(), "key2 should be in change items");
+            assert_eq!(added.unwrap().change_type, PropertyChangeType::Added);
+            assert_eq!(added.unwrap().new_value.as_deref(), Some("val2"));
+        }
     }
 
     svc.remove_config(&data_id, GROUP, TENANT).await.unwrap();
@@ -100,13 +102,15 @@ async fn test_change_event_modified_property() {
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
 
-    let captured = events.lock().unwrap();
-    if let Some(event) = captured.first() {
-        let modified = event.items.get("key1");
-        assert!(modified.is_some(), "key1 should be in change items");
-        assert_eq!(modified.unwrap().change_type, PropertyChangeType::Modified);
-        assert_eq!(modified.unwrap().old_value.as_deref(), Some("old"));
-        assert_eq!(modified.unwrap().new_value.as_deref(), Some("new"));
+    {
+        let captured = events.lock().unwrap();
+        if let Some(event) = captured.first() {
+            let modified = event.items.get("key1");
+            assert!(modified.is_some(), "key1 should be in change items");
+            assert_eq!(modified.unwrap().change_type, PropertyChangeType::Modified);
+            assert_eq!(modified.unwrap().old_value.as_deref(), Some("old"));
+            assert_eq!(modified.unwrap().new_value.as_deref(), Some("new"));
+        }
     }
 
     svc.remove_config(&data_id, GROUP, TENANT).await.unwrap();

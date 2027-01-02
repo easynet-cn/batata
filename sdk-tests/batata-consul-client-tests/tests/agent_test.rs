@@ -13,7 +13,7 @@ async fn test_agent_self() {
     common::init_tracing();
     let client = common::create_client();
 
-    let (info, meta) = client.agent_self(&common::q()).await.unwrap();
+    let (info, _meta) = client.agent_self(&common::q()).await.unwrap();
 
     // Verify the response contains a Config section with a NodeName
     let node_name = info
@@ -22,10 +22,6 @@ async fn test_agent_self() {
         .and_then(|n| n.as_str())
         .unwrap_or("");
     assert!(!node_name.is_empty(), "Node name should not be empty");
-    assert!(
-        meta.last_index > 0 || meta.last_index == 0,
-        "QueryMeta should be returned"
-    );
 }
 
 #[tokio::test]

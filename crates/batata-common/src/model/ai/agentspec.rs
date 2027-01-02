@@ -175,35 +175,6 @@ impl AgentSpecResource {
     }
 }
 
-#[cfg(test)]
-mod agentspec_resource_tests {
-    use super::*;
-
-    #[test]
-    fn resource_map_key_matches_upstream_generator() {
-        let r = AgentSpecResource {
-            name: "AGENTS.md".to_string(),
-            resource_type: "config".to_string(),
-            ..Default::default()
-        };
-        assert_eq!(r.resource_map_key(), "config_AGENTS__md");
-        assert_eq!(r.resource_identifier(), "config::AGENTS.md");
-    }
-
-    #[test]
-    fn resource_serialization_emits_resource_identifier() {
-        let r = AgentSpecResource {
-            name: "jobs.json".to_string(),
-            resource_type: "crons".to_string(),
-            content: Some("[]".to_string()),
-            metadata: HashMap::new(),
-        };
-        let v = serde_json::to_value(&r).unwrap();
-        assert_eq!(v["resourceIdentifier"], "crons::jobs.json");
-        assert_eq!(v["type"], "crons");
-    }
-}
-
 fn default_writable() -> bool {
     true
 }
@@ -571,4 +542,33 @@ fn default_page_no() -> u64 {
 }
 fn default_page_size() -> u64 {
     10
+}
+
+#[cfg(test)]
+mod agentspec_resource_tests {
+    use super::*;
+
+    #[test]
+    fn resource_map_key_matches_upstream_generator() {
+        let r = AgentSpecResource {
+            name: "AGENTS.md".to_string(),
+            resource_type: "config".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(r.resource_map_key(), "config_AGENTS__md");
+        assert_eq!(r.resource_identifier(), "config::AGENTS.md");
+    }
+
+    #[test]
+    fn resource_serialization_emits_resource_identifier() {
+        let r = AgentSpecResource {
+            name: "jobs.json".to_string(),
+            resource_type: "crons".to_string(),
+            content: Some("[]".to_string()),
+            metadata: HashMap::new(),
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["resourceIdentifier"], "crons::jobs.json");
+        assert_eq!(v["type"], "crons");
+    }
 }

@@ -23,7 +23,14 @@
 #   ./scripts/regression.sh --perf-capture  # record this machine's anchors
 #   ./scripts/regression.sh --only unit     # single stage
 #   ./scripts/regression.sh --plugin=consul # scoped pre-commit gate for one plugin
+#   ./scripts/regression.sh --full --preflight  # fmt + check + clippy only (fast pre-commit gate)
 #   ./scripts/regression.sh --list          # show stages per level
+#
+# Preflight (fmt, check, clippy -D warnings) fails fast: any blocker stops the
+# run before the long unit/sim/integration/matrix stages, so a broken tree never
+# burns 80 minutes. `--preflight` runs only those two stages plus the script
+# self-tests/checks already inside `check`; it is intended for non-code changes
+# (docs, scripts, fixtures) and as a quick pre-commit check at any level.
 #
 # Levels:
 #   quick     fmt, check, unit(core), sim, integration(standalone, rust SDK)
@@ -184,11 +191,13 @@ PERF_GATE=0
 PERF_CAPTURE=0
 ONLY=""
 LIST_ONLY=0
+PREFLIGHT_ONLY=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --quick)    LEVEL=quick ;;
         --standard) LEVEL=standard ;;
         --full)     LEVEL=full ;;
+        --preflight) PREFLIGHT_ONLY=1 ;;
         --perf)     RUN_PERF=1 ;;
         --perf-gate) RUN_PERF=1; PERF_GATE=1 ;;
         --perf-capture) RUN_PERF=1; PERF_CAPTURE=1 ;;
@@ -217,6 +226,9 @@ stages per level
   --perf-capture  record this machine's anchors instead of comparing
   --only <stage> runs a single stage
   --plugin <consul|apollo|nacos>  scoped pre-commit gate (precedes --full)
+  --preflight  fmt + check (incl. clippy -D warnings and script self-tests) only;
+               any blocker stops immediately. Combine with --full for a fast
+               pre-commit check on non-code changes.
 EOF
     exit 0
 fi
@@ -250,7 +262,7 @@ report_header() {
     {
         echo "# Batata regression gate — ${RUN_ID}"
         echo
-        echo "- Level: \`${LEVEL}\`$([ "$RUN_PERF" = 1 ] && echo ' + perf')$([ -n "${PLUGIN_SCOPE:-}" ] && echo " (plugin=${PLUGIN_SCOPE})")"
+        echo "- Level: \`${LEVEL}\`$([ "$RUN_PERF" = 1 ] && echo ' + perf')$([ -n "${PLUGIN_SCOPE:-}" ] && echo " (plugin=${PLUGIN_SCOPE})")$([ "$PREFLIGHT_ONLY" = 1 ] && echo ' (preflight)')"
         echo "- Commit: \`${commit}\`${dirty}"
         echo "- Host: $(uname -s) $(uname -m)"
         echo "- Started: $(date '+%Y-%m-%d %H:%M:%S')"
@@ -299,6 +311,26 @@ stage_end() {
 }
 
 should_run() { [ -z "$ONLY" ] || [ "$ONLY" = "$1" ]; }
+
+# Fail fast on fmt/check blockers so a broken tree never spends 80 minutes in
+# unit/integration/matrix before reporting the same error. With --preflight the
+# check stage is the terminal stage (unless --only targeted a single stage).
+# Returns 1 as a "stop" signal; main() then calls finalize(), whose exit code
+# reflects the actual verdict (0 for a clean preflight, 1 for blockers).
+preflight_gate() {
+    local stage="$1"
+    if [ "${#BLOCKERS[@]}" -gt 0 ]; then
+        echo "  [STOP] ${stage} failed with ${#BLOCKERS[@]} blocker(s); skipping remaining stages."
+        write_report
+        return 1
+    fi
+    if [ "$PREFLIGHT_ONLY" = 1 ] && [ "$stage" = "check" ] && [ -z "$ONLY" ]; then
+        echo "  [STOP] preflight-only run; skipping remaining stages."
+        write_report
+        return 1
+    fi
+    return 0
+}
 
 # Print one top-level function body from this script. Static guards use this
 # so their own source text (elsewhere in the file) cannot satisfy them.
@@ -468,16 +500,20 @@ stage_fmt() {
 SDK_TEST_DIRS=(sdk-tests/batata-client-tests sdk-tests/batata-consul-client-tests sdk-tests/batata-maintainer-tests)
 
 check_sdk_tests() {
-    local dir log rc=0
+    local dir log clippy_log f rc=0
     for dir in "${SDK_TEST_DIRS[@]}"; do
         [ -d "${ROOT}/${dir}" ] || continue
         log="$LOG_DIR/check-$(basename "$dir").log"
+        clippy_log="$LOG_DIR/check-$(basename "$dir")-clippy.log"
         (cd "${ROOT}/${dir}" && cargo check --all-targets) > "$log" 2>&1 || rc=1
-        if [ -f "$log" ]; then
-            while IFS= read -r line; do
-                [ -n "$line" ] && record_failure check "${dir}: ${line}"
-            done < <(grep -oE '^error(\[E[0-9]+\])?: .*' "$log" | head -10)
-        fi
+        (cd "${ROOT}/${dir}" && cargo clippy --all-targets -- -D warnings) > "$clippy_log" 2>&1 || rc=1
+        for f in "$log" "$clippy_log"; do
+            if [ -f "$f" ]; then
+                while IFS= read -r line; do
+                    [ -n "$line" ] && record_failure check "${dir}: ${line}"
+                done < <(grep -oE '^error(\[E[0-9]+\])?: .*' "$f" | grep -v '^error: could not compile' | head -10)
+            fi
+        done
     done
     return $rc
 }
@@ -498,15 +534,38 @@ stage_check() {
         # A broken build has no useful per-test attribution; attribute the crate.
         while IFS= read -r line; do
             record_failure check "$line"
-        done < <(grep -oE '^error(\[E[0-9]+\])?: .*' "$log" | head -20)
+        done < <(grep -oE '^error(\[E[0-9]+\])?: .*' "$log" | grep -v '^error: could not compile' | head -20)
         # If it failed without a parseable error line, still block.
         [ "${#BLOCKERS[@]}" -eq 0 ] && record_failure check "workspace check failed (rc=$rc)"
+    fi
+    # Warnings are a hard failure in the preflight: clippy -D warnings covers
+    # every target (including #[cfg(test)]), which is what caught the missing
+    # LockInstance fields that plain `cargo check --workspace` missed before.
+    local clippy_log="$LOG_DIR/check-clippy.log"
+    cargo clippy --workspace --all-targets -- -D warnings > "$clippy_log" 2>&1
+    local clippy_rc=$?
+    local clippy_errors clippy_warnings
+    clippy_errors=$(grep -c '^error' "$clippy_log" 2>/dev/null); clippy_errors=${clippy_errors:-0}
+    clippy_warnings=$(grep -c '^warning' "$clippy_log" 2>/dev/null); clippy_warnings=${clippy_warnings:-0}
+    errors=$(( errors + clippy_errors ))
+    warnings=$(( warnings + clippy_warnings ))
+    if [ "$clippy_rc" -ne 0 ]; then
+        local clippy_lines
+        clippy_lines=$(grep -oE '^error(\[E[0-9]+\])?: .*' "$clippy_log" | grep -v '^error: could not compile' | head -20)
+        if [ -n "$clippy_lines" ]; then
+            while IFS= read -r line; do
+                [ -n "$line" ] && record_failure check "$line"
+            done <<< "$clippy_lines"
+        else
+            record_failure check "clippy -D warnings failed (rc=${clippy_rc})"
+        fi
+        rc=1
     fi
     local sdk_rc=0
     check_sdk_tests || sdk_rc=1
     [ "$sdk_rc" -ne 0 ] && rc=1
     detail="${errors} errors, ${warnings} warnings"
-    [ "$sdk_rc" -ne 0 ] && detail="${detail}; sdk-tests failed to compile"
+    [ "$sdk_rc" -ne 0 ] && detail="${detail}; sdk-tests failed to compile or clippy"
 
     # Script-level gates must be self-validating. A drifted SDK port list, a
     # weakened Raft anomaly classifier, a disabled perf dispersion criterion
@@ -1479,7 +1538,9 @@ main() {
     echo "Report dir: ${REPORT_DIR}"
     echo
     stage_fmt
+    preflight_gate "fmt" || { finalize; return $?; }
     stage_check
+    preflight_gate "check" || { finalize; return $?; }
     stage_unit
     stage_sim
     stage_integration

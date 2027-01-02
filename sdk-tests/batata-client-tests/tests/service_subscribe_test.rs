@@ -57,19 +57,16 @@ fn make_instance(ip: &str, port: i32) -> Instance {
     }
 }
 
+type LastInstances = Arc<std::sync::Mutex<Vec<Instance>>>;
+
 struct TestEventListener {
     notify: Arc<Notify>,
     count: Arc<AtomicU32>,
-    last_instances: Arc<std::sync::Mutex<Vec<Instance>>>,
+    last_instances: LastInstances,
 }
 
 impl TestEventListener {
-    fn new() -> (
-        Arc<Self>,
-        Arc<Notify>,
-        Arc<AtomicU32>,
-        Arc<std::sync::Mutex<Vec<Instance>>>,
-    ) {
+    fn new() -> (Arc<Self>, Arc<Notify>, Arc<AtomicU32>, LastInstances) {
         let notify = Arc::new(Notify::new());
         let count = Arc::new(AtomicU32::new(0));
         let last = Arc::new(std::sync::Mutex::new(Vec::new()));

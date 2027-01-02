@@ -19,11 +19,6 @@ async fn test_status_peers() {
 
     let (peers, _) = client.status_peers(&common::q()).await.unwrap();
     assert!(!peers.is_empty(), "peers list should have at least 1 entry");
-    assert!(
-        peers.len() >= 1,
-        "should have at least 1 peer, got {}",
-        peers.len()
-    );
 
     // Each peer should be in host:port format
     for peer in &peers {

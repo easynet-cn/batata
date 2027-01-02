@@ -1146,6 +1146,42 @@ impl SkillUploadParams {
     }
 }
 
+// ============================================================================
+// Route configuration
+// ============================================================================
+
+/// Configure admin skill routes at `/v3/admin/ai/skills`
+pub fn admin_routes() -> actix_web::Scope {
+    web::scope("/skills")
+        .service(list_skills)
+        .service(download_skill_version)
+        .service(get_skill_version)
+        .service(upload_skill)
+        .service(precheck_upload_skill)
+        .service(batch_upload_skills)
+        .service(create_draft)
+        .service(update_draft)
+        .service(delete_draft)
+        .service(submit_skill)
+        .service(publish_skill)
+        .service(force_publish_skill)
+        .service(redraft_skill)
+        .service(update_labels)
+        .service(update_biz_tags)
+        .service(online_skill)
+        .service(offline_skill)
+        .service(update_scope)
+        .service(get_skill_detail)
+        .service(delete_skill)
+}
+
+/// Configure client skill routes at `/v3/client/ai/skills`
+pub fn client_routes() -> actix_web::Scope {
+    web::scope("/skills")
+        .service(client_search_skills)
+        .service(client_query_skill)
+}
+
 #[cfg(test)]
 mod upload_param_tests {
     use super::*;
@@ -1188,40 +1224,4 @@ mod upload_param_tests {
         assert!(!params.overwrite);
         assert_eq!(params.target_version.as_deref(), Some("2.0.0"));
     }
-}
-
-// ============================================================================
-// Route configuration
-// ============================================================================
-
-/// Configure admin skill routes at `/v3/admin/ai/skills`
-pub fn admin_routes() -> actix_web::Scope {
-    web::scope("/skills")
-        .service(list_skills)
-        .service(download_skill_version)
-        .service(get_skill_version)
-        .service(upload_skill)
-        .service(precheck_upload_skill)
-        .service(batch_upload_skills)
-        .service(create_draft)
-        .service(update_draft)
-        .service(delete_draft)
-        .service(submit_skill)
-        .service(publish_skill)
-        .service(force_publish_skill)
-        .service(redraft_skill)
-        .service(update_labels)
-        .service(update_biz_tags)
-        .service(online_skill)
-        .service(offline_skill)
-        .service(update_scope)
-        .service(get_skill_detail)
-        .service(delete_skill)
-}
-
-/// Configure client skill routes at `/v3/client/ai/skills`
-pub fn client_routes() -> actix_web::Scope {
-    web::scope("/skills")
-        .service(client_search_skills)
-        .service(client_query_skill)
 }
