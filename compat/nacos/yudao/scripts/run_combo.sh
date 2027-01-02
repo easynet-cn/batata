@@ -36,12 +36,15 @@ echo "report_dir=${REPORT_DIR}"
 case "$COMBO" in
   baseline)            GW=48080; REG=18848 ;;
   baseline-330)        GW=48087; REG=18855 ;;
+  baseline-mysql)      GW=48089; REG=18859 ;;
+  baseline-postgres)   GW=48090; REG=18860 ;;
   standalone-rock)     GW=48081; REG=18849 ;;
   standalone-mysql)    GW=48082; REG=18850 ;;
   standalone-postgres) GW=48083; REG=18851 ;;
   cluster-rock)        GW=48084; REG=18852 ;;
   cluster-mysql)       GW=48085; REG=18853 ;;
   cluster-postgres)    GW=48086; REG=18854 ;;
+  *) echo "unknown combo: ${COMBO}" >&2; exit 2 ;;
 esac
 
 # Nacos 3.2+ removed v1/v2 Admin APIs from the main distribution. Both active
