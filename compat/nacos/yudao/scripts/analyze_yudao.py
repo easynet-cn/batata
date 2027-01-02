@@ -1,0 +1,601 @@
+#!/usr/bin/env python3
+"""Post-hoc A/B analyzer for the yudao compatibility harness.
+
+Collection (run_combo.sh) only writes raw evidence: proxy captures with monotonic
+elapsed_ns, phase probe logs with TIMING lines, and batata_<batch> / nacos_<batch>
+database files (or live databases). This tool does ALL interpretation and never
+starts or modifies containers. It can be re-run any number of times when the
+analyzer itself is fixed, without re-running the tests.
+
+Usage:
+    analyze_yudao.py <report_run_dir> [--batch <batch>] [--mode auto|live|file]
+    analyze_yudao.py --self-test
+
+Outputs (under <report_run_dir>/<combo>/):
+    response-diff.* / capture-health.txt   from analyze_captures.py (Face A)
+    latency-summary.tsv / latency.tsv      proxy monotonic p50/p90/max (advisory)
+    timing-summary.tsv                     probe assertion ms (advisory)
+    db-diff.tsv / db-diff-summary.txt      row-level seed + config table diff (Face B)
+    root-cause-summary.txt                 LOGIC_DEFECT vs PERF_SUSPECT triage
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import db_probe
+from db_probe import ComposeDb
+
+SCRIPTS = Path(__file__).resolve().parent
+PLANES = ("yudao-http", "nacos-http", "sdk-grpc")
+SEED_TABLES = ("users", "roles", "permissions", "tenant_info")
+CONFIG_TABLES = ("config_info", "his_config_info", "config_info_gray", "config_tags_relation")
+YUDAO_DATA_IDS = (
+    "gateway-server-dev.yaml",
+    "system-server-dev.yaml",
+    "infra-server-dev.yaml",
+)
+# Upstream Nacos 3.3.2 auto-imports its AI seed zip. Those rows are documented
+# by scripts/live_schema_diff.py as EXPECTED_AI_SEED_SKEW, not yudao evidence.
+AI_SEED_PREFIXES = ("nacos.ai.", "agentspec__enc.", "nacos_internal")
+DYNAMIC_COLUMNS = frozenset({
+    "gmt_create", "gmt_modified", "create_time", "modify_time",
+    "last_modified", "modify_date", "create_date",
+})
+# Business keys for exact row alignment; tables without a stable key are
+# compared as normalized multisets to avoid generated-ID skew.
+TABLE_KEYS = {
+    "config_info": ("data_id", "group_id", "tenant_id"),
+    "his_config_info": None,
+    "config_info_gray": ("data_id", "group_id", "tenant_id", "gray_name"),
+    "config_tags_relation": None,
+    "tenant_info": ("tenant_id",),
+    "users": ("username",),
+    "roles": ("role", "username"),
+    "permissions": ("role", "resource", "action"),
+}
+
+
+def percentile(values: list[float], fraction: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * fraction))))
+    return ordered[idx]
+
+
+def load_jsonl(path: Path) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def query_keys(rec: dict[str, Any]) -> str:
+    q = rec.get("query")
+    if isinstance(q, dict) and q:
+        return ",".join(sorted(str(k).lower() for k in q))
+    raw = rec.get("query_raw") or ""
+    if raw:
+        return ",".join(sorted(p.split("=", 1)[0].lower() for p in raw.split("&") if p))
+    return ""
+
+
+def exchange_key(rec: dict[str, Any], decoded_type: str = "") -> str:
+    plane = rec.get("plane") or ""
+    if plane == "SDK_GRPC" or plane == "sdk-grpc":
+        # Exchange identity is the decoded Payload type (same convention as
+        # compat/nacos/sdk-diff/scripts/analyze.py), never the response shape.
+        typ = decoded_type or rec.get("type") or ""
+        return f"sdk-grpc|{typ}"
+    method = rec.get("method") or ""
+    path = rec.get("path") or ""
+    return f"{plane}|{method} {path}|q={query_keys(rec)}"
+
+
+def decoded_types(report_dir: Path) -> dict[int, str]:
+    """Map raw capture seq -> decoded Payload type (if analyze_captures ran)."""
+    out: dict[int, str] = {}
+    for rec in load_jsonl(report_dir / "decoded" / "sdk-grpc.jsonl"):
+        seq = rec.get("seq")
+        typ = rec.get("type") or rec.get("payload_type")
+        if seq is not None and typ:
+            out[int(seq)] = str(typ)
+    return out
+
+
+def pair_latency(captures_dir: Path, decoded: dict[int, str] | None = None) -> dict[str, list[float]]:
+    """Pair C2S/S2C by monotonic elapsed_ns and return per-exchange ms samples."""
+    decoded = decoded or {}
+    out: dict[str, list[float]] = collections.defaultdict(list)
+    for plane in PLANES:
+        recs = load_jsonl(captures_dir / f"{plane}.jsonl")
+        recs.sort(key=lambda r: int(r.get("seq") or 0))
+        pending: dict[str, list[float]] = collections.defaultdict(list)
+        for rec in recs:
+            en = rec.get("elapsed_ns")
+            if en is None:
+                continue
+            en = float(en)
+            direction = rec.get("direction")
+            key = exchange_key(rec, decoded.get(int(rec.get("seq") or 0), ""))
+            if direction == "C2S":
+                pending[key].append(en)
+            elif direction == "S2C":
+                # Choose the nearest pending request with the same exchange key;
+                # fall back to any pending request on this plane for HTTP where
+                # query normalization can differ slightly between C2S and S2C.
+                candidates = pending.get(key) or []
+                if not candidates and plane != "sdk-grpc":
+                    # HTTP S2C records have no request path; fall back to the
+                    # earliest pending request on the same plane and adopt its
+                    # exchange key so requests are not collapsed into one bucket.
+                    for k, vals in pending.items():
+                        if k.startswith(plane + "|") and vals:
+                            candidates = [vals.pop(0)]
+                            key = k
+                            break
+                if not candidates:
+                    continue
+                start = min(candidates, key=lambda s: abs(en - s))
+                candidates.remove(start)
+                delta_ms = (en - start) / 1e6
+                if 0 <= delta_ms < 60000:
+                    out[key].append(delta_ms)
+    return dict(out)
+
+
+def write_latency(report_root: Path, combos: list[str]) -> dict[str, Any]:
+    """Write latency-summary.tsv with the same header as sdk-diff analyzers."""
+    base = pair_latency(report_root / "baseline" / "captures",
+                        decoded_types(report_root / "baseline"))
+    header = ["plane\texchange\tbaseline_count\tbaseline_p50_ms\tbaseline_p90_ms\tbaseline_max_ms"
+              "\tcombo_count\tcombo_p50_ms\tcombo_p90_ms\tcombo_max_ms"]
+    perf_suspect: list[dict[str, Any]] = []
+    paired = 0
+    for combo in combos:
+        cdir = report_root / combo
+        cbase = pair_latency(cdir / "captures", decoded_types(cdir))
+        rows = list(header)
+        samples = ["plane\texchange\tside\tms"]
+        for key in sorted(set(base) & set(cbase)):
+            paired += 1
+            bv, cv = base[key], cbase[key]
+            plane = key.split("|", 1)[0]
+            rows.append("\t".join([
+                plane, key, str(len(bv)), f"{percentile(bv, .5):.2f}",
+                f"{percentile(bv, .9):.2f}", f"{percentile(bv, 1):.2f}",
+                str(len(cv)), f"{percentile(cv, .5):.2f}",
+                f"{percentile(cv, .9):.2f}", f"{percentile(cv, 1):.2f}",
+            ]))
+            for v in bv:
+                samples.append(f"{plane}\t{key}\tbaseline\t{v:.2f}")
+            for v in cv:
+                samples.append(f"{plane}\t{key}\t{combo}\t{v:.2f}")
+            bp, cp = percentile(bv, .5), percentile(cv, .5)
+            if bp > 1.0 and cp > bp * 1.5:
+                perf_suspect.append({
+                    "combo": combo, "plane": plane, "exchange": key,
+                    "baseline_p50_ms": round(bp, 2), "combo_p50_ms": round(cp, 2),
+                    "ratio": round(cp / bp, 2),
+                })
+        (cdir / "latency.tsv").write_text("\n".join(samples[1:]) + "\n", encoding="utf-8")
+        (cdir / "latency-summary.tsv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return {"paired_exchanges": paired, "perf_suspect": perf_suspect}
+
+
+def write_timing(report_root: Path, combos: list[str]) -> int:
+    """Aggregate probe TIMING lines, paired by assertion name on PASS both sides."""
+    def read_phase(combo: str) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for phase in (1, 2, 3):
+            p = report_root / combo / f"phase{phase}.txt"
+            if not p.exists():
+                continue
+            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split("|")
+                if len(parts) == 4 and parts[0] == "TIMING" and parts[3] == "PASS":
+                    try:
+                        out[f"phase{phase}.{parts[1]}"] = int(parts[2])
+                    except ValueError:
+                        pass
+        return out
+
+    b = read_phase("baseline")
+    count = 0
+    for combo in combos:
+        c = read_phase(combo)
+        lines = ["phase\tassertion\tbaseline_ms\tcombo_ms\tdelta_ms"]
+        for name in sorted(set(b) & set(c)):
+            lines.append(f"{name.split('.', 1)[0]}\t{name.split('.', 1)[1]}\t{b[name]}\t{c[name]}\t{c[name] - b[name]}")
+            count += 1
+        (report_root / combo / "timing-summary.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return count
+
+
+def in_config_scope(table: str, row: dict[str, Any]) -> bool:
+    if table not in CONFIG_TABLES:
+        return True
+    data_id = str(row.get("data_id") or "")
+    group_id = str(row.get("group_id") or "")
+    if group_id == "nacos_internal" or data_id.startswith(AI_SEED_PREFIXES):
+        return False
+    # Focus on yudao-seeded configs when present, but still surface any other
+    # non-AI-seed config row so genuine storage divergence is not hidden.
+    return True
+
+
+def normalize_row(table: str, row: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in row.items() if k not in DYNAMIC_COLUMNS}
+
+
+def row_key(table: str, row: dict[str, Any]) -> str:
+    cols = TABLE_KEYS.get(table)
+    if cols:
+        return json.dumps([row.get(c) for c in cols], sort_keys=True, default=str)
+    return json.dumps(normalize_row(table, row), sort_keys=True, default=str)
+
+
+def canonical(table: str, rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Map business key -> canonical row for rows inside scope."""
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not in_config_scope(table, row):
+            continue
+        out[row_key(table, row)] = normalize_row(table, row)
+    return out
+
+
+def diff_snapshot(base_snap: dict[str, Any], combo_snap: dict[str, Any]) -> dict[str, Any]:
+    per_table: list[dict[str, Any]] = []
+    field_diffs: list[str] = []
+    for table in db_probe.TABLES:
+        b = canonical(table, base_snap.get("tables", {}).get(table, []))
+        c = canonical(table, combo_snap.get("tables", {}).get(table, []))
+        bk, ck = set(b), set(c)
+        shared = sorted(bk & ck)
+        changed = [k for k in shared if b[k] != c[k]]
+        for k in changed[:10]:
+            for field in sorted(set(b[k]) | set(c[k])):
+                if b[k].get(field) != c[k].get(field):
+                    field_diffs.append(
+                        f"{table}\t{k}\t{field}\t{str(b[k].get(field))[:120]}\t{str(c[k].get(field))[:120]}"
+                    )
+        verdict = "MATCH" if not (bk - ck) and not (ck - bk) and not changed else "DIFF"
+        per_table.append({
+            "table": table,
+            "group": "seed" if table in SEED_TABLES else "config",
+            "verdict": verdict,
+            "baseline_rows": len(b), "combo_rows": len(c),
+            "baseline_only": len(bk - ck), "combo_only": len(ck - bk),
+            "field_changed": len(changed),
+        })
+    return {"tables": per_table, "field_diffs": field_diffs}
+
+
+def write_db_diff(report_root: Path, combos: list[str], mode: str) -> dict[str, Any]:
+    base_manifest = json.loads((report_root / "baseline" / "manifest.json").read_text())
+    base_snap = load_snapshot(report_root / "baseline", base_manifest, mode)
+    out: dict[str, Any] = {"mode": mode, "baseline_available": base_snap is not None,
+                           "combos": {}, "field_diffs": []}
+    if base_snap is None:
+        return out
+    for combo in combos:
+        cdir = report_root / combo
+        manifest = json.loads((cdir / "manifest.json").read_text())
+        csnap = load_snapshot(cdir, manifest, mode)
+        if csnap is None:
+            out["combos"][combo] = {"verdict": "INCOMPLETE"}
+            continue
+        d = diff_snapshot(base_snap, csnap)
+        out["combos"][combo] = d
+        out["field_diffs"].extend([f"{combo}\t{line}" for line in d["field_diffs"]])
+        lines = ["table\tgroup\tverdict\tbaseline_rows\tcombo_rows\tbaseline_only\tcombo_only\tfield_changed"]
+        for t in d["tables"]:
+            lines.append("\t".join(str(t[k]) for k in
+                                   ("table", "group", "verdict", "baseline_rows", "combo_rows",
+                                    "baseline_only", "combo_only", "field_changed")))
+        (cdir / "db-diff.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        summary = [
+            f"DB_DIFF_MODE={mode}",
+            f"BASELINE_DB={base_snap['db_name']} ({base_snap['dialect']})",
+            f"COMBO_DB={csnap['db_name']} ({csnap['dialect']})",
+            f"SEED_TABLES={','.join(SEED_TABLES)}",
+            f"CONFIG_TABLES={','.join(CONFIG_TABLES)}",
+            f"DB_DIFF={'MATCH' if all(t['verdict'] == 'MATCH' for t in d['tables']) else 'DIFF'}",
+        ]
+        for t in d["tables"]:
+            summary.append(
+                f"  {t['group']}:{t['table']}\t{t['verdict']}\t"
+                f"base={t['baseline_rows']} combo={t['combo_rows']} "
+                f"only_base={t['baseline_only']} only_combo={t['combo_only']} "
+                f"field_changed={t['field_changed']}"
+            )
+        (cdir / "db-diff-summary.txt").write_text("\n".join(summary) + "\n", encoding="utf-8")
+    return out
+
+
+def load_snapshot(cdir: Path, manifest: dict[str, Any], mode: str) -> dict[str, Any] | None:
+    if mode in ("file", "auto"):
+        p = cdir / "db" / "snapshot.json"
+        if p.exists():
+            return json.loads(p.read_text(encoding="utf-8"))
+        if mode == "file":
+            return None
+    if mode in ("live", "auto"):
+        run_dir = manifest.get("run_dir")
+        if not run_dir or manifest.get("db_mode") != "external":
+            return None
+        compose_file = Path(run_dir) / "compose.yml"
+        compose_env = Path(run_dir) / "compose.env"
+        if not compose_file.exists() or not compose_env.exists():
+            return None
+        try:
+            db = ComposeDb(compose_file, compose_env, manifest["db_service"],
+                           manifest["db_dialect"], manifest["db_name"],
+                           kind=manifest.get("db_kind"))
+            return db.snapshot()
+        except Exception as exc:  # live DB unavailable; file mode still works
+            print(f"[live] {manifest.get('combo')}: {exc}", file=sys.stderr)
+            return None
+    return None
+
+
+def run_response_diff(report_root: Path, combo: str) -> None:
+    script = SCRIPTS / "analyze_captures.py"
+    if not script.exists():
+        return
+    try:
+        subprocess.run([sys.executable, str(script), str(report_root), combo],
+                       capture_output=True, text=True, check=False)
+    except OSError as exc:
+        print(f"[response-diff] {combo}: {exc}", file=sys.stderr)
+
+
+def capture_health(report_root: Path) -> dict[str, str]:
+    """Derive capture health from raw gRPC record counts (absence != parity)."""
+    out: dict[str, str] = {}
+    base = len(load_jsonl(report_root / "baseline" / "captures" / "sdk-grpc.jsonl"))
+    for combo in ("baseline",) + tuple(p.name for p in report_root.iterdir() if p.is_dir()):
+        cdir = report_root / combo
+        if not (cdir / "manifest.json").exists():
+            continue
+        summary = cdir / "response-diff-summary.txt"
+        if summary.exists():
+            for line in summary.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("CAPTURE_HEALTH="):
+                    out[combo] = line.split("=", 1)[1].strip()
+                    break
+        if combo not in out:
+            c = len(load_jsonl(cdir / "captures" / "sdk-grpc.jsonl"))
+            out[combo] = "INCOMPLETE" if base == 0 or c == 0 else "OK"
+    return out
+
+
+def write_root_cause(report_root: Path, combos: list[str], latency: dict[str, Any],
+                     db: dict[str, Any], health: dict[str, str]) -> None:
+    for combo in combos:
+        lines = [f"combo={combo}", f"CAPTURE_HEALTH={health.get(combo, 'INCOMPLETE')}"]
+        d = db["combos"].get(combo, {})
+        if "verdict" in d:
+            lines.append(f"DB_DIFF={d['verdict']}")
+        elif d:
+            lines.append("DB_DIFF=" + ("MATCH" if all(t["verdict"] == "MATCH" for t in d["tables"]) else "DIFF"))
+        else:
+            lines.append("DB_DIFF=UNAVAILABLE")
+        resp = report_root / combo / "response-diff-summary.txt"
+        resp_mismatch = False
+        if resp.exists():
+            for line in resp.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("MISMATCH="):
+                    lines.append("RESPONSE_" + line.strip())
+                    try:
+                        resp_mismatch = int(line.split("=", 1)[1]) > 0
+                    except ValueError:
+                        resp_mismatch = True
+                    break
+        suspects = [s for s in latency["perf_suspect"] if s["combo"] == combo]
+        db_diff = "DB_DIFF=DIFF" in lines
+        incomplete = health.get(combo) == "INCOMPLETE" or "DB_DIFF=UNAVAILABLE" in lines
+        if db_diff or resp_mismatch:
+            lines.append("TRIAGE=LOGIC_DEFECT_CANDIDATE")
+            lines.append("  Response or persisted-state divergence takes priority over latency.")
+            lines.append("  Root cause must be derived from source + storage, not blamed on perf.")
+        elif suspects:
+            lines.append("TRIAGE=PERF_SUSPECT")
+            lines.append("  Response + storage match; latency ratio > 1.5 on at least one paired exchange.")
+            lines.append("  Advisory only: confirm with a same-session A/B before calling it a perf defect.")
+        elif incomplete:
+            lines.append("TRIAGE=INCOMPLETE_EVIDENCE")
+            lines.append("  Missing capture plane or DB snapshot; absence of differences is not parity.")
+        else:
+            lines.append("TRIAGE=NO_DIVERGENCE")
+        for s in suspects[:5]:
+            lines.append(f"  PERF_SUSPECT {s['plane']} {s['exchange']} "
+                         f"baseline_p50={s['baseline_p50_ms']}ms combo_p50={s['combo_p50_ms']}ms "
+                         f"ratio={s['ratio']}")
+        (report_root / combo / "root-cause-summary.txt").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8"
+        )
+
+
+def self_test() -> int:
+    """Hermetic fixtures + mutants: every injected divergence must be caught."""
+    with tempfile.TemporaryDirectory(prefix="ydc-analyze-selftest-") as td:
+        root = Path(td)
+        base = root / "baseline"
+        combo = root / "standalone-mysql"
+        for d in (base, combo):
+            (d / "captures").mkdir(parents=True)
+            (d / "db").mkdir(parents=True)
+            (d / "manifest.json").write_text(json.dumps({
+                "combo": d.name, "batch_id": "b1", "db_mode": "external",
+                "db_service": "batadb-mysql", "db_dialect": "mysql",
+                "db_name": "batata_b1", "run_dir": str(d),
+            }))
+        seed_rows = {
+            "users": [{"username": "nacos", "password": "x", "gmt_create": "t1"}],
+            "roles": [{"role": "ROLE_ADMIN", "username": "nacos"}],
+            "permissions": [{"role": "ROLE_ADMIN", "resource": "*:*:*", "action": "RW"}],
+            "tenant_info": [{"tenant_id": "public", "name": "Public"}],
+            "config_info": [{"data_id": "gateway-server-dev.yaml", "group_id": "DEFAULT_GROUP",
+                             "tenant_id": "public", "content": "compat:\n  marker: v1"}],
+            "his_config_info": [{"data_id": "gateway-server-dev.yaml", "content": "v1"}],
+            "config_info_gray": [], "config_tags_relation": [],
+        }
+        bsnap = {"dialect": "mysql", "db_name": "nacos_b1", "tables": json.loads(json.dumps(seed_rows))}
+        csnap = json.loads(json.dumps(bsnap))
+        csnap["db_name"] = "batata_b1"
+
+        def write_snaps() -> None:
+            (base / "db" / "snapshot.json").write_text(json.dumps(bsnap))
+            (combo / "db" / "snapshot.json").write_text(json.dumps(csnap))
+
+        def write_captures(scale: float = 1.0, grpc: bool = True) -> None:
+            for d, is_base in ((base, True), (combo, False)):
+                mult = 1.0 if is_base else scale
+                lines = []
+                seq = 0
+                for plane in ("nacos-http", "sdk-grpc"):
+                    if plane == "sdk-grpc" and not (grpc if is_base else True):
+                        (d / "captures" / f"{plane}.jsonl").write_text("")
+                        continue
+                    seq += 1
+                    lines.append(json.dumps({"seq": seq, "ts_ns": 1000, "elapsed_ns": 1000000,
+                                             "direction": "C2S", "plane": plane,
+                                             "method": "GET", "path": "/nacos/v2/cs/config"}))
+                    seq += 1
+                    lines.append(json.dumps({"seq": seq, "ts_ns": 1000 + int(10000000 * mult),
+                                             "elapsed_ns": 1000000 + int(10000000 * mult),
+                                             "direction": "S2C", "plane": plane,
+                                             "status": 200}))
+                (d / "captures" / "nacos-http.jsonl").write_text("\n".join(
+                    [l for l in lines if '"nacos-http"' in l]) + "\n")
+                (d / "captures" / "sdk-grpc.jsonl").write_text("\n".join(
+                    [l for l in lines if '"sdk-grpc"' in l]) + "\n")
+
+        # Baseline: identical fixtures -> MATCH, no perf suspect
+        write_snaps(); write_captures()
+        d = write_db_diff(root, [combo.name], "file")
+        lat = write_latency(root, [combo.name])
+        assert all(t["verdict"] == "MATCH" for t in d["combos"][combo.name]["tables"]), d
+        assert not lat["perf_suspect"], lat
+        assert lat["paired_exchanges"] == 2, lat
+
+        # Mutant 1: seed-table password divergence (ignore gmt_create dynamic col)
+        csnap["tables"]["users"][0]["password"] = "mutant"
+        write_snaps()
+        d = write_db_diff(root, [combo.name], "file")
+        users = next(t for t in d["combos"][combo.name]["tables"] if t["table"] == "users")
+        assert users["verdict"] == "DIFF" and users["field_changed"] == 1, users
+        assert any("password" in line for line in d["field_diffs"]), d["field_diffs"]
+        # Dynamic timestamp change alone must stay MATCH
+        csnap["tables"]["users"][0]["password"] = "x"
+        csnap["tables"]["users"][0]["gmt_create"] = "t2"
+        write_snaps()
+        d = write_db_diff(root, [combo.name], "file")
+        assert all(t["verdict"] == "MATCH" for t in d["combos"][combo.name]["tables"]), d
+
+        # Mutant 2: extra permissions row -> ROW_ONLY
+        csnap["tables"]["permissions"].append({"role": "ROLE_ADMIN", "resource": "extra", "action": "R"})
+        write_snaps()
+        d = write_db_diff(root, [combo.name], "file")
+        perms = next(t for t in d["combos"][combo.name]["tables"] if t["table"] == "permissions")
+        assert perms["combo_only"] == 1, perms
+
+        # Mutant 3: inflated latency with clean storage -> PERF_SUSPECT
+        csnap["tables"]["permissions"].pop(); write_snaps(); write_captures(scale=3.0)
+        d = write_db_diff(root, [combo.name], "file")
+        assert all(t["verdict"] == "MATCH" for t in d["combos"][combo.name]["tables"]), d
+        lat = write_latency(root, [combo.name])
+        assert len(lat["perf_suspect"]) >= 1, lat
+        write_root_cause(root, [combo.name], lat, d, capture_health(root))
+        triage = (combo / "root-cause-summary.txt").read_text()
+        assert "TRIAGE=PERF_SUSPECT" in triage, triage
+
+        # Mutant 4: storage divergence + inflated latency -> LOGIC_DEFECT_CANDIDATE
+        csnap["tables"]["config_info"][0]["content"] = "compat:\n  marker: mutant"
+        write_snaps(); write_root_cause(root, [combo.name], lat,
+                                       write_db_diff(root, [combo.name], "file"), capture_health(root))
+        assert "TRIAGE=LOGIC_DEFECT_CANDIDATE" in (combo / "root-cause-summary.txt").read_text()
+
+        # Mutant 5: empty baseline gRPC capture -> CAPTURE_HEALTH=INCOMPLETE
+        csnap["tables"]["config_info"][0]["content"] = "compat:\n  marker: v1"
+        write_snaps(); write_captures(grpc=False)
+        assert capture_health(root)[combo.name] == "INCOMPLETE"
+        write_root_cause(root, [combo.name], write_latency(root, [combo.name]),
+                         write_db_diff(root, [combo.name], "file"), capture_health(root))
+        assert "CAPTURE_HEALTH=INCOMPLETE" in (combo / "root-cause-summary.txt").read_text()
+
+        # Mutant 6: AI-seed noise is excluded, not reported as a storage defect
+        bsnap["tables"]["config_info"].append({"data_id": "nacos.ai.example", "group_id": "DEFAULT_GROUP",
+                                               "tenant_id": "public", "content": "seed"})
+        write_snaps()
+        d = write_db_diff(root, [combo.name], "file")
+        assert all(t["verdict"] == "MATCH" for t in d["combos"][combo.name]["tables"]), d
+    print("SELF_TEST_PASS mutants=6")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("report_run_dir", nargs="?", help="reports/compat-yudao/<run>")
+    ap.add_argument("--batch", help="only analyze combos with this batch_id")
+    ap.add_argument("--mode", choices=("auto", "live", "file"), default="auto")
+    ap.add_argument("--self-test", action="store_true")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if not args.report_run_dir:
+        ap.error("report_run_dir is required")
+    root = Path(args.report_run_dir).resolve()
+    if not root.exists():
+        print(f"missing report dir: {root}", file=sys.stderr)
+        return 2
+    combos = []
+    for d in sorted(root.iterdir()):
+        if not d.is_dir() or not (d / "manifest.json").exists():
+            continue
+        if d.name == "baseline":
+            continue
+        manifest = json.loads((d / "manifest.json").read_text())
+        if args.batch and manifest.get("batch_id") != args.batch:
+            continue
+        combos.append(d.name)
+    if not combos:
+        print(f"no matching combo manifests under {root}", file=sys.stderr)
+        return 1
+    print(f"[analyze] combos={combos} mode={args.mode}")
+    for combo in combos:
+        run_response_diff(root, combo)
+    health = capture_health(root)
+    latency = write_latency(root, combos)
+    timing_count = write_timing(root, combos)
+    db = write_db_diff(root, combos, args.mode)
+    write_root_cause(root, combos, latency, db, health)
+    print(f"[analyze] paired_exchanges={latency['paired_exchanges']} "
+          f"timing_pairs={timing_count} perf_suspect={len(latency['perf_suspect'])} "
+          f"capture_health={health}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

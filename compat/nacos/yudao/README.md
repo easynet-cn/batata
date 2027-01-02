@@ -24,8 +24,10 @@ part of batata's own test gates. It does not touch `crates/`, `conf/`,
 
 | combo | registry | batata storage | nodes |
 |-------|----------|----------------|-------|
-| `baseline` | Nacos 3.3.2 | n/a | 1 |
+| `baseline` | Nacos 3.3.2 | n/a (embedded Derby) | 1 |
 | `baseline-330` (legacy alias) | Nacos 3.3.2 | n/a | 1 |
+| `baseline-mysql` | Nacos 3.3.2, external MySQL | n/a (`nacos_<batch>` DB) | 1 |
+| `baseline-postgres` | Nacos 3.3.2, external PostgreSQL | n/a (`nacos_<batch>` DB) | 1 |
 | `standalone-rock` | batata | embedded RocksDB | 1 |
 | `standalone-mysql` | batata | external MySQL | 1 |
 | `standalone-postgres` | batata | external PostgreSQL | 1 |
@@ -33,9 +35,10 @@ part of batata's own test gates. It does not touch `crates/`, `conf/`,
 | `cluster-mysql` | batata | external MySQL | 3 (Raft) |
 | `cluster-postgres` | batata | external PostgreSQL | 3 (Raft) |
 
-Every combo uses fresh, uniquely named volumes (`ydc_<run>_<combo>_<vol>`) so
+Every combo uses fresh, run-scoped named volumes (`ydc_<run>_<vol>`) so
 stale Raft votes/logs cannot leak between runs. Cluster nodes restart lockstep,
-never rolling.
+never rolling. `down` intentionally keeps those volumes so the batch databases
+remain inspectable; delete them explicitly when done.
 
 ## Version alignment and pinned source evidence
 
@@ -115,7 +118,9 @@ RUN_DIR="$RUN" docker-compose -f "$RUN/compose.yml" up -d
 ```
 
 Generated files must live under `$HOME` (podman does not bind-mount `/tmp`).
-- `scripts/` — generator, seed, probe, per-combo runner, matrix driver.
+- `scripts/` — generator, seed, probe, per-combo runner, matrix driver,
+  `db_probe.py` (read-only DB access), `analyze_yudao.py` (post-hoc analyzer),
+  `drop_batch_db.sh` (optional batch DB cleanup).
 - `config/seed/` — config templates (rendered by `seed.sh`).
 - Harness source: `<repo>/compat/nacos/yudao/`.
 - Runtime data: `<repo>/data/compat-yudao/<run>/<combo>/` (git-ignored).
@@ -138,6 +143,46 @@ bash compat/nacos/yudao/scripts/run_matrix.sh 20261212-180000 standalone-postgre
 
 Results: `reports/compat-yudao/<run>/matrix-summary.tsv` plus per-combo
 `phase{1,2,3}.txt`, `raft-health.txt`, and `summary.txt`.
+
+## Batch databases, timing metrics and post-hoc analysis
+
+Collection (`run_combo.sh` / `run_matrix.sh`) writes **evidence only** — no
+analyzer is invoked inline, so an analyzer bug can never force a test re-run.
+
+- Each combo owns a `BATCH_ID` (matrix default `<run>_<combo>`). External DBs
+  are named `batata_<batch>` (batata combos) and `nacos_<batch>`
+  (`baseline-mysql` / `baseline-postgres`). Different batches coexist in the
+  same MySQL/PostgreSQL server; DBs and volumes are kept by default and can be
+  deleted by the owner (`scripts/drop_batch_db.sh <compose.yml> <compose.env>
+  <service> <dialect> <db_name> [--yes]`, dry-run without `--yes`).
+- Before `down`, external-DB combos export `db/snapshot.json` (normalized rows
+  of `users`, `roles`, `permissions`, `tenant_info`, `config_info`,
+  `his_config_info`, `config_info_gray`, `config_tags_relation`),
+  `db/dump.sql` (`mysqldump` / `pg_dump`) and `db/manifest.json` with sha256.
+  Every combo also writes `manifest.json` with `batch_id`, `run_dir`, DB
+  identity and capture file list.
+- Timing metrics follow the other compat harnesses: the recording proxy stamps
+  monotonic `ts_ns` / `elapsed_ns` on every C2S/S2C record (same fields as
+  `compat/nacos/sdk-diff/proxy/main.go`), and `probe.sh` emits `TIMING|<case>|
+  <ms>|<verdict>` lines. All latency numbers are advisory, never verdicts.
+- Run the offline analyzer as many times as needed:
+
+```bash
+python3 compat/nacos/yudao/scripts/analyze_yudao.py reports/compat-yudao/<run> \
+    [--batch <batch_id>] [--mode auto|live|file]
+python3 compat/nacos/yudao/scripts/analyze_yudao.py --self-test
+```
+
+`--mode live` reads `batata_<batch>` / `nacos_<batch>` directly via read-only
+`SELECT`; `--mode file` reads `db/snapshot.json` (works even after the DBs are
+deleted); `auto` prefers files and falls back to live DBs. Outputs:
+`response-diff.*` and `capture-health.txt` (from `analyze_captures.py`),
+`latency-summary.tsv` / `latency.tsv` (proxy monotonic p50/p90/max, same
+columns as `sdk-diff`), `timing-summary.tsv` (paired probe assertion ms),
+`db-diff.tsv` / `db-diff-summary.txt` (seed + config table row diff, excluding
+upstream AI seed noise), and `root-cause-summary.txt` which triages
+`LOGIC_DEFECT_CANDIDATE` (response/storage divergence first) ahead of
+`PERF_SUSPECT` (latency ratio > 1.5 on matched exchanges, advisory only).
 
 ## Notes
 

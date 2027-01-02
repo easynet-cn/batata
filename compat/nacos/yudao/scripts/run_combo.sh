@@ -279,6 +279,7 @@ import os
 manifest = {
     "combo": os.environ.get("COMBO", ""),
     "run_id": os.environ.get("RUN_ID", ""),
+    "run_dir": os.environ.get("RUN_DIR", ""),
     "batch_id": os.environ.get("BATCH_ID", ""),
     "head_batata": os.environ.get("HEAD_BATATA", ""),
     "head_yudao": os.environ.get("HEAD_YUDAO", ""),
