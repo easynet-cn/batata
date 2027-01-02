@@ -169,9 +169,13 @@ analyzer is invoked inline, so an analyzer bug can never force a test re-run.
 
 ```bash
 python3 compat/nacos/yudao/scripts/analyze_yudao.py reports/compat-yudao/<run> \
-    [--batch <batch_id>] [--mode auto|live|file]
+    [--batch <batch_id>] [--baseline-combo <combo>] [--mode auto|live|file]
 python3 compat/nacos/yudao/scripts/analyze_yudao.py --self-test
 ```
+
+`--baseline-combo` is needed for dialect-matched A/B (e.g.
+`--baseline-combo baseline-mysql` when analyzing `standalone-mysql`), because
+`analyze_captures.py` also accepts an optional `[baseline_combo]` argument.
 
 `--mode live` reads `batata_<batch>` / `nacos_<batch>` directly via read-only
 `SELECT`; `--mode file` reads `db/snapshot.json` (works even after the DBs are
@@ -183,6 +187,24 @@ columns as `sdk-diff`), `timing-summary.tsv` (paired probe assertion ms),
 upstream AI seed noise), and `root-cause-summary.txt` which triages
 `LOGIC_DEFECT_CANDIDATE` (response/storage divergence first) ahead of
 `PERF_SUSPECT` (latency ratio > 1.5 on matched exchanges, advisory only).
+
+Seed/config row normalization follows `compat/_shared/storage_diff.py
+--align-generated`: generated auto-increment IDs (`id` / `nid` / `tid`),
+dynamic timestamps, NULL-vs-empty-string on optional columns and fixed-width
+CHAR padding are treated as equivalent; semantic fields (`content`, `md5`,
+`data_id`, `group_id`, `tenant_id`, `op_type`, `ext_info`, `publish_type`,
+`src_ip`) are never normalized away. Upstream AI seed groups
+(`agentspec__enc.*`, `skill_enc.*`, `skill_*`, `nacos_internal`) are excluded
+as `EXPECTED_AI_SEED_SKEW`.
+
+Live validation (`20270102-205500`, HEAD `9c2b403f`): `baseline-mysql`,
+`standalone-mysql` and `standalone-postgres` PASS all three phases;
+`baseline-postgres` hit the documented upstream `-401 connection already
+disconnect` proxy limitation (reproduced on retry `20270102-211500`), but its
+DB snapshot exports fine. Both dialect pairs report `DB_DIFF=MATCH` in `file`
+and `live` modes; MySQL `latency-summary.tsv` shows one `PERF_SUSPECT`
+(`POST /admin-api/system/auth/login` p50 33.92 ms vs 52.60 ms, ratio 1.55)
+while all 16 paired probe assertions are equal or faster on batata.
 
 ## Notes
 
