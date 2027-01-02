@@ -31,7 +31,10 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "_shared"))
+import capture_diff
 import db_probe
+from capture_diff import compact, percentile
 from db_probe import ComposeDb
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -73,14 +76,6 @@ TABLE_KEYS = {
     "roles": ("role", "username"),
     "permissions": ("role", "resource", "action"),
 }
-
-
-def percentile(values: list[float], fraction: float) -> float:
-    if not values:
-        return 0.0
-    ordered = sorted(values)
-    idx = min(len(ordered) - 1, max(0, int(round((len(ordered) - 1) * fraction))))
-    return ordered[idx]
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -258,13 +253,19 @@ def in_config_scope(table: str, row: dict[str, Any]) -> bool:
     return True
 
 
+# Fixed-width CHAR columns whose trailing padding differs between dialects
+# (upstream PG 'I         ' vs MySQL/batata 'I'). Only these columns are
+# stripped; content/md5/ext_info and all other semantic strings are untouched.
+CHAR_PAD_COLUMNS = frozenset({"op_type"})
+
+
 def normalize_row(table: str, row: dict[str, Any]) -> dict[str, Any]:
     """Normalize only provably non-semantic storage differences.
 
     - dynamic timestamps and generated auto-increment IDs;
     - NULL vs empty string on optional columns (upstream MySQL/PG store NULL,
       batata stores '' for c_desc/c_schema/c_use/effect/src_user/gray_name);
-    - fixed-width CHAR padding (upstream PG op_type 'I         ' vs 'I').
+    - fixed-width CHAR padding on CHAR_PAD_COLUMNS only.
     Semantic fields (content, md5, data_id, group_id, tenant_id, op_type value,
     ext_info, publish_type, src_ip) are never normalized away.
     """
@@ -275,7 +276,7 @@ def normalize_row(table: str, row: dict[str, Any]) -> dict[str, Any]:
             continue
         if v is None or v == "":
             v = ""
-        elif isinstance(v, str):
+        elif isinstance(v, str) and k in CHAR_PAD_COLUMNS:
             v = v.strip()
         out[k] = v
     return out
@@ -284,7 +285,8 @@ def normalize_row(table: str, row: dict[str, Any]) -> dict[str, Any]:
 def row_key(table: str, row: dict[str, Any]) -> str:
     cols = TABLE_KEYS.get(table)
     if cols:
-        return json.dumps([row.get(c) for c in cols], sort_keys=True, default=str)
+        return json.dumps([normalize_row(table, row).get(c) for c in cols],
+                          sort_keys=True, default=str)
     return json.dumps(normalize_row(table, row), sort_keys=True, default=str)
 
 
@@ -298,12 +300,39 @@ def canonical(table: str, rows: list[dict[str, Any]]) -> dict[str, dict[str, Any
     return out
 
 
+def canonical_multiset(table: str, rows: list[dict[str, Any]]) -> collections.Counter[str]:
+    """Preserve duplicate-row cardinality for tables without a stable business key."""
+    return collections.Counter(
+        json.dumps(normalize_row(table, row), sort_keys=True, default=str)
+        for row in rows if in_config_scope(table, row)
+    )
+
+
 def diff_snapshot(base_snap: dict[str, Any], combo_snap: dict[str, Any]) -> dict[str, Any]:
     per_table: list[dict[str, Any]] = []
     field_diffs: list[str] = []
     for table in db_probe.TABLES:
-        b = canonical(table, base_snap.get("tables", {}).get(table, []))
-        c = canonical(table, combo_snap.get("tables", {}).get(table, []))
+        b_rows = base_snap.get("tables", {}).get(table, [])
+        c_rows = combo_snap.get("tables", {}).get(table, [])
+        if TABLE_KEYS.get(table) is None:
+            # Multiset comparison: identical duplicate rows must not collapse.
+            b_ms, c_ms = canonical_multiset(table, b_rows), canonical_multiset(table, c_rows)
+            only_b, only_c = sum((b_ms - c_ms).values()), sum((c_ms - b_ms).values())
+            for line in list((b_ms - c_ms).elements())[:10]:
+                field_diffs.append(f"{table}\t<row>\t<row_only_baseline>\t{line[:120]}\t")
+            for line in list((c_ms - b_ms).elements())[:10]:
+                field_diffs.append(f"{table}\t<row>\t<row_only_combo>\t\t{line[:120]}")
+            per_table.append({
+                "table": table,
+                "group": "seed" if table in SEED_TABLES else "config",
+                "verdict": "MATCH" if not only_b and not only_c else "DIFF",
+                "baseline_rows": sum(b_ms.values()), "combo_rows": sum(c_ms.values()),
+                "baseline_only": only_b, "combo_only": only_c,
+                "field_changed": 0,
+            })
+            continue
+        b = canonical(table, b_rows)
+        c = canonical(table, c_rows)
         bk, ck = set(b), set(c)
         shared = sorted(bk & ck)
         changed = [k for k in shared if b[k] != c[k]]
@@ -313,6 +342,10 @@ def diff_snapshot(base_snap: dict[str, Any], combo_snap: dict[str, Any]) -> dict
                     field_diffs.append(
                         f"{table}\t{k}\t{field}\t{str(b[k].get(field))[:120]}\t{str(c[k].get(field))[:120]}"
                     )
+        for k in sorted(bk - ck)[:5]:
+            field_diffs.append(f"{table}\t{k}\t<row_only_baseline>\t{compact(b[k])[:120]}\t")
+        for k in sorted(ck - bk)[:5]:
+            field_diffs.append(f"{table}\t{k}\t<row_only_combo>\t\t{compact(c[k])[:120]}")
         verdict = "MATCH" if not (bk - ck) and not (ck - bk) and not changed else "DIFF"
         per_table.append({
             "table": table,
@@ -339,6 +372,19 @@ def write_db_diff(report_root: Path, combos: list[str], mode: str,
         csnap = load_snapshot(cdir, manifest, mode)
         if csnap is None:
             out["combos"][combo] = {"verdict": "INCOMPLETE"}
+            continue
+        # Fail closed on cross-dialect pairing: comparing MySQL rows against
+        # PostgreSQL rows would fabricate spurious field differences.
+        if base_snap.get("dialect") != csnap.get("dialect"):
+            out["combos"][combo] = {"verdict": "DIALECT_MISMATCH"}
+            (cdir / "db-diff-summary.txt").write_text(
+                f"DB_DIFF_MODE={mode}\n"
+                f"BASELINE_DB={base_snap['db_name']} ({base_snap['dialect']})\n"
+                f"COMBO_DB={csnap['db_name']} ({csnap['dialect']})\n"
+                "DB_DIFF=DIALECT_MISMATCH\n"
+                "  Use --baseline-combo matching the combo's dialect.\n",
+                encoding="utf-8",
+            )
             continue
         d = diff_snapshot(base_snap, csnap)
         out["combos"][combo] = d
@@ -409,17 +455,23 @@ def run_response_diff(report_root: Path, combo: str,
         print(f"[response-diff] {combo}: {exc}", file=sys.stderr)
 
 
-def capture_health(report_root: Path, baseline_combo: str = "baseline") -> dict[str, str]:
-    """Derive capture health from raw gRPC record counts (absence != parity)."""
+def capture_health(report_root: Path, combos: list[str] | None = None,
+                   baseline_combo: str = "baseline") -> dict[str, str]:
+    """Derive capture health from freshly written capture-health.txt / raw gRPC counts.
+
+    Only the selected combos are reported; unrelated batch directories in the
+    same report root cannot leak into the health summary.
+    """
     out: dict[str, str] = {}
     base = len(load_jsonl(report_root / baseline_combo / "captures" / "sdk-grpc.jsonl"))
-    for combo in (baseline_combo,) + tuple(p.name for p in report_root.iterdir() if p.is_dir()):
+    names = (baseline_combo,) + tuple(combos or ())
+    for combo in names:
         cdir = report_root / combo
         if not (cdir / "manifest.json").exists():
             continue
-        summary = cdir / "response-diff-summary.txt"
-        if summary.exists():
-            for line in summary.read_text(encoding="utf-8", errors="replace").splitlines():
+        health = cdir / "capture-health.txt"
+        if health.exists():
+            for line in health.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.startswith("CAPTURE_HEALTH="):
                     out[combo] = line.split("=", 1)[1].strip()
                     break
@@ -453,7 +505,9 @@ def write_root_cause(report_root: Path, combos: list[str], latency: dict[str, An
                     break
         suspects = [s for s in latency["perf_suspect"] if s["combo"] == combo]
         db_diff = "DB_DIFF=DIFF" in lines
-        incomplete = health.get(combo) == "INCOMPLETE" or "DB_DIFF=UNAVAILABLE" in lines
+        incomplete = (health.get(combo) == "INCOMPLETE"
+                      or "DB_DIFF=UNAVAILABLE" in lines
+                      or "DB_DIFF=DIALECT_MISMATCH" in lines)
         if db_diff or resp_mismatch:
             lines.append("TRIAGE=LOGIC_DEFECT_CANDIDATE")
             lines.append("  Response or persisted-state divergence takes priority over latency.")
@@ -575,22 +629,22 @@ def self_test() -> int:
         assert all(t["verdict"] == "MATCH" for t in d["combos"][combo.name]["tables"]), d
         lat = write_latency(root, [combo.name])
         assert len(lat["perf_suspect"]) >= 1, lat
-        write_root_cause(root, [combo.name], lat, d, capture_health(root))
+        write_root_cause(root, [combo.name], lat, d, capture_health(root, [combo.name]))
         triage = (combo / "root-cause-summary.txt").read_text()
         assert "TRIAGE=PERF_SUSPECT" in triage, triage
 
         # Mutant 4: storage divergence + inflated latency -> LOGIC_DEFECT_CANDIDATE
         csnap["tables"]["config_info"][0]["content"] = "compat:\n  marker: mutant"
         write_snaps(); write_root_cause(root, [combo.name], lat,
-                                       write_db_diff(root, [combo.name], "file"), capture_health(root))
+                                       write_db_diff(root, [combo.name], "file"), capture_health(root, [combo.name]))
         assert "TRIAGE=LOGIC_DEFECT_CANDIDATE" in (combo / "root-cause-summary.txt").read_text()
 
         # Mutant 5: empty baseline gRPC capture -> CAPTURE_HEALTH=INCOMPLETE
         csnap["tables"]["config_info"][0]["content"] = "compat:\n  marker: v1"
         write_snaps(); write_captures(grpc=False)
-        assert capture_health(root)[combo.name] == "INCOMPLETE"
+        assert capture_health(root, [combo.name])[combo.name] == "INCOMPLETE"
         write_root_cause(root, [combo.name], write_latency(root, [combo.name]),
-                         write_db_diff(root, [combo.name], "file"), capture_health(root))
+                         write_db_diff(root, [combo.name], "file"), capture_health(root, [combo.name]))
         assert "CAPTURE_HEALTH=INCOMPLETE" in (combo / "root-cause-summary.txt").read_text()
 
         # Mutant 6: upstream AI-seed noise (both data-id and group prefixes)
@@ -617,7 +671,33 @@ def self_test() -> int:
         cfg = next(t for t in d["combos"][combo.name]["tables"] if t["table"] == "config_info")
         assert cfg["verdict"] == "DIFF" and cfg["field_changed"] == 1, cfg
         assert any("semantic_mutant" in line for line in d["field_diffs"]), d["field_diffs"]
-    print("SELF_TEST_PASS mutants=7")
+
+        # Mutant 8: trailing whitespace in semantic content must NOT be stripped
+        csnap["tables"]["config_info"][0]["content"] = "compat:\n  marker: v1 "
+        write_snaps()
+        d = write_db_diff(root, [combo.name], "file")
+        cfg = next(t for t in d["combos"][combo.name]["tables"] if t["table"] == "config_info")
+        assert cfg["verdict"] == "DIFF" and cfg["field_changed"] == 1, cfg
+
+        # Mutant 9: extra duplicate row in a keyless table must be caught
+        csnap["tables"]["config_info"][0]["content"] = "compat:\n  marker: v1"
+        csnap["tables"]["his_config_info"].append(json.loads(
+            json.dumps(csnap["tables"]["his_config_info"][0])
+        ))
+        write_snaps()
+        d = write_db_diff(root, [combo.name], "file")
+        his = next(t for t in d["combos"][combo.name]["tables"] if t["table"] == "his_config_info")
+        assert his["verdict"] == "DIFF" and his["combo_only"] == 1, his
+
+        # Mutant 10: cross-dialect pairing must fail closed, not fabricate diffs
+        csnap["tables"]["his_config_info"].pop()
+        csnap["dialect"] = "postgres"
+        write_snaps()
+        d = write_db_diff(root, [combo.name], "file")
+        assert d["combos"][combo.name]["verdict"] == "DIALECT_MISMATCH", d
+        summary = (combo / "db-diff-summary.txt").read_text()
+        assert "DB_DIFF=DIALECT_MISMATCH" in summary, summary
+    print("SELF_TEST_PASS mutants=10")
     return 0
 
 
@@ -654,7 +734,7 @@ def main(argv: list[str]) -> int:
     print(f"[analyze] combos={combos} baseline={args.baseline_combo} mode={args.mode}")
     for combo in combos:
         run_response_diff(root, combo, args.baseline_combo)
-    health = capture_health(root, args.baseline_combo)
+    health = capture_health(root, combos, args.baseline_combo)
     latency = write_latency(root, combos, args.baseline_combo)
     timing_count = write_timing(root, combos, args.baseline_combo)
     db = write_db_diff(root, combos, args.mode, args.baseline_combo)
