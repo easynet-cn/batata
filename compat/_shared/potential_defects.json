@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "entries": [
+    {
+      "id": "nacos-upstream-read-after-write-lag",
+      "status": "UPSTREAM_BEHAVIOR",
+      "upstream_pin": "3.3.2",
+      "evidence": "reports/compat-rust-sdk-ab/20270102-rust-ab-v13/root-cause.tsv",
+      "rationale": "13 cases return CONFIG_NOT_FOUND(300) on immediate upstream read-after-write while storage_probe confirms identical persisted content; Rust SDK E2E uses bounded retry, no wire defect.",
+      "threshold": "UPSTREAM_READ_STALENESS must stay within the 13 classified cases"
+    },
+    {
+      "id": "nacos-naming-push-count-coalescing",
+      "status": "FIXED",
+      "fix_commit": "d61c294a",
+      "upstream_pin": "3.3.2",
+      "evidence": "reports/compat-sdk-diff/20261230-state-v12/summary.txt",
+      "rationale": "User flagged push-count mismatch as a potential internal logic defect; aligned naming push coalescing and verified 4=4 NotifySubscriberRequest delivery."
+    },
+    {
+      "id": "consul-autopilot-config-toggle-interference",
+      "status": "MITIGATED",
+      "upstream_pin": "2.1.1",
+      "evidence": "reports/compat-consul-rust-full/20270102-rust-consul-full-v3/summary.txt",
+      "rationale": "Full-suite run with --test-threads=4 showed one REGRESSION in test_operator_autopilot_set_config (cleanup_dead_servers toggle); serialized --test-threads=1 restores REGRESSION=0, so the harness now runs serially."
+    },
+    {
+      "id": "apollo-release-history-total-skew",
+      "status": "OPEN",
+      "upstream_pin": "3.1.0",
+      "evidence": "reports/compat-apollo-sdk-ab/20270102-apollo-wire-v3/storage-diff.tsv",
+      "rationale": "Full-suite persisted-state diff reported release_histories.total 3 (upstream) vs 2 (batata) on one namespace; needs source-backed triage to distinguish extra upstream history from a batata missing-history defect."
+    },
+    {
+      "id": "consul-zero-instance-catalog-services",
+      "status": "KNOWN_SERVER_DIFF",
+      "upstream_pin": "2.1.1",
+      "evidence": "reports/compat-consul-sdk-ab/20270102-consul-wire-v2/acl-on/storage-diff.tsv",
+      "rationale": "Upstream /v1/catalog/services keeps zero-instance named services created by the SDK suite; batata catalog drops them. Documented in compat/consul/sdk-diff/README.md and zero REGRESSION in behaviour A/B."
+    },
+    {
+      "id": "rust-consul-client-init-overhead",
+      "status": "ACCEPTED",
+      "upstream_pin": "2.1.1",
+      "evidence": "reports/compat-consul-rust-sdk-ab/20270102-rust-consul-v4/latency-summary.txt",
+      "rationale": "client-init is 2-3 ms for Rust vs 0 ms for Go because Go api.NewClient performs no HTTP setup; paired total latency is 16/15, 14/10, 17/18, 15/11 ms with no pathological gap."
+    }
+  ]
+}

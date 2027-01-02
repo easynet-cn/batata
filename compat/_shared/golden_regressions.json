@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "entries": [
+    {
+      "id": "consul-acl-token-name",
+      "defect": "ACLToken / ACLTokenListEntry omitted upstream ACLToken.Name",
+      "discovered_by": "compat/consul/rust-sdk-ab 20270102-rust-consul-v1 (GO_ONLY PUT /v1/acl/token)",
+      "fix_commit": "ce39a34f",
+      "file": "crates/batata-consul-client/tests/wire_contract_test.rs",
+      "test": "acl_token_round_trips_upstream_name"
+    },
+    {
+      "id": "nacos-config-query-not-found-dto",
+      "defect": "ConfigQueryResponse required content/md5/contentType/lastModified/beta omitted by upstream CONFIG_NOT_FOUND(300)",
+      "discovered_by": "compat/nacos/rust-sdk-ab upstream P0 triage",
+      "fix_commit": "b225c3fa",
+      "file": "crates/batata-api/src/config/model.rs",
+      "test": "config_query_response_accepts_upstream_not_found_shape"
+    },
+    {
+      "id": "nacos-setup-ack-ability-negotiation",
+      "defect": "Rust gRPC client blind 100ms sleep instead of SetupAckRequest ability negotiation",
+      "discovered_by": "compat/nacos/rust-sdk-ab timing + upstream Java SDK comparison",
+      "fix_commit": "7c98be46",
+      "file": "crates/batata-client/src/grpc/connection.rs",
+      "test": "test_connect_stores_server_abilities_from_setup_ack"
+    },
+    {
+      "id": "nacos-client-config-metric-handler",
+      "defect": "ClientConfigMetricRequest handler missing vs upstream Java ClientWorker.getMetrics",
+      "discovered_by": "compat/nacos/sdk-ab API parity audit",
+      "fix_commit": "7c98be46",
+      "file": "crates/batata-client/src/config/mod.rs",
+      "test": "test_client_config_metric_handler_returns_requested_cache_data"
+    },
+    {
+      "id": "nacos-fifo-lock-wait-notification",
+      "defect": "LockNotificationRequest / wait_time / waiter_retry and FIFO lock wait queue missing",
+      "discovered_by": "compat/nacos/sdk-ab API parity audit",
+      "fix_commit": "7c98be46",
+      "file": "crates/batata-client/src/lock.rs",
+      "test": "test_lock_notification_handler_wakes_matching_waiter"
+    },
+    {
+      "id": "nacos-src-user-identity-fallback",
+      "defect": "v2 config publish did not fall back to username request parameter like upstream RequestUtil.getSrcUserName",
+      "discovered_by": "compat/nacos/sdk-diff 20261230-state-v8 persisted-state diff",
+      "fix_commit": "d61c294a",
+      "file": "crates/batata-config/src/api/request_identity.rs",
+      "test": "identity_overrides_username_parameter"
+    }
+  ]
+}

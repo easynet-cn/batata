@@ -192,11 +192,13 @@ PERF_CAPTURE=0
 ONLY=""
 LIST_ONLY=0
 PREFLIGHT_ONLY=0
+COMPAT_ONLY=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --quick)    LEVEL=quick ;;
         --standard) LEVEL=standard ;;
         --full)     LEVEL=full ;;
+        --compat)   COMPAT_ONLY=1; LEVEL=compat ;;
         --preflight) PREFLIGHT_ONLY=1 ;;
         --perf)     RUN_PERF=1 ;;
         --perf-gate) RUN_PERF=1; PERF_GATE=1 ;;
@@ -229,6 +231,9 @@ stages per level
   --preflight  fmt + check (incl. clippy -D warnings and script self-tests) only;
                any blocker stops immediately. Combine with --full for a fast
                pre-commit check on non-code changes.
+  --compat     compatibility ledger checks only (defect ledger, protocol replay
+               map, golden regressions, potential defects, compat_check.py);
+               fast pre-commit check for advisory harness / doc-only changes.
 EOF
     exit 0
 fi
@@ -1531,6 +1536,28 @@ write_report() {
     } >> "$REPORT"
 }
 
+# Stage: compat (fast pre-commit compatibility ledger gate, no cargo build)
+stage_compat() {
+    STAGE_START=$(date +%s)
+    local rc=0 detail="upstream A/B ledgers and protocol replay coverage"
+    local log="$LOG_DIR/compat-ledgers.log"
+    : > "$log"
+    if ! { python3 "${ROOT}/compat/_shared/defect_ledger.py" --self-test \
+        && python3 "${ROOT}/compat/_shared/defect_ledger.py" --check \
+        && python3 "${ROOT}/compat/_shared/protocol_replay_check.py" --self-test \
+        && python3 "${ROOT}/compat/_shared/protocol_replay_check.py" --check \
+        && python3 "${ROOT}/compat/_shared/golden_regression_check.py" --self-test \
+        && python3 "${ROOT}/compat/_shared/golden_regression_check.py" --check \
+        && python3 "${ROOT}/compat/_shared/potential_defects_check.py" --self-test \
+        && python3 "${ROOT}/compat/_shared/potential_defects_check.py" --check \
+        && python3 "${SCRIPT_DIR}/compat_check.py"; } >> "$log" 2>&1; then
+        record_failure compat "compatibility ledger checks failed (see compat-ledgers.log)"
+        rc=1
+        detail="compat ledger failure"
+    fi
+    stage_end compat $rc "$detail"
+}
+
 finalize() {
     local rc=0
     [ "${#BLOCKERS[@]}" -gt 0 ] && rc=1
@@ -1561,6 +1588,12 @@ main() {
     echo "Batata regression gate — level=${LEVEL}${perf_label}"
     echo "Report dir: ${REPORT_DIR}"
     echo
+    if [ "$COMPAT_ONLY" = 1 ]; then
+        stage_compat
+        write_report
+        finalize
+        return $?
+    fi
     stage_fmt
     preflight_gate "fmt" || { finalize; return $?; }
     stage_check
