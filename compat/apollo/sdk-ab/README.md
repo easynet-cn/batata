@@ -62,3 +62,15 @@ COMPOSE_PROJECT_NAME=apollo-debug APOLLO_PORT=19240 RESULT_DIR=$PWD/data/apollo-
   semantics. `REGRESSION = 0` is the useful signal. See
   `reports/compat-apollo-sdk-ab/20261217-auth-off-v6/findings.md` for the
   source-backed triage of all six GAIN cases.
+
+## Full-suite persisted-state plane (Phase 1)
+
+`run_ab.sh` now publishes direct config/admin ports (`APOLLO_ADMIN_DIRECT_PORT`,
+default `19320`/`19321`) and probes the complete backing store after the 39-case
+Java SDK suite, with no curated `sdkdiff-` identity filter
+(`state_probe.py --full-suite`). `compat/_shared/storage_diff.py
+--align-generated` aligns rows whose test-generated app/namespace/cluster IDs
+and wall-clock timestamps differ between the two independent runs, classifies
+only those dynamic fields as `EXPECTED_SCHEMA_SKEW`, and emits every other
+differing field or unmatched entity as a zero-filter `DEFECT_CANDIDATE` row in
+`storage-diff.tsv` / `storage-diff-summary.txt`.

@@ -34,6 +34,7 @@ HARNESS_REPORT_DIRS = {
     "consul-sdk-ab": "reports/compat-consul-sdk-ab",
     "consul-sdk-diff": "reports/compat-consul-sdk-diff",
     "consul-rust-sdk-ab": "reports/compat-consul-rust-sdk-ab",
+    "consul-rust-full": "reports/compat-consul-rust-full",
 }
 VALID_STATUS = {"FIXED", "UPSTREAM_DIVERGENCE", "KNOWN_GAP"}
 RUN_ID_RE = re.compile(r"^\d{8}")
@@ -127,8 +128,9 @@ def extract_signals(reports_root: Path) -> list[dict]:
             if path.suffix not in (".txt", ".tsv", ".jsonl") or not path.is_file():
                 continue
             if path.name in ("summary.txt", "behavior-summary.txt", "state-diff-summary.txt",
-                             "state-analyzer.txt", "root-cause-summary.txt", "wire-summary.txt",
-                             "response-diff-summary.txt", "wire-client-summary.txt", "analyzer.txt"):
+                             "storage-diff-summary.txt", "state-analyzer.txt", "root-cause-summary.txt",
+                             "wire-summary.txt", "response-diff-summary.txt",
+                             "wire-client-summary.txt", "analyzer.txt"):
                 for sig, val in _extract_signal_kinds(path.read_text(errors="replace")).items():
                     aggregated[sig] = max(aggregated[sig], val)
         if aggregated:

@@ -163,8 +163,14 @@ def probe_endpoint(
     health: dict[str, Any],
     token: str,
     params: dict[str, str] | None = None,
+    allow_empty_404: bool = False,
 ) -> dict[str, Any] | None:
     resp = http_get(base_url, path, params, token=token)
+    if allow_empty_404 and resp.get("status") == 404:
+        health["scope"]["tolerated_empty"].append({
+            "endpoint": path, "status": 404, "body": str(resp.get("body"))[:160],
+        })
+        return {"status": 200, "body": []}
     if resp.get("status") != 200:
         record_error(
             health, path,
@@ -195,13 +201,17 @@ def collect(
             "skipped_by_entity": {},
             "skipped_samples": [],
             "skipped_endpoints": [],
+            "tolerated_empty": [],
         },
     }
     wait_ready(base_url, wait_seconds, health, token)
     entities: dict[str, Any] = {}
 
     # 1. KV store (Raft-persisted state store).
-    resp = probe_endpoint(base_url, "/v1/kv/", "kv", health, token, {"recurse": ""})
+    # Upstream Consul answers 404 on an empty KV recurse; record it as an
+    # tolerated empty projection rather than a probe error.
+    resp = probe_endpoint(base_url, "/v1/kv/", "kv", health, token, {"recurse": ""},
+                          allow_empty_404=True)
     entities["kv"] = filter_kv(resp.get("body") if resp else None, key_prefix, health)
 
     # 2. Sessions (Raft-persisted state store).

@@ -136,3 +136,14 @@ Consul 2.1.1 and batata. `root-cause-summary.txt`:
   (rename `Name`, `skip_serializing_if = "Option::is_none"`) and
   `acl_token_round_trips_upstream_name` in `wire_contract_test.rs` made Rust
   pass 9/9 on both servers with semantically identical C2S wire.
+
+## Full 129-case Rust E2E A/B (`scripts/run_full_ab.sh`)
+
+`run_ab.sh` keeps the 9 curated deterministic scenarios (Go/Rust symmetric
+wire + storage). For complete `sdk-tests/batata-consul-client-tests` coverage,
+`scripts/run_full_ab.sh <run-id>` runs all 129 cases unmodified (using
+`BATATA_CONSUL_CLIENT_ADDR` / `BATATA_CONSUL_CLIENT_TOKEN`) against upstream
+Consul 2.1.1 and batata on fresh ACL-off registries, then produces per-case
+behaviour A/B (`analyze_full.py` → `behavior.tsv`, `behavior-summary.txt`),
+captured proxy wire and a zero-filter full-suite persisted-state diff
+(`storage-diff.tsv`). It is advisory, report-only and exits 0.

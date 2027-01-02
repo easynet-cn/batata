@@ -46,9 +46,11 @@ ENTITIES = (
 )
 
 
-def http_get(base_url: str, path: str) -> dict[str, Any]:
+def http_get(base_url: str, path: str, params: dict[str, str] | None = None) -> dict[str, Any]:
     """Perform one GET and return {status, body}; never raise on HTTP errors."""
     url = base_url.rstrip("/") + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
     req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
@@ -105,6 +107,7 @@ def fetch(
     allow_empty: bool = False,
     allow_empty_404: bool = False,
     keep: Any = None,
+    params: dict[str, str] | None = None,
 ) -> list[Any]:
     """Fetch one DB-backed admin endpoint and append verbatim rows to `entity`.
 
@@ -114,7 +117,7 @@ def fetch(
     instead of `[]` on one implementation; those responses are recorded in
     scope.tolerated_empty as evidence, never hidden.
     """
-    resp = http_get(admin_url, path)
+    resp = http_get(admin_url, path, params)
     health["probed_endpoints"].append({"path": path, "status": resp.get("status")})
     body = resp.get("body")
     if resp.get("status") == 404 and allow_empty_404:
@@ -153,7 +156,8 @@ def fetch(
     return kept
 
 
-def probe(config_url: str, admin_url: str, wait_seconds: int) -> dict[str, Any]:
+def probe(config_url: str, admin_url: str, wait_seconds: int,
+          full_suite: bool = False) -> dict[str, Any]:
     health: dict[str, Any] = {
         "STATE_HEALTH": "INCOMPLETE",
         "captured_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -173,16 +177,33 @@ def probe(config_url: str, admin_url: str, wait_seconds: int) -> dict[str, Any]:
     entities: dict[str, list[Any]] = {name: [] for name in ENTITIES}
     wait_ready(config_url, admin_url, wait_seconds, health)
 
-    # Query the curated app directly: upstream `/apps` is pageable and defaults
-    # to a small page size, which truncates `sdkdiff-app` behind the random
-    # `test-app-*` apps created by the Java suite.
-    app_path = f"/apps/{urllib.parse.quote(CURATED_APP, safe='')}"
-    apps = fetch(
-        admin_url, app_path, "apps", health, entities,
-        keep=lambda r: isinstance(r, dict) and str(r.get("appId") or "").startswith(APP_PREFIX),
-    )
-    if not apps:
-        record_error(health, app_path, f"curated app {CURATED_APP!r} missing from backing store")
+    if full_suite:
+        # No fixed identity filter: walk every app page from the backing store
+        # so the entire SDK-suite persisted state is captured verbatim.
+        apps: list[Any] = []
+        page = 0
+        while True:
+            batch = fetch(
+                admin_url, "/apps", "apps", health, entities,
+                params={"page": str(page), "size": "500"},
+            )
+            if not isinstance(batch, list) or not batch:
+                break
+            apps.extend(batch)
+            if len(batch) < 500:
+                break
+            page += 1
+    else:
+        # Query the curated app directly: upstream `/apps` is pageable and defaults
+        # to a small page size, which truncates `sdkdiff-app` behind the random
+        # `test-app-*` apps created by the Java suite.
+        app_path = f"/apps/{urllib.parse.quote(CURATED_APP, safe='')}"
+        apps = fetch(
+            admin_url, app_path, "apps", health, entities,
+            keep=lambda r: isinstance(r, dict) and str(r.get("appId") or "").startswith(APP_PREFIX),
+        )
+        if not apps:
+            record_error(health, app_path, f"curated app {CURATED_APP!r} missing from backing store")
 
     for app in apps:
         if not isinstance(app, dict):
@@ -191,14 +212,16 @@ def probe(config_url: str, admin_url: str, wait_seconds: int) -> dict[str, Any]:
         q = urllib.parse.quote
         fetch(
             admin_url, f"/apps/{q(app_id, safe='')}/appnamespaces", "appnamespaces", health, entities,
-            keep=lambda r, aid=app_id: (
+            keep=(None if full_suite else lambda r, aid=app_id: (
                 isinstance(r, dict) and str(r.get("appId") or aid) == aid
                 and str(r.get("name") or "").startswith(APP_PREFIX)
-            ),
+            )),
         )
         clusters = fetch(
             admin_url, f"/apps/{q(app_id, safe='')}/clusters", "clusters", health, entities,
-            keep=lambda r: isinstance(r, dict) and str(r.get("name") or "") in KEEP_CLUSTERS,
+            keep=(None if full_suite else lambda r: (
+                isinstance(r, dict) and str(r.get("name") or "") in KEEP_CLUSTERS
+            )),
         )
         for cluster in clusters:
             if not isinstance(cluster, dict):
@@ -208,7 +231,9 @@ def probe(config_url: str, admin_url: str, wait_seconds: int) -> dict[str, Any]:
             base = f"/apps/{q(app_id, safe='')}/clusters/{cq}/namespaces"
             namespaces = fetch(
                 admin_url, base, "namespaces", health, entities,
-                keep=lambda r: isinstance(r, dict) and str(r.get("namespaceName") or r.get("name") or "") in KEEP_NAMESPACES,
+                keep=(None if full_suite else lambda r: (
+                    isinstance(r, dict) and str(r.get("namespaceName") or r.get("name") or "") in KEEP_NAMESPACES
+                )),
             )
             for ns in namespaces:
                 ns_name = ""
@@ -245,8 +270,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("admin_url")
     parser.add_argument("out_json")
     parser.add_argument("--wait-seconds", type=int, default=60)
+    parser.add_argument("--full-suite", action="store_true",
+                        help="probe every app/cluster/namespace (no curated identity filter)")
     args = parser.parse_args(argv[1:])
-    snapshot = probe(args.config_url, args.admin_url, args.wait_seconds)
+    snapshot = probe(args.config_url, args.admin_url, args.wait_seconds, args.full_suite)
     out = Path(args.out_json)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(snapshot, indent=2, sort_keys=True, default=str) + "\n")

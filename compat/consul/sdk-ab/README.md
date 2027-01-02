@@ -134,3 +134,13 @@ is not a faithful upstream conformance test for that area.
 `behavior-summary.txt` also records `suite.rc` per run through the top-level
 `summary.txt`; a non-zero rc means the suite aborted early and its case counts
 are incomplete.
+
+## Full-suite persisted-state plane (Phase 1)
+
+After each ACL profile's 540-case Go SDK suite, `run_ab.sh` probes the registry
+directly with `compat/consul/sdk-diff/scripts/state_probe.py` using full-suite
+scope (`--name-prefix "" --key-prefix "" --node-name "" --expect-min-kv 0`), so
+no `sdkdiff-` identity filter hides state written by the SDK suite. The two
+snapshots are compared verbatim by `compat/_shared/storage_diff.py` into
+`<acl>/storage-diff.tsv` and `<acl>/storage-diff-summary.txt`, with headline
+counts in `state-analyzer.txt` and `summary.txt`.

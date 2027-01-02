@@ -152,6 +152,8 @@ def baseline(sql_dir: str) -> str:
       timeout: 5s
       retries: 60
       start_period: 30s
+    ports:
+      - "127.0.0.1:${{APOLLO_ADMIN_DIRECT_PORT:-19320}}:8090"
     networks:
       apolloab:
         aliases: [adminservice]
@@ -243,6 +245,7 @@ def batata() -> str:
       start_period: 15s
     ports:
       - "127.0.0.1:${{APOLLO_PORT:-19220}}:8080"
+      - "127.0.0.1:${{APOLLO_ADMIN_DIRECT_PORT:-19320}}:8080"
     volumes:
       - batata-data:/app/data
     networks:

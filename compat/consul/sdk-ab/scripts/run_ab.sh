@@ -64,6 +64,19 @@ EOF
   sleep 1
   echo "[$acl/$combo] suite exit=${suite_rc}; results:"
   ls -1 "$report"/results 2>/dev/null | head -5 || true
+
+  # Full-suite persisted-state probe (no sdkdiff- identity filter): reads the
+  # registry directly after the 540-case official Go SDK suite finishes.
+  local state_dir="$report/state"
+  mkdir -p "$state_dir"
+  echo "[$acl/$combo] probing full-suite persisted state ..."
+  python3 "$REPO/compat/consul/sdk-diff/scripts/state_probe.py" \
+    "http://127.0.0.1:${consul_port}" "$state_dir/full.json" \
+    --acl "$acl" --token root \
+    --name-prefix "" --key-prefix "" --node-name "" --expect-min-kv 0 \
+    > "$state_dir/probe.log" 2>&1 || true
+  grep -E "STATE_HEALTH=|counts=" "$state_dir/probe.log" >> "$state_dir/probe-summary.txt" || true
+
   down
   return 0
 }
@@ -76,6 +89,16 @@ run_case acl-on  batata   || BAT_ON=1
 
 echo "[compare] behaviour A/B ..."
 python3 "$SCRIPTS/compare_behavior.py" "$REPORT_ROOT" | tee "$REPORT_ROOT/behavior.txt"
+
+echo "[compare] full-suite persisted-state A/B ..."
+for acl in acl-off acl-on; do
+  python3 "$REPO/compat/_shared/storage_diff.py" \
+    "$REPORT_ROOT/$acl/baseline/state/full.json" \
+    "$REPORT_ROOT/$acl/batata/state/full.json" \
+    "$REPORT_ROOT/$acl/storage-diff.tsv" \
+    "$REPORT_ROOT/$acl/storage-diff-summary.txt" --align-generated \
+    | sed "s/^/[$acl] /" | tee -a "$REPORT_ROOT/state-analyzer.txt"
+done
 
 {
   echo "run=${RUN_ID}"
@@ -93,6 +116,7 @@ python3 "$SCRIPTS/compare_behavior.py" "$REPORT_ROOT" | tee "$REPORT_ROOT/behavi
   echo "acl_on_batata_rc=${BAT_ON}"
   echo "note=advisory only; verdicts do not affect any gate"
   echo "--- behaviour ---"; cat "$REPORT_ROOT/behavior.txt" 2>/dev/null || true
+  echo "--- storage (full-suite) ---"; cat "$REPORT_ROOT/state-analyzer.txt" 2>/dev/null || true
 } > "$REPORT_ROOT/summary.txt"
 
 echo "=== done; report: $REPORT_ROOT/summary.txt ==="
