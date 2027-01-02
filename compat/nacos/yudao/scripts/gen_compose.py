@@ -5,8 +5,10 @@ Usage:
     gen_compose.py <combo> <out.yml>
 
 Combos:
-    baseline            upstream Nacos 3.3.2 registry
+    baseline            upstream Nacos 3.3.2 registry (embedded Derby)
     baseline-330        legacy alias for the same 3.3.2 baseline
+    baseline-mysql      upstream Nacos 3.3.2, external MySQL (batata/nacos_<batch> A/B DB)
+    baseline-postgres   upstream Nacos 3.3.2, external PostgreSQL
     standalone-rock     batata standalone, embedded RocksDB
     standalone-mysql    batata standalone, external MySQL
     standalone-postgres batata standalone, external PostgreSQL
@@ -19,18 +21,25 @@ with a clean store (stale Raft votes/logs are a known gate failure).
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gen_baseline_db_compose import upstream_db_env, upstream_db_service
+
 COMBOS = {
-    "baseline", "baseline-330", "standalone-rock", "standalone-mysql",
-    "standalone-postgres", "cluster-rock", "cluster-mysql", "cluster-postgres",
+    "baseline", "baseline-330", "baseline-mysql", "baseline-postgres",
+    "standalone-rock", "standalone-mysql", "standalone-postgres",
+    "cluster-rock", "cluster-mysql", "cluster-postgres",
 }
 NACOS_IMAGES = {
     "baseline": "docker.io/nacos/nacos-server:v3.3.2",
     # Historical combo name retained for report continuity; now same latest pin.
     "baseline-330": "docker.io/nacos/nacos-server:v3.3.2",
+    "baseline-mysql": "docker.io/nacos/nacos-server:v3.3.2",
+    "baseline-postgres": "docker.io/nacos/nacos-server:v3.3.2",
 }
 AUTH_OFF = [
     "--batata.core.auth.enabled=false",
@@ -48,7 +57,7 @@ def cmd_block(args: list[str]) -> str:
     return "    command:\n" + "\n".join(f"      - {a}" for a in args)
 
 
-def registry_nacos(image: str, extra_env: str = "") -> str:
+def registry_nacos(image: str, extra_env: str = "", depends_on: str = "") -> str:
     return f"""
   nacos:
     image: {image}
@@ -71,7 +80,7 @@ def registry_nacos(image: str, extra_env: str = "") -> str:
       timeout: 5s
       retries: 45
       start_period: 40s
-    networks:
+{depends_on}    networks:
       compat:
         aliases: [nacos-upstream]
 """
@@ -144,10 +153,10 @@ def proxy_service(registry: str) -> str:
 """
 
 
-def db_service(name: str, platform: str) -> str:
+def db_service(name: str, platform: str, db_name: str = "batata") -> str:
     if platform == "mysql":
         image = "docker.io/library/mysql:8.4"
-        env = ("MYSQL_ROOT_PASSWORD: root\n      MYSQL_DATABASE: batata\n"
+        env = (f"MYSQL_ROOT_PASSWORD: root\n      MYSQL_DATABASE: {db_name}\n"
                "      MYSQL_USER: batata\n      MYSQL_PASSWORD: batata")
         check = "mysqladmin ping -h 127.0.0.1 -u root -proot --silent"
         mount = "/var/lib/mysql"
@@ -165,8 +174,8 @@ def db_service(name: str, platform: str) -> str:
                          "        read_only: true\n")
     else:
         image = "docker.io/library/postgres:18"
-        env = "POSTGRES_DB: batata\n      POSTGRES_USER: batata\n      POSTGRES_PASSWORD: batata"
-        check = "pg_isready -U batata -d batata"
+        env = f"POSTGRES_DB: {db_name}\n      POSTGRES_USER: batata\n      POSTGRES_PASSWORD: batata"
+        check = f"pg_isready -U batata -d {db_name}"
         mount = "/var/lib/postgresql"
         command = ""
         extra_volumes = ""
@@ -187,20 +196,34 @@ def db_service(name: str, platform: str) -> str:
 """
 
 
-def platform_args(platform: str, db_host: str) -> list[str]:
+def platform_args(platform: str, db_host: str, db_name: str = "batata") -> list[str]:
     if platform in ("embedded", "rock"):
         return ["--batata.sql.init.platform=embedded"]
     if platform == "mysql":
         return ["--batata.sql.init.platform=mysql",
-                f"--db-url=mysql://batata:batata@{db_host}:3306/batata"]
+                f"--db-url=mysql://batata:batata@{db_host}:3306/{db_name}"]
     if platform == "postgres":
         return ["--batata.sql.init.platform=postgresql",
-                f"--db-url=postgres://batata:batata@{db_host}:5432/batata"]
+                f"--db-url=postgres://batata:batata@{db_host}:5432/{db_name}"]
     raise ValueError(platform)
 
 
-def registry_body(combo: str) -> tuple[str, list[str]]:
-    """Returns (yaml fragment, volume names)."""
+def registry_body(combo: str, batata_db: str = "batata",
+                  nacos_db: str = "nacos") -> tuple[str, list[str], str | None]:
+    """Returns (yaml fragment, volume names, optional init SQL filename)."""
+    if combo in ("baseline-mysql", "baseline-postgres"):
+        platform = combo.split("-", 1)[1]
+        db_host = f"nacosdb-{platform}"
+        db_yaml, init_sql = upstream_db_service(platform, db_host, nacos_db, "init-schema.sql")
+        env = upstream_db_env(platform, db_host, nacos_db)
+        env += (
+            '      NACOS_CORE_AUTH_ENABLED: "false"\n'
+            '      NACOS_CORE_AUTH_ADMIN_ENABLED: "false"\n'
+            '      NACOS_CORE_AUTH_CONSOLE_ENABLED: "false"\n'
+        )
+        dep = f"    depends_on:\n      {db_host}: {{ condition: service_healthy }}\n"
+        return (registry_nacos(NACOS_IMAGES[combo], env, dep) + db_yaml,
+                [db_host + "-data"], init_sql)
     if combo in NACOS_IMAGES:
         extra_env = ""
         if combo == "baseline-330":
@@ -211,13 +234,13 @@ def registry_body(combo: str) -> tuple[str, list[str]]:
                 '      NACOS_CORE_AUTH_ADMIN_ENABLED: "false"\n'
                 '      NACOS_CORE_AUTH_CONSOLE_ENABLED: "false"\n'
             )
-        return registry_nacos(NACOS_IMAGES[combo], extra_env), []
+        return registry_nacos(NACOS_IMAGES[combo], extra_env), [], None
     if combo.startswith("standalone-"):
         platform = combo.split("-", 1)[1]
         if platform == "rock":
             platform = "embedded"
         db_host = f"batadb-{platform}" if platform != "embedded" else ""
-        args = platform_args(platform, db_host) + AUTH_OFF + [
+        args = platform_args(platform, db_host, batata_db) + AUTH_OFF + [
             "--batata.persistence.embedded.data_dir=/app/data/store",
         ]
         text = batata_node("batata", 8848, "nacos-upstream", "standalone", "merged", args)
@@ -225,15 +248,15 @@ def registry_body(combo: str) -> tuple[str, list[str]]:
         if platform != "embedded":
             # depends_on must attach to the batata service, before the DB block.
             text += "    depends_on:\n      " + db_host + ": { condition: service_healthy }\n"
-            text += db_service(db_host, platform)
+            text += db_service(db_host, platform, batata_db)
             vols.append(db_host + "-data")
-        return text, vols
+        return text, vols, None
 
     platform = combo.split("-", 1)[1]
     if platform == "rock":
         platform = "embedded"
     db_host = f"batadb-{platform}" if platform != "embedded" else ""
-    pfx = platform_args(platform, db_host)
+    pfx = platform_args(platform, db_host, batata_db)
     members = "batata-c1:8848?node_id=1,batata-c2:8858?node_id=2,batata-c3:8868?node_id=3"
     text, vols = "", []
     for i, (name, port) in enumerate([("batata-c1", 8848), ("batata-c2", 8858), ("batata-c3", 8868)], 1):
@@ -250,9 +273,9 @@ def registry_body(combo: str) -> tuple[str, list[str]]:
             text += "    depends_on:\n      " + db_host + ": { condition: service_healthy }\n"
         vols.append(name + "-data")
     if platform != "embedded":
-        text += db_service(db_host, platform)
+        text += db_service(db_host, platform, batata_db)
         vols.append(db_host + "-data")
-    return text, vols
+    return text, vols, None
 
 
 def yudao_services() -> str:
@@ -338,7 +361,8 @@ def volumes_block(vols: list[str], run: str) -> str:
     return "\n".join(lines)
 
 
-def build(combo: str, run: str) -> str:
+def build(combo: str, run: str, batata_db: str = "batata",
+          nacos_db: str = "nacos") -> tuple[str, str | None]:
     project = f"ydc_{san(run)}_{san(combo)}"
     head = f"""# GENERATED by compat/nacos/yudao/scripts/gen_compose.py -- do not edit.
 # combo: {combo}   run: {run}
@@ -369,20 +393,22 @@ x-app-env: &app-env
 
 services:
 """
-    reg, vols = registry_body(combo)
+    reg, vols, init_sql = registry_body(combo, batata_db, nacos_db)
     registry_name = "nacos" if combo in NACOS_IMAGES else (
         "batata" if combo.startswith("standalone-") else "batata-c1"
     )
-    return head + reg + proxy_service(registry_name) + yudao_services() + volumes_block(vols, run) + """
+    text = (head + reg + proxy_service(registry_name) + yudao_services()
+            + volumes_block(vols, run) + """
 
 networks:
   compat:
     name: ydcompat-net
-"""
+""")
+    return text, init_sql
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 3:
+    if len(argv) not in (3, 4):
         print(__doc__, file=sys.stderr)
         return 2
     combo, out = argv[1], argv[2]
@@ -390,12 +416,18 @@ def main(argv: list[str]) -> int:
         print(f"unknown combo: {combo}", file=sys.stderr)
         return 2
     outp = Path(out)
-    run = outp.parent.name
-    if combo.endswith("-mysql"):
+    # Third arg is the run id; older callers passed only <combo> <out.yml>.
+    run = argv[3] if len(argv) == 4 else outp.parent.name
+    batata_db = os.environ.get("BATATA_DB_NAME", "batata")
+    nacos_db = os.environ.get("NACOS_DB_NAME", "nacos")
+    text, init_sql = build(combo, run, batata_db, nacos_db)
+    if combo.endswith("-mysql") and not combo.startswith("baseline-"):
         (outp.parent / "mysql-init.sql").write_text(
             "ALTER USER 'batata'@'%' IDENTIFIED WITH mysql_native_password BY 'batata';\n"
         )
-    outp.write_text(build(combo, run))
+    if init_sql is not None:
+        (outp.parent / "init-schema.sql").write_text(init_sql, encoding="utf-8")
+    outp.write_text(text, encoding="utf-8")
     print(f"wrote {out}")
     return 0
 

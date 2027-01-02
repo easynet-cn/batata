@@ -48,7 +48,10 @@ import (
 
 const maxCaptureBytes = 4 << 20
 
-var seq atomic.Uint64
+var (
+	seq          atomic.Uint64
+	processStart = time.Now()
+)
 
 type capture struct {
 	mu      sync.Mutex
@@ -71,11 +74,18 @@ func newCapture(dir string) (*capture, error) {
 	return c, nil
 }
 
+// write stamps every record with the same monotonic clock fields used by the
+// other compat recording proxies (ts_ns / elapsed_ns). Pairing and latency
+// computation stay entirely in the offline analyzer; the proxy never parses
+// payloads or measures a request itself.
 func (c *capture) write(plane string, rec map[string]any) {
+	now := time.Now()
 	rec["seq"] = seq.Add(1)
 	if rec["ts"] == nil || rec["ts"] == "" {
-		rec["ts"] = time.Now().UTC().Format(time.RFC3339Nano)
+		rec["ts"] = now.UTC().Format(time.RFC3339Nano)
 	}
+	rec["ts_ns"] = now.UnixNano()
+	rec["elapsed_ns"] = now.Sub(processStart).Nanoseconds()
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return

@@ -7,6 +7,14 @@
 set -uo pipefail
 COMBO="${1:?combo}"
 RUN_ID="${2:-$(date +%Y%m%d-%H%M%S)}"
+# One batch owns one pair of database names: batata_<batch> / nacos_<batch>.
+# Different batches coexist in the same DB server, so post-hoc analysis never
+# needs to re-run the containers when the analyzer itself is fixed.
+BATCH_ID="${BATCH_ID:-$RUN_ID}"
+BATCH_SQL=$(printf '%s' "$BATCH_ID" | tr -c 'a-zA-Z0-9_' '_' | tr '[:upper:]' '[:lower:]')
+BATATA_DB_NAME="${BATATA_DB_NAME:-batata_${BATCH_SQL}}"
+NACOS_DB_NAME="${NACOS_DB_NAME:-nacos_${BATCH_SQL}}"
+export BATATA_DB_NAME NACOS_DB_NAME BATCH_ID
 
 REPO=$(cd "$(dirname "$0")/../../../../" && pwd)
 ASSETS="$REPO/compat/nacos/yudao"
@@ -68,23 +76,29 @@ RUN_DIR=${RUN_DIR}
 YUDAO_DIR=${YUDAO_DIR}
 YUDAO_SQL=${YUDAO_DIR}/sql/mysql/ruoyi-vue-pro.sql
 YUDAO_DB=yudao_compat_$(echo "$COMBO" | tr - _)
+BATCH_ID=${BATCH_ID}
+BATATA_DB_NAME=${BATATA_DB_NAME}
+NACOS_DB_NAME=${NACOS_DB_NAME}
 GW_PORT=${GW}
 REGISTRY_PORT=${REG}
 JAVA_OPTS=-Xms256m -Xmx384m -Dmanagement.endpoint.env.show-values=always
 EOF
 
-python3 "$SCRIPTS/gen_compose.py" "$COMBO" "$RUN_DIR/compose.yml" || exit 1
+python3 "$SCRIPTS/gen_compose.py" "$COMBO" "$RUN_DIR/compose.yml" "$RUN_ID" || exit 1
 COMPOSE=(podman compose --env-file "$RUN_DIR/compose.env" -f "$RUN_DIR/compose.yml")
 
 down() {
-  "${COMPOSE[@]}" down --remove-orphans -v >/dev/null 2>&1 || true
+  # Keep named volumes: the batch DB (batata_<batch> / nacos_<batch>) is
+  # evidence that can be inspected after the run or deleted by the owner.
+  # Volume names are run-scoped (ydc_<run>_<vol>) so nothing leaks.
+  "${COMPOSE[@]}" down --remove-orphans >/dev/null 2>&1 || true
 }
 trap down EXIT
 
 down
 echo "[1/5] starting registry only ..."
 # Start just the registry container(s) first so config can be seeded before apps boot.
-reg_services=$("${COMPOSE[@]}" config --services 2>/dev/null | grep -E '^(nacos|batata|batata-c1|batadb-|compat-proxy)' | tr '\n' ' ')
+reg_services=$("${COMPOSE[@]}" config --services 2>/dev/null | grep -E '^(nacos|batata|batata-c1|batadb-|nacosdb-|compat-proxy)' | tr '\n' ' ')
 # The proxy must stay alive across the restart: yudao's ephemeral registrations
 # are bound to the proxy-side connection id. Restarting it makes upstream Nacos
 # reject every re-registration with -401 "connection already disconnect".
@@ -197,6 +211,35 @@ GW_PORT=$GW REGISTRY_PORT=$REG "$SCRIPTS/probe.sh" "$RUN_DIR" 3 "$KIND" v1-hot \
 "${COMPOSE[@]}" logs --no-color > "$RUN_DIR/logs-after-restart.txt" 2>&1 || true
 cp -R "$RUN_DIR/captures" "$REPORT_DIR/captures" 2>/dev/null || true
 
+# Evidence export while the stack is still up. Collection never interprets
+# captures or DB rows; all analysis runs afterwards from files or live DBs.
+DB_MODE=embedded
+DB_SERVICE=""
+DB_DIALECT=""
+DB_KIND=""
+DB_NAME=""
+case "$COMBO" in
+  baseline-mysql)    DB_MODE=external; DB_SERVICE=nacosdb-mysql;    DB_DIALECT=mysql;    DB_KIND=nacos;  DB_NAME="$NACOS_DB_NAME" ;;
+  baseline-postgres) DB_MODE=external; DB_SERVICE=nacosdb-postgres; DB_DIALECT=postgres; DB_KIND=nacos;  DB_NAME="$NACOS_DB_NAME" ;;
+  *-mysql)           DB_MODE=external; DB_SERVICE=batadb-mysql;     DB_DIALECT=mysql;    DB_KIND=batata; DB_NAME="$BATATA_DB_NAME" ;;
+  *-postgres)        DB_MODE=external; DB_SERVICE=batadb-postgres;  DB_DIALECT=postgres; DB_KIND=batata; DB_NAME="$BATATA_DB_NAME" ;;
+esac
+DB_EXPORT=SKIP_EMBEDDED
+if [ "$DB_MODE" = "external" ]; then
+  mkdir -p "$REPORT_DIR/db"
+  echo "[db] exporting ${DB_KIND} ${DB_DIALECT} database ${DB_NAME} ..."
+  if python3 "$SCRIPTS/db_probe.py" \
+      --compose-file "$RUN_DIR/compose.yml" --compose-env "$RUN_DIR/compose.env" \
+      --service "$DB_SERVICE" --dialect "$DB_DIALECT" --db-name "$DB_NAME" \
+      --kind "$DB_KIND" --out "$REPORT_DIR/db" > "$REPORT_DIR/db/export.log" 2>&1; then
+    DB_EXPORT=OK
+  else
+    DB_EXPORT=FAILED
+    echo "[db] export failed; see $REPORT_DIR/db/export.log"
+    tail -20 "$REPORT_DIR/db/export.log" || true
+  fi
+fi
+
 # Raft health gate from captured logs (batata combos only).
 RG=0
 if [ "$KIND" = "batata" ] && [ -f "$REPO/scripts/raft_health_check.py" ]; then
@@ -221,11 +264,33 @@ fi
   fi
 } | tee "$REPORT_DIR/summary.txt"
 
-# Report-only raw-capture analysis; never affects COMBO_RESULT.
-if [ "$COMBO" != "baseline" ] && [ -f "$SCRIPTS/analyze_captures.py" ]; then
-  echo "[diff] analyzing raw captures vs baseline ..."
-  python3 "$SCRIPTS/analyze_captures.py" "$REPORT_ROOT" "$COMBO" \
-    > "$REPORT_DIR/response-diff.log" 2>&1 || true
-fi
+# Write the batch manifest for the post-hoc analyzer. Analysis is never run
+# inline: an analyzer bug must never force a test re-run. Captures and DB files
+# are self-contained evidence; the DB volumes remain until the owner deletes
+# them (see scripts/drop_batch_db.sh).
+HEAD_BATATA=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)
+HEAD_YUDAO=$(git -C "$YUDAO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)
+export COMBO RUN_ID HEAD_BATATA HEAD_YUDAO DB_MODE DB_SERVICE DB_DIALECT DB_KIND DB_NAME DB_EXPORT
+python3 - "$REPORT_DIR" <<'PY' || true
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+import os
+manifest = {
+    "combo": os.environ.get("COMBO", ""),
+    "run_id": os.environ.get("RUN_ID", ""),
+    "batch_id": os.environ.get("BATCH_ID", ""),
+    "head_batata": os.environ.get("HEAD_BATATA", ""),
+    "head_yudao": os.environ.get("HEAD_YUDAO", ""),
+    "db_mode": os.environ.get("DB_MODE", "embedded"),
+    "db_service": os.environ.get("DB_SERVICE", ""),
+    "db_dialect": os.environ.get("DB_DIALECT", ""),
+    "db_kind": os.environ.get("DB_KIND", ""),
+    "db_name": os.environ.get("DB_NAME", ""),
+    "db_export": os.environ.get("DB_EXPORT", "SKIP_EMBEDDED"),
+    "captures": sorted(p.name for p in (d / "captures").glob("*.jsonl")) if (d / "captures").exists() else [],
+}
+(d / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+PY
 
 down

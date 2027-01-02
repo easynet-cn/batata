@@ -155,6 +155,99 @@ networks:
     return text, init_sql, ("init-schema.sql" if init_sql else None)
 
 
+def upstream_db_env(platform: str, db_host: str, db_name: str) -> str:
+    """Env fragment for upstream Nacos 3.3.2 backed by an external DB.
+
+    Shared with gen_compose.py so the baseline-mysql/postgres yudao combos
+    use the exact same datasource binding as the lightweight baseline stack.
+    """
+    if platform == "mysql":
+        return f"""      SPRING_DATASOURCE_PLATFORM: mysql
+      MYSQL_SERVICE_HOST: {db_host}
+      MYSQL_SERVICE_PORT: "3306"
+      MYSQL_SERVICE_DB_NAME: {db_name}
+      MYSQL_SERVICE_USER: nacos
+      MYSQL_SERVICE_PASSWORD: nacos
+      MYSQL_SERVICE_DB_PARAM: characterEncoding=utf8&connectTimeout=1000&socketTimeout=3000&autoReconnect=true&useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
+"""
+    if platform == "postgres":
+        # The upstream image hard-codes jdbc:mysql:// in its
+        # MYSQL_SERVICE_* placeholder, so PostgreSQL needs an explicit
+        # relaxed binding override for nacos.plugin.datasource.db.url.0.
+        return f"""      SPRING_DATASOURCE_PLATFORM: postgresql
+      NACOS_PLUGIN_DATASOURCE_DB_URL_0: jdbc:postgresql://{db_host}:5432/{db_name}?currentSchema=public
+      MYSQL_SERVICE_HOST: {db_host}
+      MYSQL_SERVICE_PORT: "5432"
+      MYSQL_SERVICE_DB_NAME: {db_name}
+      MYSQL_SERVICE_USER: nacos
+      MYSQL_SERVICE_PASSWORD: ${{POSTGRES_PASSWORD:-devterry}}
+      MYSQL_SERVICE_DB_PARAM: currentSchema=public
+"""
+    raise ValueError(f"unsupported platform: {platform}")
+
+
+def upstream_db_service(platform: str, name: str, db_name: str,
+                        init_filename: str) -> tuple[str, str | None]:
+    """Return (compose fragment, init SQL text) for an upstream baseline DB.
+
+    The init SQL (when present) must be written to <run_dir>/<init_filename>
+    by the caller and bind-mounted by compose. It keeps the pinned upstream
+    DDL byte-identical and only appends the MySQL auth-plugin override.
+    """
+    if platform == "mysql":
+        init_sql = (DDL_DIR / "mysql-schema.sql").read_text(encoding="utf-8")
+        init_sql += "\nALTER USER 'nacos'@'%' IDENTIFIED WITH mysql_native_password BY 'nacos';\n"
+        service = f"""
+  {name}:
+    image: docker.io/library/mysql:8.4
+    command: ["--mysql-native-password=ON"]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${{MYSQL_ROOT_PASSWORD:-devterry}}
+      MYSQL_DATABASE: {db_name}
+      MYSQL_USER: nacos
+      MYSQL_PASSWORD: nacos
+    healthcheck:
+      test: ["CMD-SHELL", 'mysqladmin ping -h 127.0.0.1 -u root -p"$$MYSQL_ROOT_PASSWORD" --silent']
+      interval: 5s
+      timeout: 3s
+      retries: 45
+      start_period: 20s
+    volumes:
+      - {name}-data:/var/lib/mysql
+      - type: bind
+        source: ${{RUN_DIR}}/{init_filename}
+        target: /docker-entrypoint-initdb.d/01-mysql-schema.sql
+        read_only: true
+    networks: [compat]
+"""
+        return service, init_sql
+    if platform == "postgres":
+        ddl = DDL_DIR / "pg-schema.sql"
+        service = f"""
+  {name}:
+    image: docker.io/library/postgres:18
+    environment:
+      POSTGRES_DB: {db_name}
+      POSTGRES_USER: nacos
+      POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD:-devterry}}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U nacos -d {db_name}"]
+      interval: 5s
+      timeout: 3s
+      retries: 45
+      start_period: 20s
+    volumes:
+      - {name}-data:/var/lib/postgresql
+      - type: bind
+        source: {ddl}
+        target: /docker-entrypoint-initdb.d/01-pg-schema.sql
+        read_only: true
+    networks: [compat]
+"""
+        return service, None
+    raise ValueError(f"unsupported platform: {platform}")
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 3:
         print(__doc__, file=sys.stderr)

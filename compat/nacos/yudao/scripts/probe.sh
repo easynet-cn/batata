@@ -36,16 +36,24 @@ OUT="${RUN_DIR}/probe-phase${PHASE}.tsv"
 : > "$OUT"
 FAILS=0
 
+# Monotonic milliseconds for the advisory timing stream. Keep it consistent
+# with the proxy's elapsed_ns: timing is evidence, never part of the verdict.
+now_ms() { python3 -c 'import time; print(int(time.monotonic()*1000))' 2>/dev/null || echo 0; }
+PROBE_START_MS=$(now_ms)
+
 record() {
   local name="$1" ok="$2" detail="$3"
+  local verdict ms
   if [ "$ok" = "1" ]; then
-    printf 'PROBE|%s|PASS|%s\n' "$name" "$detail"
-    printf '%s\tPASS\t%s\n' "$name" "$detail" >> "$OUT"
+    verdict=PASS
   else
-    printf 'PROBE|%s|FAIL|%s\n' "$name" "$detail"
-    printf '%s\tFAIL\t%s\n' "$name" "$detail" >> "$OUT"
+    verdict=FAIL
     FAILS=$((FAILS+1))
   fi
+  ms=$(( $(now_ms) - PROBE_START_MS ))
+  printf 'PROBE|%s|%s|%s\n' "$name" "$verdict" "$detail"
+  printf 'TIMING|%s|%s|%s\n' "$name" "$ms" "$verdict"
+  printf '%s\t%s\t%s\t%s\n' "$name" "$verdict" "$detail" "$ms" >> "$OUT"
 }
 
 http() { curl -s --noproxy '*' --max-time 12 "$@" 2>/dev/null; }
