@@ -43,13 +43,24 @@ YUDAO_DATA_IDS = (
     "system-server-dev.yaml",
     "infra-server-dev.yaml",
 )
-# Upstream Nacos 3.3.2 auto-imports its AI seed zip. Those rows are documented
-# by scripts/live_schema_diff.py as EXPECTED_AI_SEED_SKEW, not yudao evidence.
-AI_SEED_PREFIXES = ("nacos.ai.", "agentspec__enc.", "nacos_internal")
+# Upstream Nacos 3.3.2 auto-imports its AI seed zip (~2271 rows across
+# agentspec__enc.* / skill_enc.* / skill_* groups plus nacos_internal). Those
+# rows are documented by scripts/live_schema_diff.py as EXPECTED_AI_SEED_SKEW,
+# not yudao evidence; exclude by group and data-id prefix on config tables.
+AI_SEED_GROUP_PREFIXES = ("agentspec__enc.", "skill_enc.", "skill_", "nacos_internal")
+AI_SEED_DATA_PREFIXES = ("nacos.ai.", "agentspec__enc.", "nacos_internal")
 DYNAMIC_COLUMNS = frozenset({
     "gmt_create", "gmt_modified", "create_time", "modify_time",
     "last_modified", "modify_date", "create_date",
 })
+# Generated auto-increment columns. Upstream AI seed rows push upstream IDs
+# high (e.g. 1212 vs batata 1) while the semantic payload is identical; this
+# follows compat/_shared/storage_diff.py --align-generated.
+GENERATED_COLUMNS = {
+    "config_info": ("id",),
+    "his_config_info": ("id", "nid"),
+    "config_tags_relation": ("id", "tid"),
+}
 # Business keys for exact row alignment; tables without a stable key are
 # compared as normalized multisets to avoid generated-ID skew.
 TABLE_KEYS = {
@@ -238,15 +249,36 @@ def in_config_scope(table: str, row: dict[str, Any]) -> bool:
         return True
     data_id = str(row.get("data_id") or "")
     group_id = str(row.get("group_id") or "")
-    if group_id == "nacos_internal" or data_id.startswith(AI_SEED_PREFIXES):
+    if group_id == "nacos_internal" or group_id.startswith(AI_SEED_GROUP_PREFIXES):
         return False
-    # Focus on yudao-seeded configs when present, but still surface any other
-    # non-AI-seed config row so genuine storage divergence is not hidden.
+    if data_id.startswith(AI_SEED_DATA_PREFIXES):
+        return False
+    # Keep all non-AI-seed config rows so genuine storage divergence is not
+    # hidden behind an over-narrow Data-ID whitelist.
     return True
 
 
 def normalize_row(table: str, row: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in row.items() if k not in DYNAMIC_COLUMNS}
+    """Normalize only provably non-semantic storage differences.
+
+    - dynamic timestamps and generated auto-increment IDs;
+    - NULL vs empty string on optional columns (upstream MySQL/PG store NULL,
+      batata stores '' for c_desc/c_schema/c_use/effect/src_user/gray_name);
+    - fixed-width CHAR padding (upstream PG op_type 'I         ' vs 'I').
+    Semantic fields (content, md5, data_id, group_id, tenant_id, op_type value,
+    ext_info, publish_type, src_ip) are never normalized away.
+    """
+    generated = set(GENERATED_COLUMNS.get(table, ()))
+    out: dict[str, Any] = {}
+    for k, v in row.items():
+        if k in DYNAMIC_COLUMNS or k in generated:
+            continue
+        if v is None or v == "":
+            v = ""
+        elif isinstance(v, str):
+            v = v.strip()
+        out[k] = v
+    return out
 
 
 def row_key(table: str, row: dict[str, Any]) -> str:
@@ -317,6 +349,9 @@ def write_db_diff(report_root: Path, combos: list[str], mode: str,
                                    ("table", "group", "verdict", "baseline_rows", "combo_rows",
                                     "baseline_only", "combo_only", "field_changed")))
         (cdir / "db-diff.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        field_lines = ["combo\ttable\tkey\tfield\tbaseline\tcombo"]
+        field_lines.extend(f"{combo}\t{line}" for line in d["field_diffs"])
+        (cdir / "db-field-diff.tsv").write_text("\n".join(field_lines) + "\n", encoding="utf-8")
         summary = [
             f"DB_DIFF_MODE={mode}",
             f"BASELINE_DB={base_snap['db_name']} ({base_snap['dialect']})",
@@ -460,14 +495,23 @@ def self_test() -> int:
             "roles": [{"role": "ROLE_ADMIN", "username": "nacos"}],
             "permissions": [{"role": "ROLE_ADMIN", "resource": "*:*:*", "action": "RW"}],
             "tenant_info": [{"tenant_id": "public", "name": "Public"}],
-            "config_info": [{"data_id": "gateway-server-dev.yaml", "group_id": "DEFAULT_GROUP",
+            "config_info": [{"id": 1212, "c_desc": None,
+                             "data_id": "gateway-server-dev.yaml", "group_id": "DEFAULT_GROUP",
                              "tenant_id": "public", "content": "compat:\n  marker: v1"}],
-            "his_config_info": [{"data_id": "gateway-server-dev.yaml", "content": "v1"}],
+            "his_config_info": [{"id": 0, "nid": 74, "op_type": "I  ", "src_user": None,
+                                 "data_id": "gateway-server-dev.yaml", "content": "v1"}],
             "config_info_gray": [], "config_tags_relation": [],
         }
         bsnap = {"dialect": "mysql", "db_name": "nacos_b1", "tables": json.loads(json.dumps(seed_rows))}
         csnap = json.loads(json.dumps(bsnap))
         csnap["db_name"] = "batata_b1"
+        # Combo side uses generated IDs starting at 1, NULL -> '' and no CHAR padding.
+        csnap["tables"]["config_info"][0]["id"] = 1
+        csnap["tables"]["config_info"][0]["c_desc"] = ""
+        csnap["tables"]["his_config_info"][0]["id"] = 1
+        csnap["tables"]["his_config_info"][0]["nid"] = 1
+        csnap["tables"]["his_config_info"][0]["op_type"] = "I"
+        csnap["tables"]["his_config_info"][0]["src_user"] = ""
 
         def write_snaps() -> None:
             (base / "db" / "snapshot.json").write_text(json.dumps(bsnap))
@@ -549,13 +593,31 @@ def self_test() -> int:
                          write_db_diff(root, [combo.name], "file"), capture_health(root))
         assert "CAPTURE_HEALTH=INCOMPLETE" in (combo / "root-cause-summary.txt").read_text()
 
-        # Mutant 6: AI-seed noise is excluded, not reported as a storage defect
-        bsnap["tables"]["config_info"].append({"data_id": "nacos.ai.example", "group_id": "DEFAULT_GROUP",
-                                               "tenant_id": "public", "content": "seed"})
+        # Mutant 6: upstream AI-seed noise (both data-id and group prefixes)
+        # is excluded, not reported as a storage defect.
+        bsnap["tables"]["config_info"].extend([
+            {"data_id": "nacos.ai.example", "group_id": "DEFAULT_GROUP",
+             "tenant_id": "public", "content": "seed"},
+            {"data_id": "manifest.json", "group_id": "agentspec__enc.academic__enc.0.0.1",
+             "tenant_id": "public", "content": "seed"},
+            {"data_id": "SKILL.md", "group_id": "skill_enc.claude_api__enc.0.0.1",
+             "tenant_id": "public", "content": "seed"},
+        ])
+        bsnap["tables"]["his_config_info"].append(
+            {"data_id": "SKILL.md", "group_id": "skill_claude-api", "content": "seed"}
+        )
         write_snaps()
         d = write_db_diff(root, [combo.name], "file")
         assert all(t["verdict"] == "MATCH" for t in d["combos"][combo.name]["tables"]), d
-    print("SELF_TEST_PASS mutants=6")
+
+        # Mutant 7: semantic config content divergence must still be caught
+        csnap["tables"]["config_info"][0]["content"] = "compat:\n  marker: semantic_mutant"
+        write_snaps()
+        d = write_db_diff(root, [combo.name], "file")
+        cfg = next(t for t in d["combos"][combo.name]["tables"] if t["table"] == "config_info")
+        assert cfg["verdict"] == "DIFF" and cfg["field_changed"] == 1, cfg
+        assert any("semantic_mutant" in line for line in d["field_diffs"]), d["field_diffs"]
+    print("SELF_TEST_PASS mutants=7")
     return 0
 
 

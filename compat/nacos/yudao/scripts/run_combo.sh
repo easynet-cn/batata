@@ -273,7 +273,7 @@ fi
 # them (see scripts/drop_batch_db.sh).
 HEAD_BATATA=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)
 HEAD_YUDAO=$(git -C "$YUDAO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown)
-export COMBO RUN_ID HEAD_BATATA HEAD_YUDAO DB_MODE DB_SERVICE DB_DIALECT DB_KIND DB_NAME DB_EXPORT
+export COMBO RUN_ID RUN_DIR HEAD_BATATA HEAD_YUDAO DB_MODE DB_SERVICE DB_DIALECT DB_KIND DB_NAME DB_EXPORT
 python3 - "$REPORT_DIR" <<'PY' || true
 import json, sys
 from pathlib import Path
