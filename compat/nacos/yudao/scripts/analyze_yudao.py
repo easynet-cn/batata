@@ -163,10 +163,11 @@ def pair_latency(captures_dir: Path, decoded: dict[int, str] | None = None) -> d
     return dict(out)
 
 
-def write_latency(report_root: Path, combos: list[str]) -> dict[str, Any]:
+def write_latency(report_root: Path, combos: list[str],
+                  baseline_combo: str = "baseline") -> dict[str, Any]:
     """Write latency-summary.tsv with the same header as sdk-diff analyzers."""
-    base = pair_latency(report_root / "baseline" / "captures",
-                        decoded_types(report_root / "baseline"))
+    base = pair_latency(report_root / baseline_combo / "captures",
+                        decoded_types(report_root / baseline_combo))
     header = ["plane\texchange\tbaseline_count\tbaseline_p50_ms\tbaseline_p90_ms\tbaseline_max_ms"
               "\tcombo_count\tcombo_p50_ms\tcombo_p90_ms\tcombo_max_ms"]
     perf_suspect: list[dict[str, Any]] = []
@@ -202,7 +203,8 @@ def write_latency(report_root: Path, combos: list[str]) -> dict[str, Any]:
     return {"paired_exchanges": paired, "perf_suspect": perf_suspect}
 
 
-def write_timing(report_root: Path, combos: list[str]) -> int:
+def write_timing(report_root: Path, combos: list[str],
+                 baseline_combo: str = "baseline") -> int:
     """Aggregate probe TIMING lines, paired by assertion name on PASS both sides."""
     def read_phase(combo: str) -> dict[str, int]:
         out: dict[str, int] = {}
@@ -219,7 +221,7 @@ def write_timing(report_root: Path, combos: list[str]) -> int:
                         pass
         return out
 
-    b = read_phase("baseline")
+    b = read_phase(baseline_combo)
     count = 0
     for combo in combos:
         c = read_phase(combo)
@@ -291,9 +293,10 @@ def diff_snapshot(base_snap: dict[str, Any], combo_snap: dict[str, Any]) -> dict
     return {"tables": per_table, "field_diffs": field_diffs}
 
 
-def write_db_diff(report_root: Path, combos: list[str], mode: str) -> dict[str, Any]:
-    base_manifest = json.loads((report_root / "baseline" / "manifest.json").read_text())
-    base_snap = load_snapshot(report_root / "baseline", base_manifest, mode)
+def write_db_diff(report_root: Path, combos: list[str], mode: str,
+                  baseline_combo: str = "baseline") -> dict[str, Any]:
+    base_manifest = json.loads((report_root / baseline_combo / "manifest.json").read_text())
+    base_snap = load_snapshot(report_root / baseline_combo, base_manifest, mode)
     out: dict[str, Any] = {"mode": mode, "baseline_available": base_snap is not None,
                            "combos": {}, "field_diffs": []}
     if base_snap is None:
@@ -359,22 +362,23 @@ def load_snapshot(cdir: Path, manifest: dict[str, Any], mode: str) -> dict[str, 
     return None
 
 
-def run_response_diff(report_root: Path, combo: str) -> None:
+def run_response_diff(report_root: Path, combo: str,
+                      baseline_combo: str = "baseline") -> None:
     script = SCRIPTS / "analyze_captures.py"
     if not script.exists():
         return
     try:
-        subprocess.run([sys.executable, str(script), str(report_root), combo],
+        subprocess.run([sys.executable, str(script), str(report_root), combo, baseline_combo],
                        capture_output=True, text=True, check=False)
     except OSError as exc:
         print(f"[response-diff] {combo}: {exc}", file=sys.stderr)
 
 
-def capture_health(report_root: Path) -> dict[str, str]:
+def capture_health(report_root: Path, baseline_combo: str = "baseline") -> dict[str, str]:
     """Derive capture health from raw gRPC record counts (absence != parity)."""
     out: dict[str, str] = {}
-    base = len(load_jsonl(report_root / "baseline" / "captures" / "sdk-grpc.jsonl"))
-    for combo in ("baseline",) + tuple(p.name for p in report_root.iterdir() if p.is_dir()):
+    base = len(load_jsonl(report_root / baseline_combo / "captures" / "sdk-grpc.jsonl"))
+    for combo in (baseline_combo,) + tuple(p.name for p in report_root.iterdir() if p.is_dir()):
         cdir = report_root / combo
         if not (cdir / "manifest.json").exists():
             continue
@@ -559,6 +563,8 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("report_run_dir", nargs="?", help="reports/compat-yudao/<run>")
     ap.add_argument("--batch", help="only analyze combos with this batch_id")
+    ap.add_argument("--baseline-combo", default="baseline",
+                    help="baseline combo to compare against (e.g. baseline-mysql)")
     ap.add_argument("--mode", choices=("auto", "live", "file"), default="auto")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
@@ -574,7 +580,7 @@ def main(argv: list[str]) -> int:
     for d in sorted(root.iterdir()):
         if not d.is_dir() or not (d / "manifest.json").exists():
             continue
-        if d.name == "baseline":
+        if d.name == args.baseline_combo:
             continue
         manifest = json.loads((d / "manifest.json").read_text())
         if args.batch and manifest.get("batch_id") != args.batch:
@@ -583,13 +589,13 @@ def main(argv: list[str]) -> int:
     if not combos:
         print(f"no matching combo manifests under {root}", file=sys.stderr)
         return 1
-    print(f"[analyze] combos={combos} mode={args.mode}")
+    print(f"[analyze] combos={combos} baseline={args.baseline_combo} mode={args.mode}")
     for combo in combos:
-        run_response_diff(root, combo)
-    health = capture_health(root)
-    latency = write_latency(root, combos)
-    timing_count = write_timing(root, combos)
-    db = write_db_diff(root, combos, args.mode)
+        run_response_diff(root, combo, args.baseline_combo)
+    health = capture_health(root, args.baseline_combo)
+    latency = write_latency(root, combos, args.baseline_combo)
+    timing_count = write_timing(root, combos, args.baseline_combo)
+    db = write_db_diff(root, combos, args.mode, args.baseline_combo)
     write_root_cause(root, combos, latency, db, health)
     print(f"[analyze] paired_exchanges={latency['paired_exchanges']} "
           f"timing_pairs={timing_count} perf_suspect={len(latency['perf_suspect'])} "

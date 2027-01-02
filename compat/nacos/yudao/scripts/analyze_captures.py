@@ -7,7 +7,7 @@ JSON decode of Any.value / HTTP bodies, dynamic-field normalization, secrets
 redaction, request/response pairing, and field-level A/B diff.
 
 Usage:
-    analyze_captures.py <report_run_dir> <combo>
+    analyze_captures.py <report_run_dir> <combo> [baseline_combo]
 
 Compares baseline vs combo captures under:
     <report_run_dir>/baseline/captures
@@ -391,8 +391,8 @@ def capture_error_stats(records: list[dict[str, Any]]) -> dict[str, int]:
     return stats
 
 
-def analyze(run_dir: Path, combo: str) -> dict[str, int]:
-    base_caps = run_dir / "baseline" / "captures"
+def analyze(run_dir: Path, combo: str, baseline_combo: str = "baseline") -> dict[str, int]:
+    base_caps = run_dir / baseline_combo / "captures"
     combo_caps = run_dir / combo / "captures"
     out_dir = run_dir / combo
 
@@ -513,15 +513,16 @@ def analyze(run_dir: Path, combo: str) -> dict[str, int]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 3:
+    if len(argv) not in (3, 4):
         print(__doc__, file=sys.stderr)
         return 2
     run_dir = Path(argv[1])
     combo = argv[2]
-    if not (run_dir / "baseline" / "captures").exists():
-        print("missing baseline captures", file=sys.stderr)
+    baseline_combo = argv[3] if len(argv) == 4 else "baseline"
+    if not (run_dir / baseline_combo / "captures").exists():
+        print(f"missing baseline captures for {baseline_combo}", file=sys.stderr)
         return 1
-    counts = analyze(run_dir, combo)
+    counts = analyze(run_dir, combo, baseline_combo)
     print("\n".join(f"{k}={v}" for k, v in counts.items()))
     return 0
 
